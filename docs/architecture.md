@@ -30,7 +30,7 @@ graph TD
 | CLI | `build_workflow`, `artifact_transaction`, `freshness`, `trace_summary` | Generate catalogs, export artifacts, request installs, compare installed builds, and report traces. |
 | Data | `artifact`, `json`, `error`, `execution_trace` | Resolve the application state root, write files atomically, validate JSON, report errors, and record traces. |
 | Data | `rank`, `patch`, `statistics`, `time` | Define shared rank ranges, patch identity, observation counts, and time conversion. |
-| Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `http_client` | Collect JSON through the synchronous API, validate responses, and handle transport retries. |
+| Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `api_sources`, `http_client` | Collect JSON through the synchronous API, validate responses, and handle transport retries. |
 | Analysis | `refresh`, `refresh_configuration`, `run_manifest`, `sources`, `api_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
 | Analysis | `extraction`, `database`, `sql_resources`, `run_inputs` | Copy match data from DuckLake, maintain the remote-file cache, and read typed local analysis inputs. |
 | Analysis | `item_effects`, `ridge_logistic`, `item_imbues`, `item_statistics` | Estimate effects, select supported imbue targets, and count item purchases and wins. |

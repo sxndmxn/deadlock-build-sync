@@ -19,8 +19,8 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 | Define landmark policy once | The assembly and evaluation constants overlap. The landmark query listed all snapshot times again. | Complete |
 | Share model preparation | Production separately created the default development and all-match fits available in `RunStudy`. | Complete |
 | Consolidate presentation ownership | The CLI formatted Markdown through guide functions that no other crate needs. | Complete |
-| Move source requests to input | Analysis constructs API paths and client-version queries for source capture. | Ready |
-| Compare persisted JSON readers | Several readers validate JSON with different compatibility rules. The original checkout also contains JSON and DuckDB changes. | Ready for inspection |
+| Move source requests to input | Analysis constructed API paths and client-version queries for source capture. | Complete |
+| Compare persisted JSON readers | Four typed file readers share bounded JSON loading. The original checkout has a typed reader and two migrated callers. | Pending integration of existing edits |
 | Link executable checks to production | Three analysis checks and two CLI safety checks compile modules directly through `#[path]`. | Ready |
 | Define tool versions once | The gate, CI installation, and contributor instructions repeat versions. | Ready |
 | Check configuration, traces, errors, and permissions | The CLI and library boundaries include path defaults, trace contracts, and distinct retry policies. | Ready for inspection |
@@ -53,11 +53,19 @@ Commit subject is `refactor(analysis): share default model preparation`.
 
 ### Consolidate build presentation
 
-Guides now own the pure Markdown renderer as well as Steam presentation. The CLI calls the renderer and owns the directory transaction. The move drops fourteen formatting exports. Independent review confirmed the renderer body and verified that variant title checks use rendered output.
+Guides now own the pure Markdown renderer as well as Steam presentation. The CLI calls the renderer and owns the directory transaction. The move removes the low-level formatting exports. Independent review confirmed the renderer body and verified that variant title checks use rendered output.
 
 The gate reached the existing cargo-deny advisory. The Nov 27 catalog, Markdown, and Steam presentation matched the baseline byte for byte.
 
 Commit subject is `refactor(guides): own Markdown build presentation`.
+
+### Move source requests to input
+
+Input owns the six requests and their shared endpoint names. Analysis still owns selection, file names, hashes, and the captured manifest. A loopback fixture checks the order, query parameters, selected asset version, and response contents. Independent review confirmed request and snapshot compatibility.
+
+The gate reached the existing cargo-deny advisory. The Nov 27 replay matched the baseline catalog, Markdown, and Steam presentation.
+
+Commit subject is `refactor(input): own source capture requests`.
 
 ## Record for each batch
 

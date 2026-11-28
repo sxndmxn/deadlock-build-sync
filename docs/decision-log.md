@@ -144,3 +144,9 @@ Research keeps its separate model calls for experimental settings and subsets. T
 ## Keep build rendering in guides
 
 Markdown and Steam display related build evidence in different formats. Their shared text rules now stay inside guides. The CLI consumes one complete Markdown document per build and keeps file layout and directory replacement.
+
+## Separate API requests from source storage
+
+Input owns endpoint names, parameters, and HTTP timing. Analysis owns the exact payloads it stores, its asset filters, and its source fingerprints. The source request capability preserves the longer timeout and retry limit used during capture.
+
+The original checkout already has a typed JSON reader in progress. Integrate that change before migrating other typed file readers. Keep run, catalog, recorded-input, and backup validation with their respective owners.
