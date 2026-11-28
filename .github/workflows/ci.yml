@@ -60,13 +60,7 @@ jobs:
           key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', '.github/workflows/ci.yml', 'scripts/check_repository.sh') }}
 
       - name: Install verification tools
-        run: |
-          cargo install rust-code-analysis-cli --version 0.0.25 --locked
-          cargo install arch-lint-cli --version 0.6.0 --locked
-          cargo install cargo-deny --version 0.20.2 --locked
-          cargo install fd-find --version 10.5.0 --locked
-          cargo install jaq --version 3.1.1 --locked
-          cargo install ripgrep --version 15.1.0 --locked
+        run: bash scripts/check_repository.sh --install-tools
 
       - name: Install the SQL tool runner
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0

@@ -6,10 +6,11 @@ use deadlock_guides::{
     MAXIMUM_COUNTER_ITEMS,
 };
 
-use crate::build_assembly::{LATE_PHASES, PurchaseMedians, describe_item};
+use crate::build_assembly::{PurchaseMedians, describe_item};
 use crate::item_effects::{
     COVARIATES, DEFAULT_PENALTIES, EffectTable, ItemCatalog, LandmarkState, build_feature_row,
 };
+use crate::landmarks::LATE_PHASES;
 use crate::ridge_logistic::{CoefficientEstimate, fit_ridge_logistic};
 
 /// The item class names of each counter group.

@@ -1,13 +1,11 @@
 use deadlock_data::Result;
 
-use crate::build_text::{
-    MAIN_CORE_PANEL, build_stats, display_title, format_soul_window, phase_label, tier_panel_name,
-};
+use crate::build_text::{build_stats, display_title, format_soul_window, phase_label};
 use crate::build_title::format_build_name;
 use crate::hero_build::{BuildItem, HeroBuild, HeroBuildCatalog};
 use crate::presentation::{
-    BuildPresentation, ManagedTrailer, PresentationAbilities, PresentationCategory,
-    PresentationContent, PresentationItem,
+    BuildPresentation, MAIN_CORE_PANEL, ManagedTrailer, PresentationAbilities,
+    PresentationCategory, PresentationContent, PresentationItem, tier_panel_name,
 };
 
 // The game command Compact All gave these sizes to installed builds on 2026-11-01.

@@ -9,7 +9,18 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 
 /// A trace file stops at this size. The reader accepts files up to this size plus the marker.
-pub const MAXIMUM_TRACE_BYTES: usize = 100 * 1024 * 1024;
+const MAXIMUM_TRACE_BYTES: usize = 100 * 1024 * 1024;
+pub const MAXIMUM_TRACE_READ_BYTES: u64 = (MAXIMUM_TRACE_BYTES + 1024) as u64;
+pub const TRACE_FILE: &str = "trace.jsonl";
+pub const TRACE_START: &str = "trace_start";
+pub const TRACE_COMPLETE: &str = "trace_complete";
+pub const TRACE_TRUNCATED: &str = "trace_truncated";
+pub const CALL_START: &str = "call";
+pub const CALL_RETURN: &str = "return";
+pub const STAGE_START: &str = "stage_start";
+pub const STAGE_END: &str = "stage_end";
+pub const CALL_TRACE_MODE: &str = "calls";
+
 thread_local! { static ACTIVE_TRACE: RefCell<Option<TraceWriter>> = const { RefCell::new(None) }; }
 
 #[derive(Debug)]
@@ -34,7 +45,7 @@ impl TraceWriter {
         bytes.push(b'\n');
         if self.bytes + bytes.len() + 128 > MAXIMUM_TRACE_BYTES {
             let marker = format!(
-                "{{\"event\":\"trace_truncated\",\"schema_version\":1,\"max_bytes\":{MAXIMUM_TRACE_BYTES}}}\n"
+                "{{\"event\":\"{TRACE_TRUNCATED}\",\"schema_version\":1,\"max_bytes\":{MAXIMUM_TRACE_BYTES}}}\n"
             );
             let _result = self.output.write_all(marker.as_bytes());
             self.stopped = true;
@@ -54,9 +65,9 @@ impl TraceWriter {
         self.next_identifier += 1;
         let parent = self.parents.last().copied();
         let event = if self.calls {
-            json!({"event":"call","call_id":id,"function":function,"parent_call_id":parent})
+            json!({"event":CALL_START,"call_id":id,"function":function,"parent_call_id":parent})
         } else {
-            json!({"event":"stage_start","schema_version":1,"stage_id":id,"stage":stage,
+            json!({"event":STAGE_START,"schema_version":1,"stage_id":id,"stage":stage,
                 "parent_stage_id":parent,"depth":self.parents.len()})
         };
         self.write(&event);
@@ -68,9 +79,9 @@ impl TraceWriter {
         let status = if failed { "failure" } else { "success" };
         let elapsed = nanoseconds(started);
         let event = if self.calls {
-            json!({"event":"return","call_id":id,"elapsed_ns":elapsed,"status":status})
+            json!({"event":CALL_RETURN,"call_id":id,"elapsed_ns":elapsed,"status":status})
         } else {
-            json!({"event":"stage_end","schema_version":1,"stage_id":id,"elapsed_ns":elapsed,"status":status})
+            json!({"event":STAGE_END,"schema_version":1,"stage_id":id,"elapsed_ns":elapsed,"status":status})
         };
         self.write(&event);
         if self.parents.last() == Some(&id) {
@@ -100,14 +111,14 @@ impl TraceSession {
             output: File::options()
                 .create_new(true)
                 .write(true)
-                .open(directory.join("trace.jsonl"))?,
+                .open(directory.join(TRACE_FILE))?,
             calls,
             next_identifier: 1,
             parents: Vec::new(),
             bytes: 0,
             stopped: false,
         };
-        writer.write(&json!({"event":"trace_start","schema_version":1,"command":command,"mode":if calls {"calls"} else {"stages"},
+        writer.write(&json!({"event":TRACE_START,"schema_version":1,"command":command,"mode":if calls {CALL_TRACE_MODE} else {"stages"},
             "started_at":chrono::Utc::now().to_rfc3339()}));
         ACTIVE_TRACE.with(|state| *state.borrow_mut() = Some(writer));
         Ok(Self {
@@ -131,7 +142,7 @@ impl TraceSession {
         self.finished = true;
         let result = ACTIVE_TRACE.with(|state| {
             if let Some(mut writer) = state.borrow_mut().take() {
-                writer.write(&json!({"event":"trace_complete","schema_version":1,"elapsed_ns":nanoseconds(self.started),
+                writer.write(&json!({"event":TRACE_COMPLETE,"schema_version":1,"elapsed_ns":nanoseconds(self.started),
                     "exit_code":exit_code,"status":if exit_code == 0 {"success"} else {"failure"}}));
                 writer.output.sync_all()?;
             }
@@ -221,7 +232,7 @@ fn prune_completed(root: &Path) -> Result<()> {
         if valid
             && entry.file_type()?.is_dir()
             && !path.join(".active").try_exists()?
-            && fs::symlink_metadata(path.join("trace.jsonl"))
+            && fs::symlink_metadata(path.join(TRACE_FILE))
                 .is_ok_and(|metadata| metadata.file_type().is_file())
         {
             candidates.push(path);

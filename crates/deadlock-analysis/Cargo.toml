@@ -11,6 +11,9 @@ description = "Deterministic player-match evidence production"
 [lints]
 workspace = true
 
+[features]
+reference-checks = []
+
 [dependencies]
 deadlock-data.workspace = true
 deadlock-input.workspace = true
@@ -22,3 +25,15 @@ duckdb.workspace = true
 
 [build-dependencies]
 sha2.workspace = true
+
+[[example]]
+name = "check_imbues"
+required-features = ["reference-checks"]
+
+[[example]]
+name = "check_item_statistics"
+required-features = ["reference-checks"]
+
+[[example]]
+name = "check_variants"
+required-features = ["reference-checks"]

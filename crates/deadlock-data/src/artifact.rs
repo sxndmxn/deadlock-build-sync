@@ -8,6 +8,18 @@ use crate::{Error, Result, canonical_json};
 
 const MAXIMUM_JSON_BYTES: u64 = 512 * 1024 * 1024;
 
+const STATE_DIRECTORY_NAME: &str = "deadlock-build-sync";
+
+/// # Errors
+/// Returns an error when the home directory is unavailable or relative.
+pub fn home_directory() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Error::new("Cannot determine the user home directory"))
+}
+
 /// # Errors
 /// Returns an error if the home directory is unavailable or a state path is relative.
 pub fn state_directory() -> Result<PathBuf> {
@@ -16,14 +28,11 @@ pub fn state_directory() -> Result<PathBuf> {
         if !directory.is_absolute() {
             return Err(Error::new("XDG_STATE_HOME must be an absolute path"));
         }
-        return Ok(directory.join("deadlock-build-sync"));
+        return Ok(directory.join(STATE_DIRECTORY_NAME));
     }
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|home| home.join(".local/state/deadlock-build-sync"))
-        .ok_or_else(|| Error::new("Cannot determine the user state directory"))
+    home_directory()
+        .map(|home| home.join(".local/state").join(STATE_DIRECTORY_NAME))
+        .map_err(|_| Error::new("Cannot determine the user state directory"))
 }
 
 /// # Errors

@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use deadlock_data::Result;
 use deadlock_guides::BuildRules;
 
-use crate::build_assembly::{AssembledBuild, LATE_PHASES, PHASES, PurchaseMedians, assemble_build};
+use crate::build_assembly::{AssembledBuild, PurchaseMedians, assemble_build};
 use crate::item_effects::{
     ALL_HEROES, EXPENSIVE_TIER, EffectTable, HeroLandmarkEffects, ItemCatalog, LandmarkState,
     MINIMUM_OBSERVATIONS, build_feature_row, summarize_hero,
 };
+use crate::landmarks::{LATE_PHASES, PHASES};
 
 /// The mid game and late game phases at which players must own a variant key item.
 const KEY_ITEM_PHASES: [u32; 2] = LATE_PHASES;

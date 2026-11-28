@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use deadlock_data::{Result, count_as_f64};
 use deadlock_guides::{BuildContrast, BuildEvaluation, Confidence};
 
-use crate::build_assembly::LATE_PHASES;
-use crate::build_assembly::{ItemScoring, PHASES, assemble_build, assemble_build_with_scoring};
+use crate::build_assembly::{ItemScoring, assemble_build, assemble_build_with_scoring};
 use crate::build_evaluation::{
-    ContrastSample, EVALUATION_LANDMARKS, evaluate_agreements, evaluate_build,
-    evaluate_pooled_builds, fit_contrast, measure_agreement, measure_contrast_samples,
+    ContrastSample, evaluate_agreements, evaluate_build, evaluate_pooled_builds, fit_contrast,
+    measure_agreement, measure_contrast_samples,
 };
 use crate::build_variants::{VariantSelection, select_item_variants_with_rule};
 use crate::item_effects::{EffectTable, LandmarkState, covariate_features, estimate_item_effects};
+use crate::landmarks::{EVALUATION_LANDMARKS, LATE_PHASES, PHASES};
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::ridge_logistic::CoefficientEstimate;
 use crate::ridge_logistic::{FeatureRow, fit_ridge_logistic};

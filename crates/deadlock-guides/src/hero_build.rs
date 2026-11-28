@@ -4,7 +4,7 @@ use std::path::Path;
 use deadlock_data::{Error, Patch, Result, atomic_write_json, count_as_f64, date_text, read_json};
 use serde::{Deserialize, Serialize};
 
-use crate::presentation::is_build_path;
+use crate::ability_order::first_fully_upgraded_ability;
 
 pub const HERO_BUILD_SCHEMA_VERSION: u32 = 10;
 pub const HERO_BUILD_METHOD: &str = "item-effect-contrasts-v1";
@@ -428,12 +428,7 @@ impl AbilityFocus {
                 ));
             }
         }
-        if !crate::ability_focus::is_supported_focus(
-            self.ability_id,
-            &self.supporting_item_ids,
-            build.key_item_id,
-            &build.ability_ids,
-        ) {
+        if !build.supports_ability_focus(self.ability_id, &self.supporting_item_ids) {
             return Err(Error::new(
                 "Ability focus lacks key item, CORE item, or ability order support",
             ));
@@ -527,6 +522,13 @@ impl HeroBuild {
         self.core
             .iter()
             .find(|item| item.item_id == self.key_item_id)
+    }
+
+    /// Returns true when the key item, two CORE items, or the ability order supports the focus.
+    pub(crate) fn supports_ability_focus(&self, ability_id: u64, supporting_items: &[u64]) -> bool {
+        supporting_items.contains(&self.key_item_id)
+            || supporting_items.len() >= 2
+            || first_fully_upgraded_ability(&self.ability_ids).ok() == Some(ability_id)
     }
 
     /// Returns the CORE, situational, and counter items of the build.
@@ -780,6 +782,15 @@ fn validate_counters(hero: &HeroBuild, targets: &BTreeSet<CounterTarget>) -> Res
         }
     }
     Ok(())
+}
+
+/// A build path or variant has lowercase letters, digits, and hyphens.
+#[must_use]
+pub fn is_build_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn validate_variant_id(variant: Option<&str>) -> Result<()> {

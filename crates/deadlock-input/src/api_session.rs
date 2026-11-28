@@ -6,6 +6,8 @@ use serde_json::{Map, Value};
 use crate::api_options::{ApiOptions, REQUEST_INTERVAL};
 use crate::http_client::JsonHttpClient;
 
+pub const CLIENT_VERSIONS_PATH: &str = "/v1/assets/client-versions";
+
 /// An analytics request takes about one second. A hung request stops after this time.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_ATTEMPTS: u32 = 3;
@@ -50,7 +52,7 @@ impl ApiSession {
         if let Some(version) = self.client_version {
             return Ok(version);
         }
-        let versions = self.get("/v1/assets/client-versions", Map::new())?;
+        let versions = self.get(CLIENT_VERSIONS_PATH, Map::new())?;
         let versions = versions
             .as_array()
             .ok_or_else(|| Error::new("Client version response must be a list"))?

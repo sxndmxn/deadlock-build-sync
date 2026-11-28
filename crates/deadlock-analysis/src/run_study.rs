@@ -1,15 +1,15 @@
-//! A run loaded for an experiment: its inputs, its folds, and the development item effects.
+//! The inputs, folds, and default item effect estimates of one analysis run.
 //!
-//! Every experiment starts from the same three steps. This type holds them once, so the
-//! experiments cannot split the folds or estimate the effects in different ways.
+//! Production and research use these same operations for the default models.
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 use deadlock_data::{Error, Result};
 
-use crate::build_assembly::{PHASES, PurchaseMedians};
+use crate::build_assembly::PurchaseMedians;
 use crate::item_effects::{EffectTable, ItemCatalog, LandmarkState, estimate_item_effects};
+use crate::landmarks::PHASES;
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::run_inputs::{AssemblyInputs, load_run_inputs};
 
@@ -26,11 +26,15 @@ impl RunStudy {
     /// # Errors
     /// Returns an error when the manifest, the analysis database, or a query fails.
     pub fn load(paths: &RunPaths, resources: ExtractionResources) -> Result<Self> {
-        Ok(Self {
-            inputs: load_run_inputs(paths, resources)?,
+        Ok(Self::from_inputs(load_run_inputs(paths, resources)?))
+    }
+
+    pub(crate) const fn from_inputs(inputs: AssemblyInputs) -> Self {
+        Self {
+            inputs,
             development_effects: OnceCell::new(),
             all_effects: OnceCell::new(),
-        })
+        }
     }
 
     /// The heroes with landmark states in the run.
@@ -91,7 +95,10 @@ impl RunStudy {
     /// The development states: every state outside the test fold.
     #[must_use]
     pub fn development(&self) -> Vec<&LandmarkState> {
-        self.folds().1
+        self.states()
+            .iter()
+            .filter(|state| !state.is_test())
+            .collect()
     }
 
     /// The item effects estimated from the development states, as production estimates them

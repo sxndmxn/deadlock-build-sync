@@ -4,13 +4,10 @@ use deadlock_data::Result;
 use deadlock_guides::{BuildContrast, BuildEvaluation, Confidence, HeroEstimate};
 
 use crate::build_assembly::PhaseSets;
-use crate::build_assembly::{PHASES, contains_all};
 use crate::item_effects::{ItemCatalog, LandmarkState, covariate_features};
+use crate::landmarks::EVALUATION_LANDMARKS;
 use crate::ridge_logistic::{FeatureRow, fit_ridge_logistic};
 
-/// Test landmarks. Each one compares owned items with the latest phase set at or before it.
-pub const EVALUATION_LANDMARKS: [u32; 5] = [540, 900, 1200, 1500, 1800];
-const _: () = assert!(contains_all(&EVALUATION_LANDMARKS, &PHASES));
 const AGREEMENT_COLUMN: usize = 4;
 const WIDTH: usize = 5 + EVALUATION_LANDMARKS.len() - 1;
 const MINIMUM_OBSERVATIONS: usize = 200;

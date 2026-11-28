@@ -1,9 +1,17 @@
 use deadlock_data::{Error, Result};
 
 use crate::ability_order::is_complete_ability_order;
-use crate::build_text::{MAIN_CORE_PANEL, tier_panel_name};
 use crate::build_title::MAX_BUILD_NAME_CHARACTERS;
-use crate::hero_build::CounterTarget;
+use crate::hero_build::{CounterTarget, is_build_path};
+
+/// The first panel of every build.
+pub const MAIN_CORE_PANEL: &str = "MAIN CORE";
+
+/// The situational panel of one shop tier.
+#[must_use]
+pub fn tier_panel_name(tier: u8) -> String {
+    format!("TIER {tier}")
+}
 
 /// The game shows at most this many UTF-8 bytes of a category description or an item annotation.
 const MAXIMUM_TEXT_BYTES: usize = 240;
@@ -58,15 +66,6 @@ impl ManagedTrailer {
     pub fn is_marked(description: &str) -> bool {
         description.contains(MANAGED_MARKER) || description.contains(LEGACY_MANAGED_MARKER)
     }
-}
-
-/// A build path or variant has lowercase letters, digits, and hyphens.
-#[must_use]
-pub fn is_build_path(path: &str) -> bool {
-    !path.is_empty()
-        && path
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 #[derive(Clone, Debug)]

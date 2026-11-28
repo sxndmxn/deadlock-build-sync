@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use deadlock_build_sync::{build_freshness_report, install_catalog};
 use deadlock_data::{Error, Result};
 use deadlock_guides::HeroBuildCatalog;
-use deadlock_input::parse_patch_feed;
+use deadlock_input::{parse_patch_feed, request_source_responses};
 use deadlock_steam::{CacheLocation, read_cache};
 use serde_json::{Value, json};
 
 pub fn check_installation_freshness() -> Result<()> {
+    check_source_requests()?;
     check_hero_release_feed()?;
     check_status_exit_codes()?;
     let root = tempfile::tempdir()?;
@@ -95,6 +96,48 @@ fn check_rejected_installation(
             ("/v2/patches", 200, patches.clone()),
         ]
     };
+    with_reference_api(responses, |base_url| {
+        require_installation_error(location, catalog, base_url, expected)
+    })
+}
+
+fn check_source_requests() -> Result<()> {
+    let responses = vec![
+        ("/v1/assets/client-versions", 200, json!([7, 4, "9"])),
+        (
+            "/v1/assets/heroes?client_version=7&only_active=true",
+            200,
+            json!([{"id": 1}]),
+        ),
+        ("/v1/assets/items?client_version=7", 200, json!([{"id": 2}])),
+        ("/v1/assets/ranks?client_version=7", 200, json!([{"id": 3}])),
+        ("/v2/patches", 200, json!([{"title": "Reference"}])),
+        ("/openapi.json", 200, json!({"openapi": "3.0.0"})),
+    ];
+    let expected = responses
+        .iter()
+        .map(|(_, _, document)| document.clone())
+        .collect::<Vec<_>>();
+    let sources = with_reference_api(responses, request_source_responses)?;
+    if sources.client_version != 7
+        || [
+            sources.client_versions,
+            sources.heroes,
+            sources.items,
+            sources.ranks,
+            sources.patches,
+            sources.openapi,
+        ] != expected.as_slice()
+    {
+        return Err(Error::new("Source capture changed the API responses"));
+    }
+    Ok(())
+}
+
+fn with_reference_api<T>(
+    responses: Vec<(&'static str, u16, Value)>,
+    request: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let base_url = format!("http://{}", listener.local_addr()?);
@@ -105,7 +148,7 @@ fn check_rejected_installation(
         }
         Ok(())
     });
-    let result = require_installation_error(location, catalog, &base_url, expected);
+    let result = request(&base_url);
     server
         .join()
         .map_err(|_| Error::new("Reference API thread failed"))??;

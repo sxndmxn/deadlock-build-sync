@@ -8,15 +8,6 @@ use deadlock_data::{Error, Rank, RankRange, Result};
 use crate::build_title::MAX_BUILD_NAME_CHARACTERS;
 use crate::hero_build::{HeroBuild, HeroBuildCatalog, log_odds_to_win_points};
 
-/// The first panel of every build.
-pub const MAIN_CORE_PANEL: &str = "MAIN CORE";
-
-/// The situational panel of one shop tier.
-#[must_use]
-pub fn tier_panel_name(tier: u8) -> String {
-    format!("TIER {tier}")
-}
-
 /// The sentence that names the ability focus, the key item, and the power spike.
 ///
 /// # Errors
@@ -62,7 +53,7 @@ pub fn variant_note(build: &HeroBuild) -> Result<Option<String>> {
 }
 
 /// The start of the title of the BEST build of a hero with several builds.
-pub const BEST_TITLE_PREFIX: &str = "BEST ";
+const BEST_TITLE_PREFIX: &str = "BEST ";
 
 /// Returns the build title, with the BEST mark when the build is the BEST build of its hero.
 ///
@@ -218,7 +209,7 @@ pub const fn phase_label(phase_s: u32) -> &'static str {
 
 /// Souls in thousands, for example `18k`. Values below 1000 stay exact.
 #[must_use]
-pub fn format_souls(value: u32) -> String {
+fn format_souls(value: u32) -> String {
     if value >= 1000 {
         format!("{}k", (value + 500) / 1000)
     } else {

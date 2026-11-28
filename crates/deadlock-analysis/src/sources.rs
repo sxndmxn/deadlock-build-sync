@@ -1,25 +1,34 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use deadlock_data::{
-    Error, Result, array, atomic_write_json, fingerprint, integer, read_json, validate_sha256,
+    Error, Patch, Result, array, atomic_write_json, fingerprint, integer, read_json,
+    validate_sha256,
 };
-use deadlock_input::{JsonHttpClient, REQUEST_INTERVAL};
+use deadlock_input::{SourceResponses, parse_patch_feed, request_source_responses};
 use serde_json::Value;
 
 use crate::refresh_configuration::RunPaths;
 use crate::run_manifest::SourceRecord;
 
+pub const HEROES_FILE: &str = "heroes.json";
+pub const ITEM_ASSETS_FILE: &str = "items-all.json";
+pub const SHOP_ITEMS_FILE: &str = "items.json";
+const PATCHES_FILE: &str = "patches.json";
+
 /// The API responses that a run captures in its `raw` directory, in capture order.
 pub const SOURCE_FILES: [&str; 7] = [
     "client_versions.json",
-    "heroes.json",
-    "items-all.json",
-    "items.json",
+    HEROES_FILE,
+    ITEM_ASSETS_FILE,
+    SHOP_ITEMS_FILE,
     "ranks.json",
-    "patches.json",
+    PATCHES_FILE,
     "openapi.json",
 ];
+
+pub fn read_snapshot_patch(paths: &RunPaths, as_of: i64) -> Result<Patch> {
+    parse_patch_feed(&read_json(&paths.raw.join(PATCHES_FILE))?, Some(as_of))
+}
 
 pub fn validate_source_fingerprints(paths: &RunPaths, sources: &SourceRecord) -> Result<()> {
     let hashes = &sources.source_sha256;
@@ -45,28 +54,21 @@ pub fn validate_source_fingerprints(paths: &RunPaths, sources: &SourceRecord) ->
 }
 
 pub fn capture_sources(paths: &RunPaths, base_url: &str) -> Result<SourceRecord> {
-    let client = JsonHttpClient::new(base_url, Duration::from_secs(120), 5)?;
-    client.set_request_interval(REQUEST_INTERVAL)?;
-    let versions = client.get_json("/v1/assets/client-versions", &BTreeMap::new())?;
-    let version = array(&versions)?
-        .iter()
-        .filter_map(Value::as_u64)
-        .max()
-        .ok_or_else(|| Error::new("Client version response has no numeric version"))?;
-    let parameters = BTreeMap::from([("client_version".into(), version.into())]);
-    let mut hero_parameters = parameters.clone();
-    hero_parameters.insert("only_active".into(), true.into());
-    let heroes = client.get_json("/v1/assets/heroes", &hero_parameters)?;
-    let items = client.get_json("/v1/assets/items", &parameters)?;
-    let ranks = client.get_json("/v1/assets/ranks", &parameters)?;
-    let patches = client.get_json("/v2/patches", &BTreeMap::new())?;
-    let openapi = client.get_json("/openapi.json", &BTreeMap::new())?;
+    let SourceResponses {
+        client_version,
+        client_versions,
+        heroes,
+        items,
+        ranks,
+        patches,
+        openapi,
+    } = request_source_responses(base_url)?;
     let heroes = select_asset_rows(&heroes, is_active_hero)?;
     let shop_items = select_asset_rows(&items, is_shop_item)?;
     let active_heroes = u64::try_from(heroes.len())?;
     let shop_item_count = u64::try_from(shop_items.len())?;
     let payloads = [
-        versions,
+        client_versions,
         heroes.into(),
         items,
         shop_items.into(),
@@ -80,7 +82,7 @@ pub fn capture_sources(paths: &RunPaths, base_url: &str) -> Result<SourceRecord>
         source_sha256.insert(name.to_owned(), fingerprint(&payload)?);
     }
     Ok(SourceRecord {
-        client_version: version,
+        client_version,
         active_heroes,
         shop_items: shop_item_count,
         source_sha256,

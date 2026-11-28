@@ -130,3 +130,21 @@ message = "Use synchronous operations and standard threads."
 doc = "AGENTS.md"
 severity = "error"
 check-inline = true
+
+[[deny-attr]]
+name = "linked-executable-checks"
+files = ["crates/**/*.rs"]
+attrs = ["path"]
+message = "Use a normal module or link the owning crate."
+doc = "AGENTS.md"
+severity = "error"
+
+[[restrict-use]]
+name = "guide-catalog-dependencies"
+files = ["crates/deadlock-guides/src/hero_build.rs"]
+deny = ["crate::**", "super::**"]
+except = ["crate::ability_order::**", "super::ability_order::**"]
+message = "Catalog validation must own its rules and use only shared ability order rules."
+doc = "docs/architecture.md"
+severity = "error"
+check-inline = true

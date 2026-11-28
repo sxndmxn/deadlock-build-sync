@@ -4,8 +4,8 @@ use std::fs;
 use deadlock_build_sync::{CATALOG_FILE, write_build_artifacts};
 use deadlock_data::{Error, Result, fingerprint};
 use deadlock_guides::{
-    BEST_TITLE_PREFIX, BuildContrast, BuildRules, HERO_BUILD_METHOD, HERO_BUILD_SCHEMA_VERSION,
-    HeroBuildCatalog, ItemStatistics, build_hero_presentation, display_title,
+    BuildContrast, BuildRules, HERO_BUILD_METHOD, HERO_BUILD_SCHEMA_VERSION, HeroBuildCatalog,
+    ItemStatistics, build_hero_presentation,
 };
 use deadlock_steam::{
     BuildIdentity, BuildKey, CacheLocation, CacheUpdate, CacheUpdateRequest, ManagedBuild,
@@ -125,7 +125,7 @@ fn check_build_contrasts(catalog: &HeroBuildCatalog) -> Result<()> {
     let presentation =
         build_hero_presentation(&catalog.heroes[0], catalog, "snapshot", "Reference")?;
     // The title carries the BEST mark. A main build has no line against itself.
-    if !presentation.content().name.contains(BEST_TITLE_PREFIX)
+    if !presentation.content().name.contains("BEST ")
         || presentation.content().description.contains("BEST")
         || presentation.content().description.contains("VS MAIN BUILD")
     {
@@ -196,11 +196,11 @@ fn check_variant_exports(catalog: &HeroBuildCatalog) -> Result<()> {
         .filter_map(|line| line.strip_prefix("# "))
         .collect::<Vec<_>>();
     if titles
-        != catalog
-            .heroes
-            .iter()
-            .map(|build| display_title(build, catalog))
-            .collect::<Vec<_>>()
+        != [
+            "BEST Reference build",
+            "Second ability build",
+            "Early item build",
+        ]
     {
         return Err(Error::new("Markdown export lost a build variant"));
     }
