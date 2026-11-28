@@ -14,6 +14,7 @@ use crate::refresh_configuration::{
     Cohort, DUCKLAKE_URL, ExtractionResources, GAME_MODE, MATCH_MODE, RunPaths,
 };
 use crate::run_manifest::ExtractionRecord;
+use crate::sources::SHOP_ITEMS_FILE;
 use crate::sql_resources::sql;
 
 /// 64 threads read one day of remote rows 3.8 times faster than 8 threads, at equal bytes.
@@ -282,7 +283,7 @@ fn build_cohort_parameters(cohort: &Cohort) -> Parameters {
 }
 
 fn load_item_assets(database: &AnalysisDatabase, paths: &RunPaths) -> Result<()> {
-    let document = read_json(&paths.raw.join("items.json"))?;
+    let document = read_json(&paths.raw.join(SHOP_ITEMS_FILE))?;
     let rows = array(&document)?
         .iter()
         .map(build_item_asset_row)

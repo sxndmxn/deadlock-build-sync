@@ -21,6 +21,7 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 | Consolidate presentation ownership | The CLI formatted Markdown through guide functions that no other crate needs. | Complete |
 | Remove guide dependency cycles | Catalog validation depended on ability selection and Steam presentation. Both depended on the catalog. | Complete |
 | Move source requests to input | Analysis constructed API paths and client-version queries for source capture. | Complete |
+| Centralize recorded source names | Capture and production repeated snapshot file names. Refresh and production also repeated the patch read. | Complete |
 | Compare persisted JSON readers | Four typed file readers share bounded JSON loading. The original checkout has a typed reader and two migrated callers. | Pending integration of existing edits |
 | Link executable checks to production | Three analysis checks and two CLI safety checks compiled production modules through `#[path]`. | Complete |
 | Define tool versions once | The gate, CI installation, and contributor instructions repeated versions. | Complete |
@@ -103,6 +104,14 @@ Data owns home validation, the state directory name, and the trace reader and wr
 Both trace summary modes and three path error cases matched the baseline. New traces retained the expected event order. The offline build replay matched all recorded outputs. The gate reached the existing cargo-deny advisory.
 
 Commit subject is `refactor(data): own state paths and trace formats`.
+
+### Centralize the recorded source contract
+
+The snapshot module owns the file names and the patch reader. Capture, verification, extraction, and production use these definitions. Independent review confirmed the file order, patch cutoff, and dependency direction.
+
+The gate reached the existing cargo-deny advisory. The Nov 27 replay matched the baseline.
+
+Commit subject is `refactor(analysis): share recorded source file names`.
 
 ## Audit disposition
 

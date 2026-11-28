@@ -1,24 +1,34 @@
 use std::collections::BTreeMap;
 
 use deadlock_data::{
-    Error, Result, array, atomic_write_json, fingerprint, integer, read_json, validate_sha256,
+    Error, Patch, Result, array, atomic_write_json, fingerprint, integer, read_json,
+    validate_sha256,
 };
-use deadlock_input::{SourceResponses, request_source_responses};
+use deadlock_input::{SourceResponses, parse_patch_feed, request_source_responses};
 use serde_json::Value;
 
 use crate::refresh_configuration::RunPaths;
 use crate::run_manifest::SourceRecord;
 
+pub const HEROES_FILE: &str = "heroes.json";
+pub const ITEM_ASSETS_FILE: &str = "items-all.json";
+pub const SHOP_ITEMS_FILE: &str = "items.json";
+const PATCHES_FILE: &str = "patches.json";
+
 /// The API responses that a run captures in its `raw` directory, in capture order.
 pub const SOURCE_FILES: [&str; 7] = [
     "client_versions.json",
-    "heroes.json",
-    "items-all.json",
-    "items.json",
+    HEROES_FILE,
+    ITEM_ASSETS_FILE,
+    SHOP_ITEMS_FILE,
     "ranks.json",
-    "patches.json",
+    PATCHES_FILE,
     "openapi.json",
 ];
+
+pub fn read_snapshot_patch(paths: &RunPaths, as_of: i64) -> Result<Patch> {
+    parse_patch_feed(&read_json(&paths.raw.join(PATCHES_FILE))?, Some(as_of))
+}
 
 pub fn validate_source_fingerprints(paths: &RunPaths, sources: &SourceRecord) -> Result<()> {
     let hashes = &sources.source_sha256;

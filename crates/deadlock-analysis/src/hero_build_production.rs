@@ -9,7 +9,7 @@ use deadlock_guides::{
     BuildCohort, BuildEvaluation, BuildRules, BuildTagCatalog, CounterEvidence, HERO_BUILD_METHOD,
     HERO_BUILD_SCHEMA_VERSION, HeroBuild, HeroBuildCatalog, assign_build_focus, assign_build_tags,
 };
-use deadlock_input::{ApiOptions, DeadlockApi, parse_patch_feed};
+use deadlock_input::{ApiOptions, DeadlockApi};
 
 use crate::api_inputs::{AbilityRequest, ApiInputs, request_inputs};
 use crate::build_assembly::AssembledBuild;
@@ -25,6 +25,7 @@ use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::run_inputs::{load_assembly_inputs, open_run_database};
 use crate::run_manifest::RunManifest;
 use crate::run_study::RunStudy;
+use crate::sources::{HEROES_FILE, ITEM_ASSETS_FILE, read_snapshot_patch};
 
 /// Produces a main build and distinct supported variants for each active hero.
 ///
@@ -44,9 +45,9 @@ pub fn produce_hero_builds(
     let manifest = RunManifest::read(paths)?;
     let ranks = manifest.cohort.ranks()?;
     let as_of = parse_timestamp(&manifest.cohort.as_of)?;
-    let patch = parse_patch_feed(&read_json(&paths.raw.join("patches.json"))?, Some(as_of))?;
+    let patch = read_snapshot_patch(paths, as_of)?;
     let client_version = manifest.sources.client_version;
-    let heroes = read_hero_names(&paths.raw.join("heroes.json"))?;
+    let heroes = read_hero_names(&paths.raw.join(HEROES_FILE))?;
     let mut api = build_api(api_base_url, ranks, client_version, as_of)?;
     let mut api_inputs = ApiInputs::load(paths)?;
     let main_requests = heroes
@@ -85,7 +86,7 @@ pub fn produce_hero_builds(
         )?);
     }
     api_inputs.save(paths)?;
-    let assets = read_json(&paths.raw.join("items-all.json"))?;
+    let assets = read_json(&paths.raw.join(ITEM_ASSETS_FILE))?;
     let assets = assets
         .as_array()
         .ok_or_else(|| Error::new("Item assets must be an array"))?;

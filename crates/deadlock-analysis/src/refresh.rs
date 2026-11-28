@@ -3,15 +3,14 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use deadlock_data::{Error, Result, parse_timestamp, read_json, trace_operation};
-use deadlock_input::parse_patch_feed;
+use deadlock_data::{Error, Result, parse_timestamp, trace_operation};
 
 use crate::extraction::extract_cohort;
 use crate::refresh_configuration::{
     Cohort, RANK_RESET_AT, RefreshRequest, RunPaths, is_automatic_run_id,
 };
 use crate::run_manifest::{EXTRACTION_SQL_SHA256, MANIFEST_SCHEMA_VERSION, RunManifest};
-use crate::sources::{capture_sources, validate_source_fingerprints};
+use crate::sources::{capture_sources, read_snapshot_patch, validate_source_fingerprints};
 
 const RUN_LOCK_FILE: &str = ".refresh.lock";
 const UNLOCKED_RUN_MINIMUM_AGE: Duration = Duration::from_secs(3600);
@@ -178,7 +177,7 @@ fn capture_run(paths: &RunPaths, request: &RefreshRequest) -> Result<()> {
     let sources = trace_operation("analysis.capture_sources", Some("capture_sources"), || {
         capture_sources(paths, &request.api_base_url)
     })?;
-    let patch = parse_patch_feed(&read_json(&paths.raw.join("patches.json"))?, Some(as_of))?;
+    let patch = read_snapshot_patch(paths, as_of)?;
     // An explicit --since can start before the latest feed post, because the
     // feed also lists posts without balance changes, such as hero releases.
     let since = request

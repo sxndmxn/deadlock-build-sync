@@ -174,3 +174,7 @@ Arch-lint permits the catalog to import the ability order module. Other internal
 State fallback and Steam discovery validate the same home path. Data owns that check. The state workflow keeps its own error context.
 
 The trace reader uses the writer's file name, event names, and size limit. The CLI calls the complete trace operation and writes its output.
+
+## Share the recorded source file names
+
+The snapshot writer, fingerprint check, and production readers use the same names. Refresh and production read the patch through one function. The file contents, names, and patch cutoff remain compatible.
