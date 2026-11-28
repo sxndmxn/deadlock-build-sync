@@ -1,17 +1,14 @@
 use std::fmt::Write as _;
 
 use deadlock_data::Result;
-use deadlock_guides::{
-    BuildItem, HeroBuild, HeroBuildCatalog, MAIN_CORE_PANEL, ability_order, display_title,
-    evidence, format_soul_window, log_odds_to_win_points, main_comparison, phase_label,
-    play_around, rank_label, variant_note, win_rate,
-};
 
-/// Renders one hero build as Markdown with the values behind each item.
-///
-/// The sentences are the sentences of the Steam description. The tables add the numbers
-/// behind them.
-///
+use crate::build_text::{
+    MAIN_CORE_PANEL, ability_order, display_title, evidence, format_soul_window, main_comparison,
+    phase_label, play_around, rank_label, variant_note, win_rate,
+};
+use crate::hero_build::{BuildItem, HeroBuild, HeroBuildCatalog, log_odds_to_win_points};
+
+/// Renders one hero build and its supporting evidence as Markdown.
 /// # Errors
 /// Returns an error when item purchase counts are invalid.
 pub fn render_build_markdown(build: &HeroBuild, catalog: &HeroBuildCatalog) -> Result<String> {

@@ -140,3 +140,7 @@ The alternative was to retain the independent SQL list and check it at run time.
 Production needed the same default development and all-match fits already available from `RunStudy`. Production supplies its existing inputs after it closes DuckDB. This shares the two fits and avoids a second database connection.
 
 Research keeps its separate model calls for experimental settings and subsets. The default development fit uses the same fold membership and input order in both workflows.
+
+## Keep build rendering in guides
+
+Markdown and Steam display related build evidence in different formats. Their shared text rules now stay inside guides. The CLI consumes one complete Markdown document per build and keeps file layout and directory replacement.

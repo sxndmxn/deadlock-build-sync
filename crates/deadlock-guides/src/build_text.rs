@@ -62,7 +62,7 @@ pub fn variant_note(build: &HeroBuild) -> Result<Option<String>> {
 }
 
 /// The start of the title of the BEST build of a hero with several builds.
-pub const BEST_TITLE_PREFIX: &str = "BEST ";
+const BEST_TITLE_PREFIX: &str = "BEST ";
 
 /// Returns the build title, with the BEST mark when the build is the BEST build of its hero.
 ///
@@ -218,7 +218,7 @@ pub const fn phase_label(phase_s: u32) -> &'static str {
 
 /// Souls in thousands, for example `18k`. Values below 1000 stay exact.
 #[must_use]
-pub fn format_souls(value: u32) -> String {
+fn format_souls(value: u32) -> String {
     if value >= 1000 {
         format!("{}k", (value + 500) / 1000)
     } else {

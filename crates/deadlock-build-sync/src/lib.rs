@@ -2,7 +2,6 @@
 #![deny(warnings)]
 
 mod artifact_transaction;
-mod build_markdown;
 mod build_workflow;
 mod cli;
 mod cli_arguments;
