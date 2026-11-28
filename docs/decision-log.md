@@ -134,3 +134,9 @@ Not done, with the reason:
 Assembly, evaluation, and research use different subsets of the same match snapshot times. One Rust module defines the times and checks the subset relations at compile time.
 
 The alternative was to retain the independent SQL list and check it at run time. A bound SQL parameter lets the Rust policy set the query times directly. The query remains in the build SQL, so its change keeps existing extraction fingerprints valid.
+
+## Share the default model estimates
+
+Production needed the same default development and all-match fits already available from `RunStudy`. Production supplies its existing inputs after it closes DuckDB. This shares the two fits and avoids a second database connection.
+
+Research keeps its separate model calls for experimental settings and subsets. The default development fit uses the same fold membership and input order in both workflows.

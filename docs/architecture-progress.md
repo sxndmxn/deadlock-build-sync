@@ -17,7 +17,7 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 | Task | Evidence | Status |
 | --- | --- | --- |
 | Define landmark policy once | The assembly and evaluation constants overlap. The landmark query listed all snapshot times again. | Complete |
-| Share model preparation | Production separately creates the default development and all-match fits available in `RunStudy`. | Ready |
+| Share model preparation | Production separately created the default development and all-match fits available in `RunStudy`. | Complete |
 | Consolidate presentation ownership | The CLI formats Markdown with guide functions that no other crate needs. | Ready |
 | Move source requests to input | Analysis constructs API paths and client-version queries for source capture. | Ready |
 | Compare persisted JSON readers | Several readers validate JSON with different compatibility rules. The original checkout also contains JSON and DuckDB changes. | Ready for inspection |
@@ -42,6 +42,14 @@ The landmark module owns all eight snapshot times and each subset. Production an
 The gate reached the existing cargo-deny advisory. The Nov 27 replay produced byte-identical catalog, Markdown, and Steam presentation files.
 
 Commit subject is `refactor(analysis): define landmark policy once`.
+
+### Share default model preparation
+
+Production uses the same development and all-match fits as research. It closes DuckDB before fitting. Independent review verified fold membership, state order, and the scope of temporary allocations.
+
+The gate reached the existing cargo-deny advisory. The Nov 27 replay reproduced the catalog, Markdown, and Steam presentation. The development fit now uses the same progress message in both workflows.
+
+Commit subject is `refactor(analysis): share default model preparation`.
 
 ## Record for each batch
 

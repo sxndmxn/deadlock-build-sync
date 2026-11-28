@@ -12,18 +12,19 @@ use deadlock_guides::{
 use deadlock_input::{ApiOptions, DeadlockApi, parse_patch_feed};
 
 use crate::api_inputs::{AbilityRequest, ApiInputs, request_inputs};
-use crate::build_assembly::{AssembledBuild, PurchaseMedians};
+use crate::build_assembly::AssembledBuild;
 use crate::build_evaluation::{evaluate_build, evaluate_contrast, shrink_evaluations};
 use crate::build_variants::VariantSelection;
 use crate::counter_items::{CounterGroups, estimate_counter_evidence, select_counter_panels};
 use crate::hero_assembly::{AssemblyContext, HeroAssembly};
-use crate::item_effects::{ItemCatalog, LandmarkState, estimate_item_effects};
+use crate::item_effects::LandmarkState;
 use crate::item_imbues::{ItemImbues, attach_item_imbues, load_item_imbues};
 use crate::item_statistics::{HeroItemStatistics, attach_item_statistics, load_item_statistics};
 use crate::landmarks::PHASES;
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::run_inputs::{load_assembly_inputs, open_run_database};
 use crate::run_manifest::RunManifest;
+use crate::run_study::RunStudy;
 
 /// Produces a main build and distinct supported variants for each active hero.
 ///
@@ -167,13 +168,8 @@ fn assemble_from_database(
     let imbues = load_item_imbues(&database, &parameters)?;
     let statistics = load_item_statistics(&database, &parameters)?;
     drop(database);
-    let (builds, counter_evidence) = assemble_hero_builds(
-        &inputs.states,
-        &inputs.catalog,
-        &inputs.medians,
-        heroes,
-        selection,
-    )?;
+    let study = RunStudy::from_inputs(inputs);
+    let (builds, counter_evidence) = assemble_hero_builds(&study, heroes, selection)?;
     Ok(LocalBuilds {
         builds,
         counter_evidence,
@@ -184,24 +180,18 @@ fn assemble_from_database(
 
 /// Assembles the builds of each hero and adds counter panels for groups that pass the run test.
 fn assemble_hero_builds(
-    states: &[LandmarkState],
-    catalog: &ItemCatalog,
-    medians: &PurchaseMedians,
+    study: &RunStudy,
     heroes: &BTreeMap<u64, String>,
     selection: VariantSelection,
 ) -> Result<(Vec<HeroBuild>, Vec<CounterEvidence>)> {
-    let development = states
-        .iter()
-        .filter(|state| !state.is_test())
-        .collect::<Vec<_>>();
-    eprintln!("Estimating item effects for the held-out test");
-    let development_effects = estimate_item_effects(&development, catalog, &PHASES)?;
-    eprintln!("Estimating item effects from all matches");
-    let all = states.iter().collect::<Vec<_>>();
-    let effects = estimate_item_effects(&all, catalog, &PHASES)?;
+    let states = study.states();
+    let catalog = study.catalog();
+    let medians = study.medians();
+    let development_effects = study.development_effects()?;
+    let effects = study.all_effects()?;
     let context = AssemblyContext {
-        effects: &effects,
-        development_effects: &development_effects,
+        effects,
+        development_effects,
         catalog,
         medians,
         selection,
@@ -232,10 +222,11 @@ fn assemble_hero_builds(
     });
     eprintln!("Testing counter item groups");
     let groups = CounterGroups::from_catalog(catalog);
+    let all = states.iter().collect::<Vec<_>>();
     let evidence = estimate_counter_evidence(&all, catalog, &groups)?;
     for build in &mut builds {
         build.counters =
-            select_counter_panels(build, &effects, catalog, medians, &groups, &evidence);
+            select_counter_panels(build, effects, catalog, medians, &groups, &evidence);
     }
     Ok((builds, evidence))
 }

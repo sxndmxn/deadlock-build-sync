@@ -35,7 +35,7 @@ graph TD
 | Analysis | `extraction`, `database`, `sql_resources`, `run_inputs` | Copy match data from DuckLake, maintain the remote-file cache, and read typed local analysis inputs. |
 | Analysis | `item_effects`, `ridge_logistic`, `item_imbues`, `item_statistics` | Estimate effects, select supported imbue targets, and count item purchases and wins. |
 | Analysis | `hero_build_production`, `hero_assembly`, `build_assembly`, `build_variants`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
-| Analysis | `run_study`, `experiments` | Read recorded runs and compare the effects, models, and build choices used in research. |
+| Analysis | `run_study`, `experiments` | Prepare default model inputs for production and research. Compare models and build choices in experiments. |
 | Guides | `hero_build`, `ability_focus`, `ability_order`, `build_tags`, `build_tag_catalog` | Own the catalog contract and select the build's ability focus, ability order, and tags. |
 | Guides | `build_title`, `build_text`, `hero_presentation`, `presentation`, `mechanics_text` | Format validated evidence, define the panel layout, and produce the Steam presentation and managed trailer. |
 | Steam | `cache_discovery`, `cache_location`, `steam_identity`, `process_check` | Resolve the local Steam account and files. Check that Deadlock has stopped before a write. |
