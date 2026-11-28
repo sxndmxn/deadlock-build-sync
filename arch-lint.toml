@@ -130,3 +130,11 @@ message = "Use synchronous operations and standard threads."
 doc = "AGENTS.md"
 severity = "error"
 check-inline = true
+
+[[deny-attr]]
+name = "linked-executable-checks"
+files = ["crates/**/*.rs"]
+attrs = ["path"]
+message = "Use a normal module or link the owning crate."
+doc = "AGENTS.md"
+severity = "error"

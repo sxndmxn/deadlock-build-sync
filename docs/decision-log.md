@@ -150,3 +150,9 @@ Markdown and Steam display related build evidence in different formats. Their sh
 Input owns endpoint names, parameters, and HTTP timing. Analysis owns the exact payloads it stores, its asset filters, and its source fingerprints. The source request capability preserves the longer timeout and retry limit used during capture.
 
 The original checkout already has a typed JSON reader in progress. Integrate that change before migrating other typed file readers. Keep run, catalog, recorded-input, and backup validation with their respective owners.
+
+## Link executable checks to their owning crate
+
+The analysis reference feature exposes three isolated checks without exporting database or model internals. The normal build excludes those entry points. The artifact fixture reaches the public writer and CLI. The Steam fixture compares reviewed wire bytes.
+
+Cargo examples use the standard module layout. Arch-lint rejects the path attribute because it can compile another crate's source under different settings.

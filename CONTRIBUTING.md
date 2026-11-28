@@ -1,6 +1,7 @@
 # Contributing
 
 Follow the language, naming, safety, and verification requirements in [AGENTS.md](AGENTS.md).
+See [Architecture](docs/architecture.md) for crate and state ownership.
 
 ## Development setup
 
@@ -39,6 +40,8 @@ Counter checks cover the panel order, one item and one evidence record for each 
 The analysis executable checks imbue selection with an isolated purchase database and reference assets.
 The strategy executable checks distinct item combinations, unique player counts, stable selection, heroes with only one observed strategy, the distinct item count and cost share rules, the build limit, the generic build of a hero without effects, and the production re-assembly that drops a similar strategy.
 The item statistics executable checks purchase counts, rank filters, calibration exclusion, variant consistency, legacy display, and invalid counts.
+Use `--features reference-checks` to run the analysis reference examples directly.
+The repository gate enables this feature for the three analysis checks.
 The checks do not read or write live Steam files.
 Fixture checks do not certify live builds.
 

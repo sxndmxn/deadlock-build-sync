@@ -75,4 +75,4 @@ The workspace uses synchronous Rust and DuckDB SQL. Clap defines CLI inputs. Ser
 
 The shared gate runs rustfmt, Clippy, Arch-lint, Rust code analysis, SQLFluff, Rust documentation, builds, executable fixtures, and cargo-deny. CI runs the same gate with release archive verification. Cargo enforces an acyclic crate graph. [Contributor instructions](../CONTRIBUTING.md) list the commands.
 
-Executable fixtures cover production entry points and selected internal contracts. Keep held-out research comparisons separate from tests of serialization, recovery, and data preservation. [Architecture progress](architecture-progress.md) records the known gaps and their verification.
+Executable fixtures link the owning crate. The optional analysis reference feature exposes three check entry points. The default build omits them. Keep held-out research comparisons separate from tests of serialization, recovery, and data preservation. [Architecture progress](architecture-progress.md) records the known gaps and their verification.

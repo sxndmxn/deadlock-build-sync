@@ -136,6 +136,7 @@ It must not damage or discard user-owned Steam data.
   Fixture validation does not certify live builds.
 - Do not add unit tests until the user requests them.
   Verify correctness and safety changes with isolated executable checks and existing reference fixtures.
+  Link the owning crate in executable checks. Use the standard Rust module layout.
 - Run formatting, strict Clippy, Arch-lint, Rust code analysis, SQLFluff, documentation, dependency, and default-build checks before delivery.
   Run `bash scripts/check_repository.sh` with the tools documented in [CONTRIBUTING.md](CONTRIBUTING.md).
   CI runs the same script with `--release`.

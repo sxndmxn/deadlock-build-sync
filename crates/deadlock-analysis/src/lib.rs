@@ -17,6 +17,8 @@ mod item_effects;
 mod item_imbues;
 mod item_statistics;
 mod landmarks;
+#[cfg(feature = "reference-checks")]
+pub mod reference_checks;
 mod refresh;
 mod refresh_configuration;
 mod ridge_logistic;

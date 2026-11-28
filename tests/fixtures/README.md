@@ -13,5 +13,9 @@ These checks do not certify live builds.
 It includes MAIN CORE and situational imbue targets, plus an item without a target.
 The safety executable checks catalog validation, JSON serialization, and the native Steam fields.
 It also checks ability focus, conflicting targets, reload exclusion, upgrade order separation, and title character limits.
-Run `cargo run --package deadlock-analysis --example check_imbues` to check selection with an isolated database.
+
+`imbue-steam-build.pb.b64` records the encoded Steam build for the same catalog.
+The reference includes item 10 with ability 101, item 16 without a target, and item 17 with ability 102.
+The safety executable compares the complete encoded message with the reference.
+Run the isolated imbue check with `cargo run --package deadlock-analysis --features reference-checks --example check_imbues`.
 This check verifies purchase filters, hero separation, evidence thresholds, and current asset restrictions.

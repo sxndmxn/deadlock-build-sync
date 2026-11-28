@@ -1,27 +1,32 @@
 #![forbid(unsafe_code)]
 
-#[path = "check_safety/artifact_checks.rs"]
+use clap::Parser as _;
+use deadlock_build_sync::{Cli, run_cli};
+use deadlock_data::Error;
+
+const REFERENCE_CLI: &str = "--reference-cli";
+
 mod artifact_checks;
-#[path = "check_safety/counter_checks.rs"]
 mod counter_checks;
-#[path = "check_safety/focus_checks.rs"]
 mod focus_checks;
-#[path = "check_safety/freshness_checks.rs"]
 mod freshness_checks;
-#[path = "check_safety/imbue_checks.rs"]
 mod imbue_checks;
-#[path = "check_safety/layout_checks.rs"]
 mod layout_checks;
-#[path = "check_safety/reference_data.rs"]
 mod reference_data;
-#[path = "check_safety/resume_checks.rs"]
 mod resume_checks;
-#[path = "check_safety/steam_checks.rs"]
 mod steam_checks;
-#[path = "check_safety/variant_checks.rs"]
 mod variant_checks;
 
 fn main() -> deadlock_data::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == REFERENCE_CLI)
+    {
+        let cli = Cli::try_parse_from(std::env::args_os().skip(1))
+            .map_err(|error| Error::new(error.to_string()))?;
+        return run_cli(&cli).map(|_| ());
+    }
+
     artifact_checks::check_artifact_recovery()?;
     resume_checks::check_resume_sources()?;
     freshness_checks::check_installation_freshness()?;

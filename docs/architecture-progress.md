@@ -21,7 +21,7 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 | Consolidate presentation ownership | The CLI formatted Markdown through guide functions that no other crate needs. | Complete |
 | Move source requests to input | Analysis constructed API paths and client-version queries for source capture. | Complete |
 | Compare persisted JSON readers | Four typed file readers share bounded JSON loading. The original checkout has a typed reader and two migrated callers. | Pending integration of existing edits |
-| Link executable checks to production | Three analysis checks and two CLI safety checks compile modules directly through `#[path]`. | Ready |
+| Link executable checks to production | Three analysis checks and two CLI safety checks compiled production modules through `#[path]`. | Complete |
 | Define tool versions once | The gate, CI installation, and contributor instructions repeat versions. | Ready |
 | Check configuration, traces, errors, and permissions | The CLI and library boundaries include path defaults, trace contracts, and distinct retry policies. | Ready for inspection |
 | Review cache, storage, and research exceptions | The existing decision log identifies compatibility and experiment-specific behavior. | Ready for inspection |
@@ -66,6 +66,16 @@ Input owns the six requests and their shared endpoint names. Analysis still owns
 The gate reached the existing cargo-deny advisory. The Nov 27 replay matched the baseline catalog, Markdown, and Steam presentation.
 
 Commit subject is `refactor(input): own source capture requests`.
+
+### Link executable checks to production
+
+Five checks now use linked production code or a fixed wire reference. The analysis checks use the optional `reference-checks` feature. Default CLI builds exclude it.
+
+The artifact fixture verifies recovery, lock refusal, and rejection before extraction through the CLI. It uses a temporary state directory. Independent review decoded the wire reference and confirmed the three expected imbue fields.
+
+Arch-lint rejected the old source inclusions with the new rule. The migrated tree passed Arch-lint. The gate passed the executable checks with tracing enabled in the parent environment. Cargo-deny reported the baseline advisory.
+
+Commit subject is `test: link executable checks to production code`.
 
 ## Record for each batch
 

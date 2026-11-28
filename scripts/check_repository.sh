@@ -73,6 +73,8 @@ uvx --from sqlfluff==4.3.0 sqlfluff parse crates/deadlock-analysis/sql --format 
     jaq -e 'all(.. | objects; has("wildcard_expression") | not)'
 cargo doc --workspace --all-features --no-deps --locked
 cargo build --workspace --bins --examples --locked
+cargo build --workspace --locked --features deadlock-analysis/reference-checks \
+    --example check_imbues --example check_variants --example check_item_statistics
 debug_directory=${CARGO_TARGET_DIR:-target}/debug
 "$debug_directory/examples/check_imbues"
 "$debug_directory/examples/check_variants"
