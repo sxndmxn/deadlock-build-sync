@@ -1,0 +1,40 @@
+# Architecture progress
+
+The refactoring baseline is `857b277`. Work takes place on `refactor/architecture-governance` in a separate worktree. The original checkout retains the owner's uncommitted changes.
+
+[Architecture](architecture.md) describes the ownership and contracts. [Decision log](decision-log.md) records implementation decisions.
+
+## Verification baseline
+
+1. `bash scripts/check_vision.sh` passed.
+2. `bash scripts/check_repository.sh` failed only at cargo-deny. Formatting, complexity, Clippy, architecture, SQL, documentation, builds, executable fixtures, and CLI help passed.
+3. Cargo-deny passed its dependency ban, license, and source checks. Its advisory check failed on the unmaintained status of `chrono`. DuckDB and Arrow also depend on `chrono`. [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+
+4. The offline Nov 27 replay passed. It produced 85 builds for 42 heroes, 42 Markdown files, and the Steam presentation.
+
+## Task pool
+
+| Task | Evidence | Status |
+| --- | --- | --- |
+| Define landmark policy once | The assembly and evaluation constants overlap. The landmark query lists all snapshot times again. | Ready |
+| Share model preparation | Production separately creates the default development and all-match fits available in `RunStudy`. | Ready |
+| Consolidate presentation ownership | The CLI formats Markdown with guide functions that no other crate needs. | Ready |
+| Move source requests to input | Analysis constructs API paths and client-version queries for source capture. | Ready |
+| Compare persisted JSON readers | Several readers validate JSON with different compatibility rules. The original checkout also contains JSON and DuckDB changes. | Ready for inspection |
+| Link executable checks to production | Three analysis checks and two CLI safety checks compile modules directly through `#[path]`. | Ready |
+| Define tool versions once | The gate, CI installation, and contributor instructions repeat versions. | Ready |
+| Check configuration, traces, errors, and permissions | The CLI and library boundaries include path defaults, trace contracts, and distinct retry policies. | Ready for inspection |
+| Review cache, storage, and research exceptions | The existing decision log identifies compatibility and experiment-specific behavior. | Ready for inspection |
+| Resolve the dependency advisory | The baseline check rejects `chrono`. A replacement must account for the DuckDB and Arrow dependency chain. | Pending dependency decision |
+
+## Completed batches
+
+### Record architecture and baseline
+
+The architecture map records the existing boundaries and storage contracts. Independent review confirmed the crate graph and safety ownership. The review corrected the wording for catalog identity, freshness, and the dependency gate.
+
+Commit subject is `docs: record architecture and baseline verification`.
+
+## Record for each batch
+
+Record the affected contract and callers, selected option, deleted code, review result, exact checks, and commit subject. Group changes that solve one ownership problem.
