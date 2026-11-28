@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use deadlock_data::{ObservationCounts, Result};
+use deadlock_data::{Error, ObservationCounts, Result};
 use serde_json::Value;
 
 /// A hero has four abilities, and each one takes four upgrades.
@@ -23,6 +23,23 @@ pub fn is_complete_ability_order(ability_ids: &[u64]) -> bool {
         && counts
             .values()
             .all(|count| *count == usize::from(UPGRADES_PER_ABILITY))
+}
+
+pub fn first_fully_upgraded_ability(path: &[u64]) -> Result<u64> {
+    if !is_complete_ability_order(path) {
+        return Err(Error::new(
+            "Ability path is not a complete four-ability path",
+        ));
+    }
+    let mut counts = BTreeMap::<u64, usize>::new();
+    for id in path {
+        let count = counts.entry(*id).or_default();
+        *count += 1;
+        if *count == usize::from(UPGRADES_PER_ABILITY) {
+            return Ok(*id);
+        }
+    }
+    Err(Error::new("Ability path does not complete an ability"))
 }
 
 /// A complete ability order and the matches that follow it to the end.

@@ -19,6 +19,7 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 | Define landmark policy once | The assembly and evaluation constants overlap. The landmark query listed all snapshot times again. | Complete |
 | Share model preparation | Production separately created the default development and all-match fits available in `RunStudy`. | Complete |
 | Consolidate presentation ownership | The CLI formatted Markdown through guide functions that no other crate needs. | Complete |
+| Remove guide dependency cycles | Catalog validation depended on ability selection and Steam presentation. Both depended on the catalog. | Complete |
 | Move source requests to input | Analysis constructed API paths and client-version queries for source capture. | Complete |
 | Compare persisted JSON readers | Four typed file readers share bounded JSON loading. The original checkout has a typed reader and two migrated callers. | Pending integration of existing edits |
 | Link executable checks to production | Three analysis checks and two CLI safety checks compiled production modules through `#[path]`. | Complete |
@@ -84,6 +85,16 @@ The shared gate installs the pinned tools when requested. CI and contributor ins
 Independent review verified both modes. A mock Cargo command received the six expected locked installs. Shell syntax and the executable checks passed. Cargo-deny reported the baseline advisory.
 
 Commit subject is `build: share verification tool configuration`.
+
+### Remove guide dependency cycles
+
+Catalog validation owns the build path and focus support rules. Ability order owns the first complete upgrade. Presentation owns panel names. These moves removed the catalog dependencies on its callers.
+
+Independent review confirmed the dependency direction and rule semantics. The import check rejected the previous dependencies, relative imports, and a crate-root re-export. The syntax check rejected asynchronous blocks and await expressions in reference sources. It accepted an inert macro token.
+
+The gate reached the existing cargo-deny advisory. The Nov 27 replay matched the baseline catalog, Markdown, and Steam presentation.
+
+Commit subject is `refactor(guides): remove catalog dependency cycles`.
 
 ## Record for each batch
 

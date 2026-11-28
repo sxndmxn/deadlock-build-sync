@@ -8,15 +8,6 @@ use deadlock_data::{Error, Rank, RankRange, Result};
 use crate::build_title::MAX_BUILD_NAME_CHARACTERS;
 use crate::hero_build::{HeroBuild, HeroBuildCatalog, log_odds_to_win_points};
 
-/// The first panel of every build.
-pub const MAIN_CORE_PANEL: &str = "MAIN CORE";
-
-/// The situational panel of one shop tier.
-#[must_use]
-pub fn tier_panel_name(tier: u8) -> String {
-    format!("TIER {tier}")
-}
-
 /// The sentence that names the ability focus, the key item, and the power spike.
 ///
 /// # Errors

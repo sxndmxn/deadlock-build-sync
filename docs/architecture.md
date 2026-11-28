@@ -44,6 +44,8 @@ graph TD
 | Steam | `binary_reader`, `kv3_read`, `kv3_header`, `kv3_streams`, `kv3_decode`, `kv3_legacy`, `kv3_compression`, `kv3_value`, `kv3_encode` | Read and write Steam key-value binary formats. |
 | Steam | `protobuf_encode`, `protobuf_fields`, `protobuf_schema` | Serialize Steam build messages and read the fields needed to identify installed builds. |
 
+Catalog validation uses the shared ability order rule. Asset selection and presentation use the catalog. The architecture check rejects dependencies from the catalog to those callers.
+
 ## Command flows
 
 | Command | Flow |
@@ -73,6 +75,6 @@ The state root uses `XDG_STATE_HOME` or the home directory. CLI options select e
 
 The workspace uses synchronous Rust and DuckDB SQL. Clap defines CLI inputs. Serde handles JSON contracts. Prost defines Steam messages. The existing native codecs handle Steam cache data.
 
-The shared gate runs rustfmt, Clippy, Arch-lint, Rust code analysis, SQLFluff, Rust documentation, builds, executable fixtures, and cargo-deny. CI runs the same gate with release archive verification. Cargo enforces an acyclic crate graph. [Contributor instructions](../CONTRIBUTING.md) list the commands.
+The shared gate runs rustfmt, Clippy, Arch-lint, Rust code analysis, the syntax checks for asynchronous expressions, SQLFluff, Rust documentation, builds, executable fixtures, and cargo-deny. CI runs the same gate with release archive verification. Cargo enforces an acyclic crate graph. [Contributor instructions](../CONTRIBUTING.md) list the commands.
 
 Executable fixtures link the owning crate. The optional analysis reference feature exposes three check entry points. The default build omits them. Keep held-out research comparisons separate from tests of serialization, recovery, and data preservation. [Architecture progress](architecture-progress.md) records the known gaps and their verification.

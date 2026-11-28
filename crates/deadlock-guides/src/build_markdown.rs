@@ -3,10 +3,11 @@ use std::fmt::Write as _;
 use deadlock_data::Result;
 
 use crate::build_text::{
-    MAIN_CORE_PANEL, ability_order, display_title, evidence, format_soul_window, main_comparison,
-    phase_label, play_around, rank_label, variant_note, win_rate,
+    ability_order, display_title, evidence, format_soul_window, main_comparison, phase_label,
+    play_around, rank_label, variant_note, win_rate,
 };
 use crate::hero_build::{BuildItem, HeroBuild, HeroBuildCatalog, log_odds_to_win_points};
+use crate::presentation::MAIN_CORE_PANEL;
 
 /// Renders one hero build and its supporting evidence as Markdown.
 /// # Errors

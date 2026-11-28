@@ -1,26 +1,9 @@
 use deadlock_data::{Error, Result};
 use serde_json::Value;
 
-use crate::build_tags::first_fully_upgraded_ability;
+use crate::ability_order::first_fully_upgraded_ability;
 use crate::build_title::format_build_title;
 use crate::hero_build::{AbilityFocus, BuildItem, HeroBuild};
-
-/// Returns true when the CORE items support an ability focus.
-///
-/// The focus is supported when the key item imbues the ability, when two CORE items imbue it,
-/// or when the ability order upgrades it to the maximum first. Production and validation use
-/// this one rule.
-#[must_use]
-pub fn is_supported_focus(
-    ability_id: u64,
-    supporting_items: &[u64],
-    key_item_id: u64,
-    ability_ids: &[u64],
-) -> bool {
-    supporting_items.contains(&key_item_id)
-        || supporting_items.len() >= 2
-        || first_fully_upgraded_ability(ability_ids).ok() == Some(ability_id)
-}
 
 /// Assigns an inferred ability focus, its icon, and a title without the hero name.
 ///
@@ -62,12 +45,7 @@ fn select_ability_focus(build: &HeroBuild, assets: &[Value]) -> Option<AbilityFo
         return None;
     }
     let supporting_items = supporters.iter().map(|(item, _)| *item).collect::<Vec<_>>();
-    if !is_supported_focus(
-        ability_id,
-        &supporting_items,
-        build.key_item_id,
-        &build.ability_ids,
-    ) {
+    if !build.supports_ability_focus(ability_id, &supporting_items) {
         return None;
     }
     let ability = assets

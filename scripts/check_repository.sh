@@ -70,6 +70,15 @@ fi
 rust-code-analysis-cli -p crates -I '*.rs' -f error -j 2 |
     tee "$output_directory/parser-errors.txt"
 test ! -s "$output_directory/parser-errors.txt"
+
+for syntax in async_block await_expression; do
+    rust-code-analysis-cli -p crates -I '*.rs' -f "$syntax" -j 2 |
+        tee "$output_directory/$syntax.txt"
+    if test -s "$output_directory/$syntax.txt"; then
+        printf 'Rust source must use synchronous operations.\n' >&2
+        exit 1
+    fi
+done
 rust-code-analysis-cli -p crates -I '*.rs' -m -O json --pr \
     -o "$output_directory/metrics" -w -j 2
 source_count=$(fd --type f --extension rs . crates | wc -l)

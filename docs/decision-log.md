@@ -162,3 +162,9 @@ Cargo examples use the standard module layout. Arch-lint rejects the path attrib
 The repository gate owns the tool version table and the install command. CI installs from this table. Local setup uses the same command.
 
 The Rust version comes from the pinned toolchain file. The dependency policy retains the existing compatibility for local file and JSON utilities.
+
+## Remove catalog dependencies on guide presentation and selection
+
+Path identity belongs to the catalog. Focus support needs build state and the shared ability order rule. Panel names belong to presentation. Apply these rules at their owners to remove the guide cycles.
+
+Arch-lint permits the catalog to import the ability order module. Other internal modules can consume the catalog without a dependency in the opposite direction.
