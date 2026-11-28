@@ -8,8 +8,9 @@ use std::collections::BTreeSet;
 
 use deadlock_data::{Error, Result};
 
-use crate::build_assembly::{PHASES, PurchaseMedians};
+use crate::build_assembly::PurchaseMedians;
 use crate::item_effects::{EffectTable, ItemCatalog, LandmarkState, estimate_item_effects};
+use crate::landmarks::PHASES;
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::run_inputs::{AssemblyInputs, load_run_inputs};
 

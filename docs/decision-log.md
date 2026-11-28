@@ -128,3 +128,9 @@ Not done, with the reason:
 - `layout_checks` has no sizes for 3, 7 to 9, 11, or more than 14 items. The sizes come from the game and cannot be invented.
 - The `#[path]` includes in `check_imbues`, `check_item_statistics`, `check_variants`, `imbue_checks`, and `artifact_checks` compile private modules. They stay until the checks move behind public interfaces.
 - The examples `compare_key_item_signal`, `compare_situational_signal`, and `compare_variant_agreement` differ only by the function they call.
+
+## Define the match snapshot times in analysis
+
+Assembly, evaluation, and research use different subsets of the same match snapshot times. One Rust module defines the times and checks the subset relations at compile time.
+
+The alternative was to retain the independent SQL list and check it at run time. A bound SQL parameter lets the Rust policy set the query times directly. The query remains in the build SQL, so its change keeps existing extraction fingerprints valid.

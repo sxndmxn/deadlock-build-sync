@@ -1,5 +1,5 @@
 WITH landmarks AS (
-    SELECT unnest([360, 540, 720, 900, 1200, 1500, 1800, 2100]) AS landmark_s
+    SELECT unnest(cast($landmark_seconds AS INTEGER[])) AS landmark_s
 ),
 
 players AS (

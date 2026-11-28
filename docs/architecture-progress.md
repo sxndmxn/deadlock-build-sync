@@ -16,7 +16,7 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 
 | Task | Evidence | Status |
 | --- | --- | --- |
-| Define landmark policy once | The assembly and evaluation constants overlap. The landmark query lists all snapshot times again. | Ready |
+| Define landmark policy once | The assembly and evaluation constants overlap. The landmark query listed all snapshot times again. | Complete |
 | Share model preparation | Production separately creates the default development and all-match fits available in `RunStudy`. | Ready |
 | Consolidate presentation ownership | The CLI formats Markdown with guide functions that no other crate needs. | Ready |
 | Move source requests to input | Analysis constructs API paths and client-version queries for source capture. | Ready |
@@ -34,6 +34,14 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 The architecture map records the existing boundaries and storage contracts. Independent review confirmed the crate graph and safety ownership. The review corrected the wording for catalog identity, freshness, and the dependency gate.
 
 Commit subject is `docs: record architecture and baseline verification`.
+
+### Define landmark policy once
+
+The landmark module owns all eight snapshot times and each subset. Production and research use the same query with a bound list. Independent review verified the time order, integer type, and caller migration.
+
+The gate reached the existing cargo-deny advisory. The Nov 27 replay produced byte-identical catalog, Markdown, and Steam presentation files.
+
+Commit subject is `refactor(analysis): define landmark policy once`.
 
 ## Record for each batch
 

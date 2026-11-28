@@ -20,6 +20,8 @@ mod hero_assembly;
 )]
 #[path = "../src/item_effects.rs"]
 mod item_effects;
+#[path = "../src/landmarks.rs"]
+mod landmarks;
 #[expect(
     dead_code,
     reason = "The reference check supplies item effects without fitting a model."
@@ -29,7 +31,7 @@ mod ridge_logistic;
 
 use deadlock_data::{Error, Result};
 
-use build_assembly::{PHASES, PurchaseMedians, assemble_build, assemble_fallback_build};
+use build_assembly::{PurchaseMedians, assemble_build, assemble_fallback_build};
 use build_variants::{
     VariantGate, VariantSelection, assemble_item_variant, explain_item_variants,
     select_item_variants_with_rule,
@@ -38,6 +40,7 @@ use hero_assembly::{AssemblyContext, HeroAssembly};
 use item_effects::{
     ALL_HEROES, EffectTable, HeroLandmarkEffects, ItemAsset, ItemCatalog, LandmarkState,
 };
+use landmarks::PHASES;
 
 fn main() -> Result<()> {
     let catalog = create_items()?;

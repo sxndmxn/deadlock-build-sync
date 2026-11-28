@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use deadlock_data::{Error, RankRange, Result};
 
 use crate::build_assembly::{PurchaseMedian, PurchaseMedians};
-use crate::build_evaluation::EVALUATION_LANDMARKS;
 use crate::database::{AnalysisDatabase, Parameters};
 use crate::item_effects::{ItemCatalog, LandmarkState};
+use crate::landmarks::{EVALUATION_LANDMARKS, SNAPSHOT_LANDMARKS};
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::run_manifest::RunManifest;
 use crate::sql_resources::sql;
@@ -60,9 +60,13 @@ pub fn load_assembly_inputs(
     parameters: &Parameters,
 ) -> Result<AssemblyInputs> {
     eprintln!("Loading landmark states");
+    let mut snapshot_parameters = parameters.clone();
+    snapshot_parameters.insert(
+        "landmark_seconds".into(),
+        SqlValue::Text(serde_json::to_string(&SNAPSHOT_LANDMARKS)?),
+    );
     let states: Vec<LandmarkState> =
-        database.query_rows(sql!("builds/select_landmark_states"), parameters)?;
-    // The SQL landmark list must cover the evaluation landmarks, which cover the phases.
+        database.query_rows(sql!("builds/select_landmark_states"), &snapshot_parameters)?;
     let landmarks = states
         .iter()
         .map(|state| state.landmark_s)

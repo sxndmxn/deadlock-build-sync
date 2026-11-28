@@ -34,7 +34,7 @@ graph TD
 | Analysis | `refresh`, `refresh_configuration`, `run_manifest`, `sources`, `api_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
 | Analysis | `extraction`, `database`, `sql_resources`, `run_inputs` | Copy match data from DuckLake, maintain the remote-file cache, and read typed local analysis inputs. |
 | Analysis | `item_effects`, `ridge_logistic`, `item_imbues`, `item_statistics` | Estimate effects, select supported imbue targets, and count item purchases and wins. |
-| Analysis | `hero_build_production`, `hero_assembly`, `build_assembly`, `build_variants`, `counter_items`, `build_evaluation` | Produce and evaluate core, situational, counter, and additional build choices. |
+| Analysis | `hero_build_production`, `hero_assembly`, `build_assembly`, `build_variants`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
 | Analysis | `run_study`, `experiments` | Read recorded runs and compare the effects, models, and build choices used in research. |
 | Guides | `hero_build`, `ability_focus`, `ability_order`, `build_tags`, `build_tag_catalog` | Own the catalog contract and select the build's ability focus, ability order, and tags. |
 | Guides | `build_title`, `build_text`, `hero_presentation`, `presentation`, `mechanics_text` | Format validated evidence, define the panel layout, and produce the Steam presentation and managed trailer. |
