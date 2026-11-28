@@ -4,11 +4,13 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
-use deadlock_data::{Error, MAXIMUM_TRACE_BYTES, Result, integer, object, text};
 use serde_json::Value;
 
-/// The writer stops at `MAXIMUM_TRACE_BYTES` and appends one marker line.
-const MAXIMUM_SUMMARY_BYTES: u64 = (MAXIMUM_TRACE_BYTES + 1024) as u64;
+use crate::execution_trace::{
+    CALL_RETURN, CALL_START, CALL_TRACE_MODE, MAXIMUM_TRACE_READ_BYTES, STAGE_END, STAGE_START,
+    TRACE_COMPLETE, TRACE_FILE, TRACE_START, TRACE_TRUNCATED,
+};
+use crate::{Error, Result, integer, object, text};
 
 #[derive(Debug)]
 struct SummarySpan {
@@ -30,9 +32,9 @@ impl Summary {
     fn record(&mut self, event: &Value) -> Result<()> {
         object(event)?;
         match event["event"].as_str() {
-            Some("trace_start") => self.metadata = event.clone(),
-            Some("call" | "stage_start") => self.add_span(event)?,
-            Some("return" | "stage_end") => {
+            Some(TRACE_START) => self.metadata = event.clone(),
+            Some(CALL_START | STAGE_START) => self.add_span(event)?,
+            Some(CALL_RETURN | STAGE_END) => {
                 if let Some(id) = event["call_id"]
                     .as_u64()
                     .or_else(|| event["stage_id"].as_u64())
@@ -42,21 +44,21 @@ impl Summary {
                     span.status = event["status"].as_str().unwrap_or("incomplete").into();
                 }
             }
-            Some("trace_complete") => {
+            Some(TRACE_COMPLETE) => {
                 if !self.metadata.is_object() {
                     return Err(Error::new("Trace completion has no start event"));
                 }
                 self.metadata["status"] = event["status"].clone();
                 self.metadata["elapsed_ns"] = event["elapsed_ns"].clone();
             }
-            Some("trace_truncated") => self.truncated = true,
+            Some(TRACE_TRUNCATED) => self.truncated = true,
             _ => (),
         }
         Ok(())
     }
 
     fn add_span(&mut self, event: &Value) -> Result<()> {
-        let calls = event["event"] == "call";
+        let calls = event["event"] == CALL_START;
         let identifier = integer(event, if calls { "call_id" } else { "stage_id" })?;
         let label = text(event, if calls { "function" } else { "stage" })?.into();
         let parent = event["parent_call_id"]
@@ -90,17 +92,21 @@ impl Summary {
     }
 }
 
+/// Reads a trace file or directory and renders its operation times.
+///
+/// # Errors
+/// Returns an error when the file cannot be read, its trace is invalid, or its total is too large.
 pub fn render_trace_summary(path: &Path, maximum_nodes: u32) -> Result<String> {
     let path = if path.is_dir() {
-        path.join("trace.jsonl")
+        path.join(TRACE_FILE)
     } else {
         path.to_path_buf()
     };
     let mut bytes = Vec::new();
     File::open(&path)?
-        .take(MAXIMUM_SUMMARY_BYTES + 1)
+        .take(MAXIMUM_TRACE_READ_BYTES + 1)
         .read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len())? > MAXIMUM_SUMMARY_BYTES {
+    if u64::try_from(bytes.len())? > MAXIMUM_TRACE_READ_BYTES {
         return Err(Error::new("Execution trace exceeds the size limit"));
     }
     let mut summary = Summary::default();
@@ -121,7 +127,7 @@ fn render(path: &Path, summary: &Summary, maximum_nodes: usize) -> Result<String
         metadata["command"].as_str().unwrap_or("unknown"),
         metadata["status"].as_str().unwrap_or("incomplete"),
         duration(metadata["elapsed_ns"].as_u64()),
-        if metadata["mode"] == "calls" {
+        if metadata["mode"] == CALL_TRACE_MODE {
             "Call"
         } else {
             "Stage"

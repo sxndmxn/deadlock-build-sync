@@ -168,3 +168,9 @@ The Rust version comes from the pinned toolchain file. The dependency policy ret
 Path identity belongs to the catalog. Focus support needs build state and the shared ability order rule. Panel names belong to presentation. Apply these rules at their owners to remove the guide cycles.
 
 Arch-lint permits the catalog to import the ability order module. Other internal modules can consume the catalog without a dependency in the opposite direction.
+
+## Give shared paths and trace format one owner
+
+State fallback and Steam discovery validate the same home path. Data owns that check. The state workflow keeps its own error context.
+
+The trace reader uses the writer's file name, event names, and size limit. The CLI calls the complete trace operation and writes its output.

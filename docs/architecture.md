@@ -27,8 +27,8 @@ graph TD
 | Crate | Modules | Responsibility and entry points |
 | --- | --- | --- |
 | CLI | `main`, `cli`, `cli_arguments`, `cli_commands`, `cli_paths`, `cli_output` | Parse options, resolve paths, dispatch commands, and report exit status. |
-| CLI | `build_workflow`, `artifact_transaction`, `freshness`, `trace_summary` | Generate catalogs, export artifacts, request installs, compare installed builds, and report traces. |
-| Data | `artifact`, `json`, `error`, `execution_trace` | Resolve the application state root, write files atomically, validate JSON, report errors, and record traces. |
+| CLI | `build_workflow`, `artifact_transaction`, `freshness` | Generate catalogs, export artifacts, request installs, and compare installed builds. |
+| Data | `artifact`, `json`, `error`, `execution_trace`, `trace_summary` | Resolve home and state paths, validate JSON, and write files atomically. Own errors, trace records, and trace summaries. |
 | Data | `rank`, `patch`, `statistics`, `time` | Define shared rank ranges, patch identity, observation counts, and time conversion. |
 | Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `api_sources`, `http_client` | Collect JSON through the synchronous API, validate responses, and handle transport retries. |
 | Analysis | `refresh`, `refresh_configuration`, `run_manifest`, `sources`, `api_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
@@ -69,7 +69,7 @@ The state root uses `XDG_STATE_HOME` or the home directory. CLI options select e
 | Generated artifacts | CLI stages and replaces the artifact directory. Guides validate and serialize `hero-builds.json`. Install and status read it. | The catalog records the schema and method. Install and status derive the snapshot identity from the catalog. An advisory lock and transaction journal support recovery. |
 | Steam cache | Steam and the guarded cache transaction write `cached_hero_builds.kv3`. Install and status read it. | Keep local build IDs, favorites, saved selections, unrelated builds, supported binary versions, and managed markers compatible. Check the original hash and parse the candidate before replacement. |
 | Steam backups | Steam transaction code writes `backups/<account-id>/<timestamp>/`. Restore reads the manifest and cached bytes. | The manifest records the account, path, and hashes. Restore requires a complete backup and a matching identity. The backup may include Steam Cloud metadata. |
-| Trace | Data records `traces/<session>/trace.jsonl`. CLI summarizes it. | The trace writer maintains an active marker and a size limit. Cleanup considers completed traces. |
+| Trace | Data records and reads `traces/<session>/trace.jsonl`. CLI requests a summary. | The trace writer maintains an active marker and a size limit. Cleanup considers completed traces. |
 
 ## Tools and enforcement
 

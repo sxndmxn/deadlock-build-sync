@@ -24,8 +24,8 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 | Compare persisted JSON readers | Four typed file readers share bounded JSON loading. The original checkout has a typed reader and two migrated callers. | Pending integration of existing edits |
 | Link executable checks to production | Three analysis checks and two CLI safety checks compiled production modules through `#[path]`. | Complete |
 | Define tool versions once | The gate, CI installation, and contributor instructions repeated versions. | Complete |
-| Check configuration, traces, errors, and permissions | The CLI and library boundaries include path defaults, trace contracts, and distinct retry policies. | Ready for inspection |
-| Review cache, storage, and research exceptions | The existing decision log identifies compatibility and experiment-specific behavior. | Ready for inspection |
+| Check configuration, traces, errors, and permissions | The CLI and data crate repeated path and trace rules. Request failures remain owned by their transport. | Complete |
+| Review cache, storage, and research exceptions | The existing decision log identifies compatibility and experiment-specific behavior. | Reviewed |
 | Resolve the dependency advisory | The baseline check rejects `chrono`. A replacement must account for the DuckDB and Arrow dependency chain. | Pending dependency decision |
 
 ## Completed batches
@@ -95,6 +95,36 @@ Independent review confirmed the dependency direction and rule semantics. The im
 The gate reached the existing cargo-deny advisory. The Nov 27 replay matched the baseline catalog, Markdown, and Steam presentation.
 
 Commit subject is `refactor(guides): remove catalog dependency cycles`.
+
+### Consolidate paths and trace contracts
+
+Data owns home validation, the state directory name, and the trace reader and writer. Independent review confirmed the original trace fields, size limits, and path behavior.
+
+Both trace summary modes and three path error cases matched the baseline. New traces retained the expected event order. The offline build replay matched all recorded outputs. The gate reached the existing cargo-deny advisory.
+
+Commit subject is `refactor(data): own state paths and trace formats`.
+
+## Audit disposition
+
+| Area | Disposition |
+| --- | --- |
+| Player presentation | Guides own the Steam and Markdown renderers. Their text uses build evidence. The Steam layout remains a game contract. |
+| Build rules | Analysis owns model preparation, landmark policy, and selection. Guides own catalog identity and validation. |
+| API and errors | Input owns HTTP requests and rate control. DuckDB retry rules cover remote reads and memory failures. Each retry has its own failure condition. |
+| State and persistence | Analysis owns run and cache state. CLI owns artifact directory replacement. Steam owns guarded cache writes and backups. |
+| Configuration and diagnostics | Shared paths and trace rules have one owner. CLI options select paths, rank bounds, and trace mode. |
+| Permissions and account selection | The CLI selects the local account. Steam checks the game process and destination identity. Cache replacement preserves file permissions. |
+| Compatibility | Catalog schemas 5 through 9, the legacy managed marker, and legacy KV3 layouts have existing readers. Keep these readers for existing artifacts and caches. |
+| Research and verification | Experiments keep their documented model settings. Executable checks link production code. The local and CI gate use one tool configuration. |
+| Dependencies | Cargo's crate graph and the direct module import scan found no cycles after the guide fix. Arch-lint enforces the catalog dependency direction. |
+
+## Pending decisions
+
+1. Resolve the `chrono` advisory when the DuckDB and Arrow dependency chain permits it. Keep the current advisory rule.
+2. Integrate the original checkout's typed JSON reader before migrating recorded API inputs and backup manifests. Preserve size limits, compatibility, and error context.
+3. Keep the documented single-build cache behavior until the owner selects concurrent cohort support. That change affects cache lifetime and cleanup.
+4. Keep restore selection, backup retention, and Steam Cloud metadata behavior until the owner selects new recovery rules.
+5. Keep the recorded patch classification and research definitions. Changes need source evidence or a research decision.
 
 ## Record for each batch
 
