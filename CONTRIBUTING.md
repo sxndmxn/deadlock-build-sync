@@ -18,16 +18,14 @@ Run the shared local and CI checks before opening a pull request:
 bash scripts/check_repository.sh
 ```
 
-Install `fd`, `jaq`, `rg`, and `uv` before running the checks.
-Install the pinned Rust verification tools:
+Install `uv` before running the checks.
+Use the same tool setup as CI:
 
 ```bash
-cargo install rust-code-analysis-cli --version 0.0.25 --locked
-cargo install arch-lint-cli --version 0.6.0 --locked
-cargo install cargo-deny --version 0.20.2 --locked
+bash scripts/check_repository.sh --install-tools
 ```
 
-SQLFluff runs through `uvx` at version 4.3.0.
+The check script defines the verification-tool versions and runs the pinned SQLFluff through `uvx`.
 The shared checks validate formatting, code metrics, Clippy, architecture, SQL, documentation, dependencies, and the default CLI.
 The safety executable checks temporary caches, backup validation, preservation, repeated installation, process guards, and artifact recovery.
 It checks source fingerprints and the extraction SQL fingerprint through the resume workflow, rejects stale installations through a local reference API, and reads the status exit codes.

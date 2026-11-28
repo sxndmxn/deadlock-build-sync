@@ -22,7 +22,7 @@ The refactoring baseline is `857b277`. Work takes place on `refactor/architectur
 | Move source requests to input | Analysis constructed API paths and client-version queries for source capture. | Complete |
 | Compare persisted JSON readers | Four typed file readers share bounded JSON loading. The original checkout has a typed reader and two migrated callers. | Pending integration of existing edits |
 | Link executable checks to production | Three analysis checks and two CLI safety checks compiled production modules through `#[path]`. | Complete |
-| Define tool versions once | The gate, CI installation, and contributor instructions repeat versions. | Ready |
+| Define tool versions once | The gate, CI installation, and contributor instructions repeated versions. | Complete |
 | Check configuration, traces, errors, and permissions | The CLI and library boundaries include path defaults, trace contracts, and distinct retry policies. | Ready for inspection |
 | Review cache, storage, and research exceptions | The existing decision log identifies compatibility and experiment-specific behavior. | Ready for inspection |
 | Resolve the dependency advisory | The baseline check rejects `chrono`. A replacement must account for the DuckDB and Arrow dependency chain. | Pending dependency decision |
@@ -76,6 +76,14 @@ The artifact fixture verifies recovery, lock refusal, and rejection before extra
 Arch-lint rejected the old source inclusions with the new rule. The migrated tree passed Arch-lint. The gate passed the executable checks with tracing enabled in the parent environment. Cargo-deny reported the baseline advisory.
 
 Commit subject is `test: link executable checks to production code`.
+
+### Define verification-tool versions once
+
+The shared gate installs the pinned tools when requested. CI and contributor instructions use the same command. The Rust pin comes from `rust-toolchain.toml`. Local utility versions keep the earlier presence checks.
+
+Independent review verified both modes. A mock Cargo command received the six expected locked installs. Shell syntax and the executable checks passed. Cargo-deny reported the baseline advisory.
+
+Commit subject is `build: share verification tool configuration`.
 
 ## Record for each batch
 

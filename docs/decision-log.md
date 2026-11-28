@@ -156,3 +156,9 @@ The original checkout already has a typed JSON reader in progress. Integrate tha
 The analysis reference feature exposes three isolated checks without exporting database or model internals. The normal build excludes those entry points. The artifact fixture reaches the public writer and CLI. The Steam fixture compares reviewed wire bytes.
 
 Cargo examples use the standard module layout. Arch-lint rejects the path attribute because it can compile another crate's source under different settings.
+
+## Share configuration for verification tools
+
+The repository gate owns the tool version table and the install command. CI installs from this table. Local setup uses the same command.
+
+The Rust version comes from the pinned toolchain file. The dependency policy retains the existing compatibility for local file and JSON utilities.
