@@ -19,7 +19,17 @@ const UNLOCKED_RUN_MINIMUM_AGE: Duration = Duration::from_secs(3600);
 #[derive(Debug)]
 pub struct ExtractedRun {
     pub paths: RunPaths,
-    _lock: File,
+    _lock: RunLock,
+}
+
+#[derive(Debug)]
+struct RunLock(File);
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A child process can still hold the file open when the run ends.
+        let _ = self.0.unlock();
+    }
 }
 
 impl ExtractedRun {
@@ -120,6 +130,7 @@ pub fn extract_run(request: &RefreshRequest) -> Result<ExtractedRun> {
         .open(paths.run.join(RUN_LOCK_FILE))?;
     lock.try_lock()
         .map_err(|error| Error::new(format!("Analysis run is locked: {error}")))?;
+    let lock = RunLock(lock);
     if request.resume {
         validate_resume(&paths, request)?;
     } else {
