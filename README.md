@@ -53,7 +53,7 @@ Use `--account-id` or `--cache-path` to select a cache.
 | `build` | Make builds for all heroes without Steam |
 | `install` | Install the builds in the artifact directory |
 | `status` | Show whether the builds match the current patch and whether Steam has them |
-| `restore --latest` | Restore the latest cache backup, after a backup of the current cache |
+| `restore` | Restore the latest valid installation backup. Save the current cache if it exists. |
 | `trace-summary` | Show a trace summary |
 
 Use `COMMAND --help` for options.
@@ -73,7 +73,7 @@ Each build has these parts:
 2. **VS WEAPON, VS SPIRIT, and VS SUSTAIN**: counter items from the mid game, for the main damage type of the enemy team and for enemy healing. Each run repeats the counter test and removes a panel when the run contradicts it.
 3. **TIER 1 to TIER 4**: situational items for the matching shop tier. Buy one instead of a CORE item when the match makes it a better choice.
 4. **Ability order**: the most common complete ability order at this rank.
-5. **Description**: stat lines only. They give the approximate win rate differences, the power spike of the key item, the build confidence, and the match data.
+5. **Description** gives a short purchase plan, the key ability, and the key item. It gives the power spike, measured win rate differences, confidence, and match data.
 
 A hero can have a main build and up to two additional builds. Each additional build is tested against the main build on held-out matches.
 A build that tests worse than the main build is removed. When a hero has several builds, the title of its BEST build starts with `BEST`.
@@ -85,14 +85,16 @@ Titles use only the key item when no supported ability name is available.
 Titles omit hero names and stay within 50 characters.
 The title states the inferred focus, and the ability panel states the upgrade order.
 
-Example description of an additional build:
+This description comes from a Seven build in a 1,500-match sample.
 
 ```text
-WIN RATE VS NO CORE: +4.7 pts at equal net worth
-WIN RATE VS MAIN BUILD: +5.5 pts, z=3.8
-POWER SPIKE: Sharpshooter at 13k
-CONFIDENCE: strong, n=67802
-DATA: Ritualist I–Eternus V, 2026-11-05 to 2026-11-24
+Play around Power Surge with Toxic Bullets at about 19k net worth.
+Ability order: max Power Surge first.
+WIN RATE VS NO CORE: -5.2 pts at equal net worth
+WIN RATE VS MAIN BUILD: -20.6 pts, z=-1.6
+POWER SPIKE: Toxic Bullets at 19k
+CONFIDENCE: limited, n=301
+DATA: Ritualist I–Eternus V, 2026-11-05 to 2026-11-08
 ```
 
 A main build has no `VS MAIN BUILD` line. Four lines after the stat lines identify the build to the installer.
@@ -150,13 +152,13 @@ The data is observational. It does not prove that an item causes a win.
 The two variant options control how different an additional build must be. Smaller values accept more similar additional builds.
 `hero-builds.json` records the values in `rules`. The defaults are the tested rules. See [Build method](docs/build-method.md#additional-builds).
 
-
 DuckDB downloads ICU, DuckLake, and HTTPFS extensions if they are missing.
-Before reuse, `--resume` verifies all seven source JSON files against the fingerprints in the run manifest.
+Before reuse, `--resume` verifies all five source JSON files against the fingerprints in the run manifest.
 Missing files, changed contents, and incomplete or malformed fingerprints stop the run.
 JSON spacing and object key order do not affect these fingerprints.
 The first build of a run records the build tags and ability orders from the API in `raw/api-inputs.json`.
-A resumed run reads this record, so it produces the same catalog as the first build.
+The build records ability orders for the development period separately in `raw/development-ability-inputs.json`.
+A resumed run reuses the recorded inputs.
 
 ## Files
 
@@ -176,7 +178,7 @@ The CLI keeps the downloaded match rows in `$XDG_STATE_HOME/deadlock-build-sync/
 Remote files do not change, so a run downloads only the files that are new since the last run.
 A new patch or other rank options start a new cache and remove the old one.
 You can remove the directory at any time. The next run then downloads all files again.
-All runs use the same cache, so run only one `build` or `sync` at a time.
+Concurrent runs wait for the shared cache lock during extraction.
 
 The CLI keeps analysis runs in `$XDG_STATE_HOME/deadlock-build-sync/offline/results`.
 After a successful build, it removes the other runs whose name has the automatic format, such as `20261028T031941Z`.

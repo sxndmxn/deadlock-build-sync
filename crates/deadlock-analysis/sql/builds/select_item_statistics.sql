@@ -28,11 +28,11 @@ item_buyers AS (
 )
 
 SELECT
-    b.hero_id,
+    h.hero_id,
     b.item_id,
     h.hero_matches,
-    b.buyer_matches,
-    b.buyer_wins
-FROM item_buyers AS b
-INNER JOIN hero_totals AS h ON b.hero_id = h.hero_id
-ORDER BY b.hero_id, b.item_id;
+    coalesce(b.buyer_matches, 0) AS buyer_matches,
+    coalesce(b.buyer_wins, 0) AS buyer_wins
+FROM hero_totals AS h
+LEFT JOIN item_buyers AS b ON h.hero_id = b.hero_id
+ORDER BY h.hero_id, b.item_id;

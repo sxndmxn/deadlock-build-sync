@@ -41,6 +41,20 @@ impl RidgeFit {
         rows: &[&FeatureRow],
         clusters: &[u64],
     ) -> Result<f64> {
+        Ok(self
+            .match_influences(index, rows, clusters)?
+            .values()
+            .map(|sum| sum * sum)
+            .sum::<f64>()
+            .sqrt())
+    }
+
+    pub fn match_influences(
+        &self,
+        index: usize,
+        rows: &[&FeatureRow],
+        clusters: &[u64],
+    ) -> Result<BTreeMap<u64, f64>> {
         if rows.len() != clusters.len() {
             return Err(Error::new("Each row requires one cluster"));
         }
@@ -63,7 +77,7 @@ impl RidgeFit {
                     .map(|(column, value)| projection[*column] * value)
                     .sum::<f64>();
         }
-        Ok(sums.values().map(|sum| sum * sum).sum::<f64>().sqrt())
+        Ok(sums)
     }
 }
 
@@ -80,15 +94,22 @@ pub fn fit_ridge_logistic(
     penalty: &[f64],
 ) -> Result<RidgeFit> {
     let width = prior.len();
-    if penalty.len() != width || penalty.iter().any(|value| *value <= 0.0) {
+    if penalty.len() != width
+        || width == 0
+        || prior.iter().any(|v| !v.is_finite())
+        || penalty
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
+    {
         return Err(Error::new(
             "Ridge penalty requires one positive value for each coefficient",
         ));
     }
-    if rows
-        .iter()
-        .flat_map(|row| &row.features)
-        .any(|(index, _)| *index >= width)
+    if rows.iter().any(|row| !matches!(row.label, 0.0 | 1.0))
+        || rows
+            .iter()
+            .flat_map(|row| &row.features)
+            .any(|(index, value)| *index >= width || !value.is_finite())
     {
         return Err(Error::new("Feature index exceeds the coefficient count"));
     }
@@ -100,18 +121,64 @@ pub fn fit_ridge_logistic(
         let largest = step
             .iter()
             .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-        for (coefficient, change) in coefficients.iter_mut().zip(&step) {
-            *coefficient -= change;
-        }
         if largest < CONVERGENCE_STEP {
-            break;
+            return Ok(RidgeFit {
+                coefficients,
+                hessian,
+            });
+        }
+        let loss = penalized_loss(rows, &coefficients, prior, penalty);
+        let slope = gradient.iter().zip(&step).map(|(a, b)| a * b).sum::<f64>();
+        let mut scale = 1.0_f64;
+        let mut candidate = vec![0.0; width];
+        loop {
+            for ((value, old), change) in candidate.iter_mut().zip(&coefficients).zip(&step) {
+                *value = (-scale).mul_add(*change, *old);
+            }
+            let next = penalized_loss(rows, &candidate, prior, penalty);
+            if next.is_finite()
+                && next
+                    <= (8.0 * f64::EPSILON).mul_add(loss, (0.0001 * scale).mul_add(-slope, loss))
+            {
+                coefficients = candidate;
+                break;
+            }
+            scale *= 0.5;
+            if scale < 1e-10 {
+                return Err(Error::new("Ridge line search failed to decrease loss"));
+            }
         }
     }
-    accumulate_derivatives(rows, &coefficients, prior, penalty, &mut hessian);
-    Ok(RidgeFit {
-        coefficients,
-        hessian,
-    })
+    Err(Error::new("Ridge logistic regression did not converge"))
+}
+
+fn penalized_loss(
+    rows: &[&FeatureRow],
+    coefficients: &[f64],
+    prior: &[f64],
+    penalty: &[f64],
+) -> f64 {
+    let loss = rows
+        .iter()
+        .map(|row| {
+            let score = row
+                .features
+                .iter()
+                .map(|(i, v)| coefficients[*i] * v)
+                .sum::<f64>();
+            let margin = if row.label > 0.5 { -score } else { score };
+            margin.max(0.0) + (-margin.abs()).exp().ln_1p()
+        })
+        .sum::<f64>();
+    0.5f64.mul_add(
+        coefficients
+            .iter()
+            .zip(prior)
+            .zip(penalty)
+            .map(|((b, p), k)| k * (b - p).powi(2))
+            .sum::<f64>(),
+        loss,
+    )
 }
 
 /// Returns the logistic probability for a linear score.

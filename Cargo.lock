@@ -452,6 +452,7 @@ dependencies = [
  "deadlock-input",
  "deadlock-steam",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
 ]
 
@@ -460,7 +461,6 @@ name = "deadlock-data"
 version = "0.2.0"
 dependencies = [
  "chrono",
- "num-traits",
  "serde",
  "serde_json",
  "sha2",

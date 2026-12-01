@@ -22,7 +22,7 @@ fn is_game_update(row: &Value) -> bool {
 
 pub fn current_patch(session: &ApiSession) -> Result<Patch> {
     let response = session.get(PATCH_FEED_PATH, Map::new())?;
-    parse_patch_feed(&response, None)
+    parse_patch_feed(&response, Some(session.options.as_of_timestamp))
 }
 
 /// # Errors

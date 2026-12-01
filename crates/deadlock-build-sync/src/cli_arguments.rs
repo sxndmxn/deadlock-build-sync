@@ -19,9 +19,6 @@ pub enum TraceMode {
     about = "Generate and install private Deadlock hero builds."
 )]
 pub struct Cli {
-    /// Base URL of the Deadlock API.
-    #[arg(long, global = true, default_value = DEFAULT_API_BASE_URL)]
-    pub api_base_url: String,
     /// Write an execution trace: workflow stages or instrumented calls.
     #[arg(long, global = true, value_enum, env = "DEADLOCK_BUILD_SYNC_TRACE")]
     pub trace: Option<TraceMode>,
@@ -71,6 +68,10 @@ pub struct LocationArguments {
 
 #[derive(Debug, Args)]
 pub struct BuildArguments {
+    /// Base URL of the Deadlock API.
+    #[arg(long, default_value = DEFAULT_API_BASE_URL)]
+    pub api_base_url: String,
+
     /// Directory for hero-builds.json and the Markdown builds.
     #[arg(long)]
     pub artifacts: Option<PathBuf>,
@@ -133,6 +134,10 @@ pub struct SyncArguments {
 
 #[derive(Debug, Args)]
 pub struct InstallArguments {
+    /// Base URL of the Deadlock API.
+    #[arg(long, default_value = DEFAULT_API_BASE_URL)]
+    pub api_base_url: String,
+
     #[command(flatten)]
     pub location: LocationArguments,
     /// Directory for hero-builds.json and the Markdown builds.
@@ -145,6 +150,10 @@ pub struct InstallArguments {
 
 #[derive(Debug, Args)]
 pub struct StatusArguments {
+    /// Base URL of the Deadlock API.
+    #[arg(long, default_value = DEFAULT_API_BASE_URL)]
+    pub api_base_url: String,
+
     #[command(flatten)]
     pub location: LocationArguments,
     /// Directory for hero-builds.json and the Markdown builds.
@@ -160,7 +169,7 @@ pub struct RestoreArguments {
     #[command(flatten)]
     pub location: LocationArguments,
     /// Restore the latest complete backup. The current cache gets a backup first.
-    #[arg(long, required = true)]
+    #[arg(long, hide = true)]
     pub latest: bool,
 }
 

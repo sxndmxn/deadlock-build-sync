@@ -2,8 +2,8 @@
 
 This log records experiments on the build method.
 Each entry states a hypothesis, the method, the result, and the decision.
-The examples in `crates/deadlock-analysis/examples` repeat each experiment on an extracted run.
-Run them with `--release`. Each example writes tab-separated text to standard output.
+The research binary repeats experiments on extracted runs.
+Run `cargo run --release -p deadlock-analysis --bin research -- --help` to list its commands.
 
 Unless an entry states otherwise, the data is run `20261012T233433Z`.
 This run uses the patch of 2026-10-09, Ritualist I to Eternus V, 41 heroes, and 270,708 player matches.
@@ -1283,3 +1283,26 @@ The weighted mean contrast was −0.022 ± 0.012.
 **Decision.** Production tests each additional build against the main build with this contrast.
 It removes an additional build with a contrast z of −2 or less and labels one with a contrast z of 2 or more as better.
 On `fresh-20261123`, the gate removed 3 of 37 selected additional builds: McGinnis (z = −3.6), Lash (−3.1), and Warden (−2.7). Five additional builds of Bebop, Ivy, and Kelvin tested better than their main build.
+
+## E43. Inventory controls and purchase order on two patches
+
+**Hypothesis.** Production can apply the inventory limits and measured purchase timing on both patches while retaining every active hero.
+
+**Method.** Select 1,500 complete ranked matches per patch by the hash of the match ID.
+Use the archived source rows for November 5 and November 28, 2026. Use Ritualist I through Eternus V.
+Rebuild the extraction tables and fit the production models.
+Use the first 1,200 matches by start time for development. Reserve the last 300 for evaluation.
+Request development ability orders with the development cutoff.
+Check the purchase net worth against the last preceding snapshot for 1,500 purchases per patch.
+
+**Result.** The November 5 sample produced 48 builds. The November 28 sample produced 46 builds.
+Both covered all 42 active heroes. All 3,000 purchase checks agreed.
+All 94 CORE sequences respected the component, lane, and active-item limits.
+The Steam descriptions named the key ability and item in every build.
+The additional agreement coefficients were −0.483 ± 0.379 across six heroes and −1.058 ± 0.405 across three heroes, respectively.
+The second sample showed a negative association for additional builds after adjustment for the main build.
+Twelve permutations per tested hero gave 432 and 456 placebo z values.
+Their means were 0.25 and 0.20. Their standard deviations were 1.07 and 1.05.
+
+**Decision.** Apply the inventory limits, purchase timing, and statistical controls.
+These samples establish coverage and exercise the selection rules. They do not establish a win rate improvement.

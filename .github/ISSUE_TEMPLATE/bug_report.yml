@@ -12,7 +12,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: Release tag or commit SHA.
+      description: Give the output of deadlock-build-sync --version or the source commit ID.
       placeholder: v0.2.0
     validations:
       required: true
@@ -20,7 +20,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Linux distribution, CPU architecture, Steam installation type, and enabled Cargo features.
+      description: Give the Linux distribution, CPU architecture, and Steam installation type. State whether you used the release binary or compiled it.
     validations:
       required: true
   - type: textarea

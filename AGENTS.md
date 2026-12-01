@@ -112,7 +112,7 @@ It must not damage or discard user-owned Steam data.
 - `deadlock-build-sync` controls workflows through the library interfaces.
   Keep `sync` simple to use without arguments.
 - Reject cyclic crate and module dependencies.
-- Enforce the import boundaries in `arch-lint.toml` through the complete local gate.
+- Cargo manifests define crate dependencies. Arch-lint checks guide imports and module declarations.
   Keep Arch-lint warnings at zero.
 - Use a dependency only when its scope, maintenance, and implementation benefit justify its cost.
   Do not add a VDF package for the local account-name lookup.
@@ -134,10 +134,8 @@ It must not damage or discard user-owned Steam data.
 - Identify the checks you ran in pull request verification notes.
   State which checks passed, failed, or did not run.
   Fixture validation does not certify live builds.
-- Do not add unit tests until the user requests them.
-  Verify correctness and safety changes with isolated executable checks and existing reference fixtures.
-  Link the owning crate in executable checks. Use the standard Rust module layout.
-- Run formatting, strict Clippy, Arch-lint, Rust code analysis, SQLFluff, documentation, dependency, and default-build checks before delivery.
+- Run Cargo tests with the existing reference fixtures. Use temporary files for all Steam writes during verification.
+- Run formatting, strict Clippy, Arch-lint, Cargo tests, SQLFluff, documentation, dependency, and default-build checks before delivery.
   Run `bash scripts/check_repository.sh` with the tools documented in [CONTRIBUTING.md](CONTRIBUTING.md).
   CI runs the same script with `--release`.
 - For packaging changes, inspect the release archive outside the source checkout.

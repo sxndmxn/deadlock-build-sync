@@ -1,6 +1,8 @@
 use deadlock_data::Result;
 
-use crate::build_text::{build_stats, display_title, format_soul_window, phase_label};
+use crate::build_text::{
+    ability_order, build_stats, display_title, format_soul_window, phase_label, play_around,
+};
 use crate::build_title::format_build_name;
 use crate::hero_build::{BuildItem, HeroBuild, HeroBuildCatalog};
 use crate::presentation::{
@@ -60,12 +62,12 @@ pub fn build_hero_presentation(
         ability_ids: build.ability_ids.clone(),
         annotation: if build.variant_id.is_some() {
             format!(
-                "Most common complete order among key item owners. n={}.",
+                "Order from key item owners. Full matches: {}.",
                 build.ability_matches
             )
         } else {
             format!(
-                "Most common complete order at this rank. n={}.",
+                "Order at this rank. Full matches: {}.",
                 build.ability_matches
             )
         },
@@ -143,23 +145,26 @@ fn describe_item(item: &BuildItem) -> Result<String> {
 /// Catalog validation checks that each panel has tested run evidence.
 const COUNTER_PANEL_TEXT: &str = "From midgame";
 
-/// The stat lines, then the managed trailer that identifies the build to the installer.
-///
-/// The title states the ability focus, and the ability panel states the upgrade order.
+/// Combines purchase guidance, evidence, and the complete managed trailer.
 fn describe_build(
     build: &HeroBuild,
     catalog: &HeroBuildCatalog,
     snapshot_id: &str,
 ) -> Result<String> {
-    let mut lines = build_stats(build, catalog)?;
-    lines.extend([
-        String::new(),
-        ManagedTrailer {
-            path_id: build.path_id(),
-            patch_title: catalog.patch.title.clone(),
-            snapshot_id: snapshot_id.into(),
-        }
-        .render(),
-    ]);
-    Ok(lines.join("\n"))
+    let trailer = ManagedTrailer {
+        path_id: build.path_id(),
+        patch_title: catalog.patch.title.clone(),
+        snapshot_id: snapshot_id.into(),
+    }
+    .render();
+    let mut lines = vec![play_around(build)?];
+    lines.extend(ability_order(build));
+    lines.extend(build_stats(build, catalog)?);
+    let body = lines.join("\n");
+    if body.len() + 2 + trailer.len() > crate::presentation::MAXIMUM_DESCRIPTION_BYTES {
+        return Err(deadlock_data::Error::new(
+            "Build guidance and trailer exceed 1024 UTF-8 bytes",
+        ));
+    }
+    Ok(format!("{body}\n\n{trailer}"))
 }

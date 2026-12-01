@@ -134,6 +134,9 @@ impl VariantCandidate {
 /// Each variant needs 100 distinct player matches and the distinct items of the rule in each
 /// direction. A hero can retain only its main build when the candidates are similar or lack
 /// support.
+///
+/// # Errors
+/// Returns an error when the owner statistics are invalid.
 pub fn select_item_variants_with_rule(
     hero_id: u64,
     states: &[&LandmarkState],
@@ -151,6 +154,9 @@ pub fn select_item_variants_with_rule(
 /// Reports the gate result of every Tier 3 or Tier 4 item of a hero.
 ///
 /// The report uses the same gates as `select_item_variants_with_rule`.
+///
+/// # Errors
+/// Returns an error when the owner statistics are invalid.
 pub fn explain_item_variants(
     hero_id: u64,
     states: &[&LandmarkState],
@@ -257,6 +263,9 @@ fn owner_weight(owners: usize) -> f64 {
 ///
 /// Development selection also applies the support gate. Production re-assembles a selected
 /// item from all folds without it, so the all-fold effects cannot drop a selected strategy.
+///
+/// # Errors
+/// Returns an error when the owner statistics are invalid.
 pub fn assemble_item_variant(
     hero_id: u64,
     item_id: u64,
@@ -387,11 +396,13 @@ fn summarize_owners(
         .iter()
         .map(|state| build_feature_row(state, catalog))
         .collect::<Vec<_>>();
-    summarize_hero(
+    let mut summary = summarize_hero(
         &rows.iter().collect::<Vec<_>>(),
         effects.effects.clone(),
         catalog,
-    )
+    )?;
+    summary.inventory.clone_from(&effects.inventory);
+    Ok(summary)
 }
 
 /// Returns the cost share that differs between the expensive CORE items of two builds.

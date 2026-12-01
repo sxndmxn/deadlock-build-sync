@@ -13,7 +13,7 @@ use crate::kv3_encode::encode_kv3;
 use crate::kv3_value::{Kv3Kind, Kv3Value};
 use crate::protobuf_encode::{encode_hero_build, same_build_content, wrap_hero_build};
 
-/// Local build identifiers stay below this value. Steam gives published builds larger ones.
+/// Local build identifiers can include this value. Steam gives published builds larger ones.
 const LOCAL_ID_LIMIT: u64 = 1000;
 
 #[derive(Debug)]
@@ -87,7 +87,8 @@ pub fn prepare_cache_update(
     }
     let targets = select_target_builds(unpublished, &scan, &desired)?;
     validate_local_identifiers(unpublished, &targets, account_id)?;
-    let mut next_id = next_local_id(original, account_id)?;
+    let used = used_local_ids(original, &targets, account_id)?;
+    let mut available = (1..=LOCAL_ID_LIMIT).filter(|id| !used.contains(id));
     let mut build_ids = BTreeMap::new();
     let mut replacement = targets.retained;
     let mut created = 0;
@@ -97,7 +98,9 @@ pub fn prepare_cache_update(
         let identifier = if let Some((identifier, _)) = previous {
             *identifier
         } else {
-            let identifier = allocate_id(&mut next_id)?;
+            let identifier = available
+                .next()
+                .ok_or_else(|| Error::new("All 1000 local build IDs are in use"))?;
             created += 1;
             identifier
         };
@@ -127,6 +130,14 @@ pub fn prepare_cache_update(
         .iter_mut()
         .find(|(name, _)| name == UNPUBLISHED)
         .ok_or_else(|| Error::new("Steam cache has no Unpublished section"))?;
+    if let Some((7, flag)) = section.1.element_type {
+        for value in &mut replacement {
+            value.flag = flag;
+        }
+        if section.1.tag >= 24 && replacement.len() > usize::from(u8::MAX) {
+            section.1.tag = 10;
+        }
+    }
     section.1.kind = Kv3Kind::Array(replacement);
     validate_sections(&document)?;
     let encoded = if &document == original.document() {
@@ -201,7 +212,7 @@ fn select_target_builds(
         }
         let identifier = entry
             .build_id
-            .filter(|identifier| *identifier > 0 && *identifier < LOCAL_ID_LIMIT)
+            .filter(|identifier| (1..=LOCAL_ID_LIMIT).contains(identifier))
             .ok_or_else(|| Error::new("Managed build has an invalid local build ID"))?;
         if targets
             .existing
@@ -247,36 +258,47 @@ fn private_build_id(value: &Kv3Value, account_id: u32) -> Option<u64> {
         .private_build_id(account_id)
 }
 
-/// Returns the next free local build ID, above every private build and the selected build.
-fn next_local_id(cache: &SteamCache, account_id: u32) -> Result<u64> {
-    let mut greatest = 1;
-    for name in [FAVORITES, UNPUBLISHED, SAVED_LAST_USED] {
-        let section = cache.document().root.field(name)?;
-        let Kv3Kind::Array(values) = &section.kind else {
-            continue;
-        };
-        for identifier in values
-            .iter()
-            .filter_map(|value| private_build_id(value, account_id))
-        {
-            greatest = greatest.max(identifier);
-        }
+/// Collects local IDs from private builds and the selected build.
+fn used_local_ids(
+    cache: &SteamCache,
+    targets: &TargetBuilds,
+    account_id: u32,
+) -> Result<BTreeSet<u64>> {
+    let mut used = targets
+        .existing
+        .values()
+        .map(|(id, _)| *id)
+        .collect::<BTreeSet<_>>();
+    for value in &targets.retained {
+        collect_local_ids(value, account_id, &mut used);
     }
-    if let Kv3Kind::Unsigned(selected) = cache.document().root.field(LAST_USED_BUILDS)?.kind
-        && selected < LOCAL_ID_LIMIT
-    {
-        greatest = greatest.max(selected);
+    for name in [FAVORITES, SAVED_LAST_USED, LAST_USED_BUILDS] {
+        collect_local_ids(cache.document().root.field(name)?, account_id, &mut used);
     }
-    Ok(greatest + 1)
+    Ok(used)
 }
 
-fn allocate_id(next: &mut u64) -> Result<u64> {
-    if *next >= LOCAL_ID_LIMIT {
-        return Err(Error::new("No safe local build ID remains below 1000"));
+fn collect_local_ids(value: &Kv3Value, account_id: u32, used: &mut BTreeSet<u64>) {
+    match &value.kind {
+        Kv3Kind::Array(values) => {
+            for child in values {
+                collect_local_ids(child, account_id, used);
+            }
+        }
+        Kv3Kind::Object(fields) => {
+            for (_, child) in fields {
+                collect_local_ids(child, account_id, used);
+            }
+        }
+        Kv3Kind::Unsigned(id) => {
+            used.insert(*id);
+        }
+        Kv3Kind::Signed(id) => {
+            used.extend(u64::try_from(*id));
+        }
+        Kv3Kind::Blob(_) => used.extend(private_build_id(value, account_id)),
+        _ => (),
     }
-    let identifier = *next;
-    *next += 1;
-    Ok(identifier)
 }
 
 /// The replacement must keep every value that is not a managed build of a desired hero.
@@ -301,6 +323,8 @@ fn validate_preserved_values(
         let Kv3Kind::Array(values) = &mut unpublished.kind else {
             return Err(Error::new("Steam Unpublished section must be an array"));
         };
+        unpublished.tag = 8;
+        unpublished.element_type = None;
         let mut index = 0;
         values.retain(|_| {
             let keep = !scan.is_managed_hero(index, &heroes);

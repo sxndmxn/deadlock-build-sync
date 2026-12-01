@@ -2,10 +2,10 @@ SELECT
     hero_id,
     item_id,
     median(buy_time)::DOUBLE AS median_buy_time_s,
-    round(median(coalesce(own_net_worth_at_buy, 0)))::UINTEGER AS median_net_worth,
-    round(quantile_cont(coalesce(own_net_worth_at_buy, 0), 0.25))::UINTEGER
+    coalesce(round(median(own_net_worth_at_buy)), 0)::UINTEGER AS median_net_worth,
+    coalesce(round(quantile_cont(own_net_worth_at_buy, 0.25)), 0)::UINTEGER
         AS lower_quartile_net_worth,
-    round(quantile_cont(coalesce(own_net_worth_at_buy, 0), 0.75))::UINTEGER
+    coalesce(round(quantile_cont(own_net_worth_at_buy, 0.75)), 0)::UINTEGER
         AS upper_quartile_net_worth
 FROM purchases
 WHERE

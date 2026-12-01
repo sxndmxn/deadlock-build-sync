@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use deadlock_data::{Error, Result, count_as_f64};
 use serde::Deserialize;
 
+use crate::inventory_effects::{HeroProgression, InventoryDesign, InventoryEffects};
 use crate::ridge_logistic::{FeatureRow, fit_ridge_logistic};
 
-/// Covariates before the item columns: intercept, relative net worth, team lead, and rank.
-pub const COVARIATES: usize = 4;
+/// Covariates before the item columns: intercept, relative net worth, team lead, rank, and relative owned item cost.
+pub const COVARIATES: usize = 5;
 /// Held-out log loss selected these penalties on three patches. See `docs/research-log.md` (E2).
 const GLOBAL_ITEM_PENALTY: f64 = 200.0;
 const GLOBAL_COVARIATE_PENALTY: f64 = 1e-4;
@@ -30,6 +31,7 @@ pub struct LandmarkState {
     pub won: bool,
     pub average_badge: u32,
     pub net_worth: u32,
+    pub owned_cost: u32,
     pub team_lead: f64,
     pub item_ids: Vec<u64>,
     /// The mean share of item spend on spirit items for the enemy heroes in all matches of the run.
@@ -55,6 +57,9 @@ pub struct ItemAsset {
     pub tier: u8,
     pub cost: u32,
     pub component_items_json: String,
+    pub slot: String,
+    #[serde(default)]
+    pub is_active: bool,
 }
 
 /// Shop items in a fixed column order, with the components of each upgrade.
@@ -63,6 +68,7 @@ pub struct ItemCatalog {
     pub items: Vec<ItemAsset>,
     pub components: BTreeMap<u64, Vec<u64>>,
     columns: BTreeMap<u64, usize>,
+    pub(crate) progression: BTreeMap<u64, HeroProgression>,
 }
 
 impl ItemCatalog {
@@ -84,6 +90,21 @@ impl ItemCatalog {
                     .collect(),
             );
         }
+        let direct: BTreeMap<u64, Vec<u64>> = components;
+        let mut components = BTreeMap::new();
+        for item in &items {
+            let mut pending = direct[&item.item_id].clone();
+            let mut prerequisites = BTreeSet::new();
+            while let Some(component) = pending.pop() {
+                if component == item.item_id {
+                    return Err(Error::new("Item upgrade components contain a cycle"));
+                }
+                if prerequisites.insert(component) {
+                    pending.extend(&direct[&component]);
+                }
+            }
+            components.insert(item.item_id, prerequisites.into_iter().collect());
+        }
         let columns = items
             .iter()
             .enumerate()
@@ -93,6 +114,7 @@ impl ItemCatalog {
             items,
             components,
             columns,
+            progression: BTreeMap::new(),
         })
     }
 
@@ -123,6 +145,7 @@ pub struct HeroLandmarkEffects {
     pub adoption: Vec<f64>,
     pub owner_win_rates: Vec<f64>,
     pub median_spend: u32,
+    pub inventory: InventoryEffects,
     pub observations: usize,
 }
 
@@ -131,7 +154,7 @@ pub type EffectTable = BTreeMap<(u64, u32), HeroLandmarkEffects>;
 /// The effect table key for the values of all heroes together. Hero IDs start at 1.
 pub const ALL_HEROES: u64 = 0;
 
-/// The covariate features of a state: intercept, relative net worth, team lead, and rank.
+/// The covariate features of a state: intercept, relative net worth, team lead, rank, and relative owned item cost.
 ///
 /// Every model of the crate starts its feature row with these columns.
 #[must_use]
@@ -141,6 +164,7 @@ pub fn covariate_features(state: &LandmarkState) -> [(usize, f64); COVARIATES] {
         (1, relative_net_worth(state.net_worth, state.landmark_s)),
         (2, state.team_lead),
         (3, standardized_rank(state.average_badge)),
+        (4, relative_net_worth(state.owned_cost, state.landmark_s)),
     ]
 }
 
@@ -205,13 +229,34 @@ pub fn fit_landmark_models(
     width: usize,
     penalties: EffectPenalties,
 ) -> Result<LandmarkModels> {
-    let all_rows = rows.iter().map(|(_, row)| row).collect::<Vec<_>>();
-    let global = fit_ridge_logistic(
-        &all_rows,
-        &vec![0.0; width],
-        &build_penalty(width, GLOBAL_COVARIATE_PENALTY, penalties.global_item),
+    let hero_columns = rows
+        .iter()
+        .map(|(hero, _)| *hero)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .skip(1)
+        .enumerate()
+        .map(|(index, hero)| (hero, width + index))
+        .collect::<BTreeMap<_, _>>();
+    let global_rows = rows
+        .iter()
+        .map(|(hero, row)| {
+            let mut row = row.clone();
+            if let Some(column) = hero_columns.get(hero) {
+                row.features.push((*column, 1.0));
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut penalty = build_penalty(width, GLOBAL_COVARIATE_PENALTY, penalties.global_item);
+    penalty.resize(width + hero_columns.len(), GLOBAL_COVARIATE_PENALTY);
+    let coefficients = fit_ridge_logistic(
+        &global_rows.iter().collect::<Vec<_>>(),
+        &vec![0.0; penalty.len()],
+        &penalty,
     )?
     .coefficients;
+    let global = coefficients[..width].to_vec();
     let mut heroes = BTreeMap::new();
     let hero_ids = rows.iter().map(|(hero, _)| *hero).collect::<BTreeSet<_>>();
     for hero in hero_ids {
@@ -223,9 +268,13 @@ pub fn fit_landmark_models(
         if hero_rows.len() < MINIMUM_OBSERVATIONS {
             continue;
         }
+        let mut prior = global.clone();
+        if let Some(column) = hero_columns.get(&hero) {
+            prior[0] += coefficients[*column];
+        }
         let fit = fit_ridge_logistic(
             &hero_rows,
-            &global,
+            &prior,
             &build_penalty(width, HERO_COVARIATE_PENALTY, penalties.hero_item),
         )?;
         heroes.insert(hero, fit.coefficients);
@@ -286,44 +335,45 @@ fn estimate_landmark_effects(
     landmark: u32,
     penalties: EffectPenalties,
 ) -> Result<EffectTable> {
-    let width = COVARIATES + catalog.items.len();
-    let mut table = EffectTable::new();
-    let selected = select_feature_rows(states, catalog, landmark);
-    if selected.is_empty() {
-        return Ok(table);
+    let item_end = COVARIATES + catalog.items.len();
+    let states = states
+        .iter()
+        .copied()
+        .filter(|state| state.landmark_s == landmark)
+        .collect::<Vec<_>>();
+    if states.is_empty() {
+        return Ok(EffectTable::new());
     }
-    let models = fit_landmark_models(&selected, width, penalties)?;
-    let all_rows = selected.iter().map(|(_, row)| row).collect::<Vec<_>>();
-    table.insert(
-        (ALL_HEROES, landmark),
-        summarize_hero(&all_rows, models.global[COVARIATES..].to_vec(), catalog)?,
-    );
-    for (hero, coefficients) in &models.heroes {
+    let design = InventoryDesign::from_states(&states, catalog);
+    let selected = states
+        .iter()
+        .map(|state| {
+            let mut row = build_feature_row(state, catalog);
+            design.add_features(state, catalog, &mut row.features, item_end);
+            (state.hero_id, row)
+        })
+        .collect::<Vec<_>>();
+    let models = fit_landmark_models(&selected, item_end + design.width(), penalties)?;
+    let mut table = EffectTable::new();
+    for (hero, coefficients) in std::iter::once((&ALL_HEROES, &models.global)).chain(&models.heroes)
+    {
         let rows = selected
             .iter()
-            .filter(|(owner, _)| owner == hero)
+            .filter(|(id, _)| *hero == ALL_HEROES || id == hero)
             .map(|(_, row)| row)
             .collect::<Vec<_>>();
-        table.insert(
-            (*hero, landmark),
-            summarize_hero(&rows, coefficients[COVARIATES..].to_vec(), catalog)?,
-        );
+        let mut effects =
+            summarize_hero(&rows, coefficients[COVARIATES..item_end].to_vec(), catalog)?;
+        let mut worths = states
+            .iter()
+            .filter(|s| *hero == ALL_HEROES || s.hero_id == *hero)
+            .map(|s| s.net_worth)
+            .collect::<Vec<_>>();
+        worths.sort_unstable();
+        effects.inventory = design.effects(&coefficients[item_end..], worths[worths.len() / 2]);
+        table.insert((*hero, landmark), effects);
     }
     Ok(table)
-}
-
-/// Returns the hero and feature row of each state at one landmark.
-#[must_use]
-pub fn select_feature_rows(
-    states: &[&LandmarkState],
-    catalog: &ItemCatalog,
-    landmark: u32,
-) -> Vec<(u64, FeatureRow)> {
-    states
-        .iter()
-        .filter(|state| state.landmark_s == landmark)
-        .map(|state| (state.hero_id, build_feature_row(state, catalog)))
-        .collect()
 }
 
 fn build_penalty(width: usize, covariate: f64, item: f64) -> Vec<f64> {
@@ -351,7 +401,7 @@ pub fn summarize_hero(
         for (index, _) in row
             .features
             .iter()
-            .filter(|(index, _)| *index >= COVARIATES)
+            .filter(|(index, _)| (COVARIATES..COVARIATES + count).contains(index))
         {
             owners[index - COVARIATES] += 1;
             if row.label > 0.5 {
@@ -386,6 +436,7 @@ pub fn summarize_hero(
             })
             .collect::<Result<_>>()?,
         median_spend,
+        inventory: InventoryEffects::default(),
         observations: rows.len(),
     })
 }

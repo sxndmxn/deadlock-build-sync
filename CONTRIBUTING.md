@@ -25,21 +25,22 @@ Use the same tool setup as CI:
 bash scripts/check_repository.sh --install-tools
 ```
 
-The check script defines the verification-tool versions and runs the pinned SQLFluff through `uvx`.
-The shared checks validate formatting, code metrics, Clippy, architecture, SQL, documentation, dependencies, and the default CLI.
-The safety executable checks temporary caches, backup validation, preservation, repeated installation, process guards, and artifact recovery.
-It checks source fingerprints and the extraction SQL fingerprint through the resume workflow, rejects stale installations through a local reference API, and reads the status exit codes.
-It checks that run removal keeps the current run, named runs, locked runs, and new runs without a lock.
-It also checks native imbue targets through catalog serialization and Steam encoding.
+SQLFluff runs through `uvx` at version 4.3.0.
+The shared checks validate formatting, Cargo tests, Clippy, architecture, SQL, documentation, dependencies, and the default CLI.
+The safety tests check temporary caches, backup validation, preservation, repeated installation, process guards, and artifact recovery.
+The tests check source fingerprints and the extraction SQL fingerprint through the resume workflow. They also check stale installations and status codes with a local reference API.
+The tests check that run removal keeps the current run, named runs, locked runs, and new runs without a lock.
+The tests also check native imbue targets through catalog serialization and Steam encoding.
 Focus checks cover supporting CORE items, conflicting targets, reload effects, descriptions, and title limits.
 Variant checks cover shared heroes, duplicate identities, complete Markdown exports, and separate Steam build IDs.
 They also check repeated installation, variant removal, and compatibility with schema 5 catalogs.
-Counter checks cover the panel order, one item and one evidence record for each panel, both sides of the z limit, the Markdown export, and catalogs with invalid counter panels.
-The analysis executable checks imbue selection with an isolated purchase database and reference assets.
-The strategy executable checks distinct item combinations, unique player counts, stable selection, heroes with only one observed strategy, the distinct item count and cost share rules, the build limit, the generic build of a hero without effects, and the production re-assembly that drops a similar strategy.
-The item statistics executable checks purchase counts, rank filters, calibration exclusion, variant consistency, legacy display, and invalid counts.
-Use `--features reference-checks` to run the analysis reference examples directly.
-The repository gate enables this feature for the three analysis checks.
+Counter tests check panel order, item and evidence records, both sides of the z limit, and Markdown output.
+They also reject invalid counter panels.
+The imbue tests check imbue selection with an isolated purchase database and reference assets.
+The strategy tests check distinct item combinations, unique player counts, and repeatable selection.
+They cover heroes with one strategy and apply the distinct item count, cost share, and build count limits.
+They also check generic builds, legal inventories, and the removal of similar strategies after reassembly.
+The item statistics tests check purchase counts, rank filters, calibration exclusion, variant consistency, legacy display, and invalid counts.
 The checks do not read or write live Steam files.
 Fixture checks do not certify live builds.
 
@@ -52,8 +53,7 @@ bash scripts/check_repository.sh --release
 This option also builds the release and checks its archive outside the checkout.
 CI installs the verification tools and runs this same command.
 
-Unit tests remain deferred at the user's request.
-Verify changes with the documented checks and isolated reference fixtures.
+Run `cargo test --workspace --no-fail-fast --locked` to check the 0.2.0 workspace with isolated fixtures.
 
 ## Experiments
 
@@ -61,11 +61,14 @@ Test each change to the build method on extracted runs before you change a defau
 Record the hypothesis, method, result, and decision in [docs/research-log.md](docs/research-log.md).
 Repeat a result on at least one other patch before a change of the installed builds.
 
-These examples read one run directory and write tab-separated text:
+The research binary reads an extracted run and writes tab-separated text.
 
-| Example | Measurement |
+| Experiment | Measurement |
 | --- | --- |
 | `compare_item_scoring` | Held-out agreement and CORE adoption for each effect scale |
+| `estimate_enemy_hero_counters` | Held-out item effects against specific enemy heroes |
+| `compare_variant_contrasts` | Held-out contrasts for additional builds against the main build |
+| `compare_key_item_signal` | Held-out agreement for key items |
 | `compare_effect_models` | Held-out log loss for ridge penalties and match condition interactions |
 | `export_split_item_effects` | Item effects from two halves of the development matches |
 | `estimate_counter_interactions` | Counter effects of defensive item groups at each phase |
@@ -87,7 +90,7 @@ Run a placebo for each new test model. A placebo removes the real relation, so i
 A placebo found the flaw of entry E30 in the pooled models.
 
 ```bash
-cargo run --release -p deadlock-analysis --example compare_effect_models -- \
+cargo run --release -p deadlock-analysis --bin research -- compare_effect_models \
   ~/.local/state/deadlock-build-sync/offline/results/RUN_ID 200:300 200:300:spirit=2
 ```
 

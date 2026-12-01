@@ -30,12 +30,11 @@ pub fn run_cli(cli: &Cli) -> Result<u8> {
 }
 
 fn dispatch(cli: &Cli) -> Result<u8> {
-    let base_url = &cli.api_base_url;
     match &cli.command {
-        Command::Sync(arguments) => run_sync(arguments, base_url),
-        Command::Build(arguments) => run_build(arguments, base_url),
-        Command::Install(arguments) => run_install(arguments, base_url),
-        Command::Status(arguments) => run_status(arguments, base_url),
+        Command::Sync(arguments) => run_sync(arguments, &arguments.build.api_base_url),
+        Command::Build(arguments) => run_build(arguments, &arguments.api_base_url),
+        Command::Install(arguments) => run_install(arguments, &arguments.api_base_url),
+        Command::Status(arguments) => run_status(arguments, &arguments.api_base_url),
         Command::Restore(arguments) => run_restore(arguments),
         Command::TraceSummary(arguments) => {
             print_text(&render_trace_summary(

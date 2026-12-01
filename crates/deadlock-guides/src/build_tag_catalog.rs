@@ -33,7 +33,7 @@ pub struct BuildTagCatalog {
 
 impl BuildTagCatalog {
     /// # Errors
-    /// Returns an error when the catalog has missing, unknown, malformed, or duplicate tags.
+    /// Returns an error when the catalog has missing, malformed, or duplicate tags.
     pub fn from_assets(assets: &[Value]) -> Result<Self> {
         let mut tags = BTreeMap::new();
         let mut ids = BTreeSet::new();
@@ -50,16 +50,14 @@ impl BuildTagCatalog {
                 ));
             }
         }
-        let expected = AXIS_CLASSES
+        for class in AXIS_CLASSES
             .into_iter()
             .chain(FUNCTION_CLASSES)
             .chain(COMPLEXITY_CLASSES)
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        if tags.keys().cloned().collect::<BTreeSet<_>>() != expected {
-            return Err(Error::new(
-                "Build tag catalog must contain exactly the 14 supported tags",
-            ));
+        {
+            if !tags.contains_key(class) {
+                return Err(Error::new(format!("Missing build tag: {class}")));
+            }
         }
         Ok(Self { tags })
     }

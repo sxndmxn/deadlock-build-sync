@@ -2,7 +2,7 @@
 
 The refactoring baseline is `857b277`. Work takes place on `refactor/architecture-governance` in a separate worktree. The original checkout retains the owner's uncommitted changes.
 
-[Architecture](architecture.md) describes the ownership and contracts. [Decision log](decision-log.md) records implementation decisions.
+[Architecture](architecture.md) describes the ownership and contracts. [Original decision log](https://github.com/sxndmxn/deadlock-build-sync/blob/bd4968192105de71dce781f5bd16216b976c03b8/docs/decision-log.md) records implementation decisions.
 
 ## Verification baseline
 
@@ -129,11 +129,8 @@ Commit subject is `refactor(analysis): share recorded source file names`.
 
 ## Pending decisions
 
-1. Resolve the `chrono` advisory when the DuckDB and Arrow dependency chain permits it. Keep the current advisory rule.
-2. Integrate the original checkout's typed JSON reader before migrating recorded API inputs and backup manifests. Preserve size limits, compatibility, and error context.
-3. Keep the documented single-build cache behavior until the owner selects concurrent cohort support. That change affects cache lifetime and cleanup.
-4. Keep restore selection, backup retention, and Steam Cloud metadata behavior until the owner selects new recovery rules.
-5. Keep the recorded patch classification and research definitions. Changes need source evidence or a research decision.
+1. Integrate the original checkout's typed JSON reader before migrating recorded API inputs and backup manifests. Preserve size limits, compatibility, and error context.
+2. Keep the recorded patch classification and research definitions. Changes need source evidence or a research decision.
 
 ## Record for each batch
 

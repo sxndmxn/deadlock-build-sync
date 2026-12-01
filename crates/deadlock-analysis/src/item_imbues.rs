@@ -19,12 +19,27 @@ struct ItemImbueRow {
 
 pub type ItemImbues = BTreeMap<(u64, u64), ImbueTarget>;
 
+/// # Errors
+/// Returns an error when the database cannot supply the target counts.
 pub fn load_item_imbues(
     database: &AnalysisDatabase,
     parameters: &Parameters,
 ) -> Result<ItemImbues> {
+    read_imbues(database, parameters, false)
+}
+
+pub fn read_imbues(
+    database: &AnalysisDatabase,
+    parameters: &Parameters,
+    development: bool,
+) -> Result<ItemImbues> {
+    let mut parameters = parameters.clone();
+    parameters.insert(
+        "development_only".into(),
+        duckdb::types::Value::UTinyInt(u8::from(development)),
+    );
     Ok(database
-        .query_rows::<ItemImbueRow>(sql!("builds/select_item_imbue_targets"), parameters)?
+        .query_rows::<ItemImbueRow>(sql!("builds/select_item_imbue_targets"), &parameters)?
         .into_iter()
         .map(|row| {
             (

@@ -16,6 +16,8 @@ pub struct ArtifactTransaction {
 }
 
 impl ArtifactTransaction {
+    /// # Errors
+    /// Returns an error when the destination is unsafe or the staging directory is unavailable.
     pub fn new(destination: &Path) -> Result<Self> {
         let (parent, name) = artifact_location(destination)?;
         fs::create_dir_all(parent)?;
@@ -35,6 +37,7 @@ impl ArtifactTransaction {
         })
     }
 
+    #[must_use]
     pub fn staged(&self) -> &Path {
         &self.staged
     }
@@ -45,7 +48,9 @@ impl ArtifactTransaction {
     /// Returns an error when recovery files are invalid or the artifact lock is unavailable.
     pub fn recover(destination: &Path) -> Result<()> {
         let (parent, name) = artifact_location(destination)?;
-        if !parent.try_exists()? {
+        if file_type(&journal_path(parent, name))?.is_none()
+            && file_type(&lock_path(parent, name))?.is_none()
+        {
             return Ok(());
         }
         let _lock = lock_artifact_directory(parent, name)?;
@@ -62,6 +67,8 @@ impl ArtifactTransaction {
         require_artifact_directory(destination)
     }
 
+    /// # Errors
+    /// Returns an error when the directory replacement or recovery fails.
     pub fn commit(self) -> Result<()> {
         let previous = self.temporary.path().join("previous");
         let had_previous = file_type(&self.destination)?.is_some();
@@ -141,10 +148,14 @@ fn lock_artifact_directory(parent: &Path, name: &str) -> Result<File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(parent.join(format!(".{name}.lock")))?;
+        .open(lock_path(parent, name))?;
     lock.try_lock()
         .map_err(|error| Error::new(format!("Cannot lock the artifact directory: {error}")))?;
     Ok(lock)
+}
+
+fn lock_path(parent: &Path, name: &str) -> PathBuf {
+    parent.join(format!(".{name}.lock"))
 }
 
 fn journal_path(parent: &Path, name: &str) -> PathBuf {

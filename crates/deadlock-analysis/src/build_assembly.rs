@@ -148,7 +148,14 @@ pub fn assemble_build_with_scoring(
         let Some(effects) = table.get(&(hero_id, phase)) else {
             continue;
         };
-        owned = advance_phase(&owned, effects, catalog, scoring, &mut added, phase);
+        owned = advance_phase(
+            &owned,
+            effects,
+            catalog,
+            scoring,
+            &mut added,
+            (hero_id, phase),
+        );
         phase_sets.insert(phase, owned.clone());
     }
     if added.is_empty() {
@@ -164,11 +171,39 @@ pub fn assemble_build_with_scoring(
             .map_or(f64::MAX, |median| median.buy_time_s)
     };
     core.sort_by(|first, second| {
-        first
-            .median_net_worth
-            .cmp(&second.median_net_worth)
-            .then(buy_time(first).total_cmp(&buy_time(second)))
+        let key = |item: &BuildItem| {
+            (
+                item.phase_s,
+                item.median_net_worth == 0,
+                item.median_net_worth,
+                item.tier,
+                item.cost,
+            )
+        };
+        key(first)
+            .cmp(&key(second))
+            .then_with(|| buy_time(first).total_cmp(&buy_time(second)))
     });
+    // Choose the earliest purchase whose selected components are already in the order.
+    let mut ordered = Vec::with_capacity(core.len());
+    while !core.is_empty() {
+        let index = core.iter().position(|item| {
+            !core
+                .iter()
+                .any(|other| catalog.components[&item.item_id].contains(&other.item_id))
+        })?;
+        ordered.push(core.remove(index));
+    }
+    let core = if has_legal_order(&ordered, catalog) {
+        ordered
+    } else {
+        added
+            .iter()
+            .filter_map(|(phase, item)| {
+                describe_item(hero_id, *item, *phase, table, catalog, medians)
+            })
+            .collect()
+    };
     let key_item_id = select_key_item(&core, table, catalog)?;
     let situational = select_situational(hero_id, &core, table, catalog, medians);
     Some(AssembledBuild {
@@ -179,47 +214,79 @@ pub fn assemble_build_with_scoring(
     })
 }
 
+fn has_legal_order(core: &[BuildItem], catalog: &ItemCatalog) -> bool {
+    let mut owned = BTreeSet::new();
+    core.iter().all(|item| {
+        for component in &catalog.components[&item.item_id] {
+            owned.remove(component);
+        }
+        owned.insert(item.item_id);
+        is_legal_inventory(&owned, item.phase_s, catalog)
+    })
+}
+
+fn is_legal_inventory(owned: &BTreeSet<u64>, phase: u32, catalog: &ItemCatalog) -> bool {
+    let cap = if phase == PHASES[0] { 9 } else { MAXIMUM_OWNED };
+    owned.len() <= cap
+        && owned
+            .iter()
+            .filter(|id| catalog.asset(**id).is_some_and(|asset| asset.is_active))
+            .count()
+            <= 4
+}
+
 fn advance_phase(
     previous: &BTreeSet<u64>,
     effects: &HeroLandmarkEffects,
     catalog: &ItemCatalog,
     scoring: ItemScoring,
     added: &mut Vec<(u32, u64)>,
-    phase: u32,
+    (hero, phase): (u64, u32),
 ) -> BTreeSet<u64> {
-    let score = |item: u64| {
-        catalog
-            .column(item)
-            .map_or(f64::MIN, |column| scoring.score_item(effects, column))
-    };
-    let mut owned = previous
-        .iter()
-        .copied()
-        .filter(|item| score(*item) > 0.0)
-        .collect::<BTreeSet<_>>();
-    let mut candidates = catalog
-        .items
-        .iter()
-        .map(|asset| asset.item_id)
-        .filter(|item| !owned.contains(item) && score(*item) > 0.0)
-        .collect::<Vec<_>>();
-    candidates.sort_by(|first, second| {
-        score(*second)
-            .total_cmp(&score(*first))
-            .then(first.cmp(second))
-    });
-    for item in candidates {
-        let mut next = owned.clone();
-        for component in catalog.components.get(&item).into_iter().flatten() {
-            next.remove(component);
-        }
-        next.insert(item);
-        if catalog.cost(&next) <= effects.median_spend && next.len() <= MAXIMUM_OWNED {
-            owned = next;
-            if !added.iter().any(|(_, existing)| *existing == item) {
-                added.push((phase, item));
+    let mut owned = previous.clone();
+    let mut purchased = added.iter().map(|(_, item)| *item).collect::<BTreeSet<_>>();
+    loop {
+        let mut best = None;
+        let mut best_score = 0.0;
+        let baseline = effects.inventory.score(hero, phase, &owned, catalog);
+        for (column, asset) in catalog.items.iter().enumerate() {
+            let id = asset.item_id;
+            if purchased.contains(&id)
+                || owned
+                    .iter()
+                    .any(|owner| catalog.components[owner].contains(&id))
+            {
+                continue;
+            }
+            let mut next = owned.clone();
+            for component in &catalog.components[&id] {
+                next.remove(component);
+            }
+            next.insert(id);
+            if !is_legal_inventory(&next, phase, catalog)
+                || catalog.cost(&next) > effects.median_spend
+            {
+                continue;
+            }
+            let consumed_effect = owned
+                .difference(&next)
+                .filter_map(|component| catalog.column(*component))
+                .map(|index| effects.effects[index])
+                .sum::<f64>();
+            let inventory_change = effects.inventory.score(hero, phase, &next, catalog) - baseline;
+            let score = scoring.score_item(effects, column)
+                + (inventory_change - consumed_effect) / scoring.effect_scale;
+            if score > best_score {
+                best_score = score;
+                best = Some((id, next));
             }
         }
+        let Some((id, next)) = best else {
+            break;
+        };
+        owned = next;
+        added.push((phase, id));
+        purchased.insert(id);
     }
     owned
 }

@@ -34,6 +34,13 @@ pub fn extract_cohort(
 ) -> Result<ExtractionRecord> {
     trace_operation("analysis.extract_cohort", Some("extract_cohort"), || {
         cohort.validate()?;
+        std::fs::create_dir_all(&paths.cache)?;
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(paths.cache.join("extraction.lock"))?;
+        lock.lock()?;
         let database = connect_database(paths, resources)?;
         load_item_assets(&database, paths)?;
         extract_source_players(&database, paths, cohort, resources)?;
@@ -56,6 +63,7 @@ pub fn extract_cohort(
         }
         let counts = collect_extraction_counts(&database)?;
         drop(database);
+        drop(lock);
         let temporary = paths.raw.join("duckdb-tmp");
         if temporary.is_dir() {
             std::fs::remove_dir_all(temporary)?;
@@ -154,7 +162,15 @@ fn attach_cache(database: &AnalysisDatabase, directory: &Path, cohort: &Cohort) 
     std::fs::create_dir_all(directory)?;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with(&name) {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        let stem = file.strip_suffix(".wal").unwrap_or(&file);
+        if stem != name
+            && stem
+                .strip_prefix("remote-players-")
+                .and_then(|s| s.strip_suffix(".duckdb"))
+                .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             std::fs::remove_file(entry.path())?;
         }
     }
@@ -172,7 +188,7 @@ fn attach_cache(database: &AnalysisDatabase, directory: &Path, cohort: &Cohort) 
 ///
 /// The largest files start first. Several large files at the same time can exceed the memory
 /// limit, so a file that stops at the memory limit is tried again alone after the other files.
-/// A failed copy does not change the cache, because each copy is one statement.
+/// Each transaction records the file and its rows together. A failed transaction leaves the cache unchanged.
 /// Another error stops all connections at their next file, and a second failure stops the run.
 fn download_files(
     database: &AnalysisDatabase,
@@ -252,8 +268,10 @@ fn download_file(
     let name = Parameters::from([("data_file".into(), SqlValue::Text(file.data_file.clone()))]);
     let mut parameters = parameters.clone();
     parameters.extend(name.clone());
-    connection.execute_remote(sql!("extract/insert_cache_players"), &parameters)?;
-    connection.execute(sql!("extract/insert_cache_file"), &name)
+    connection.retry_transaction(|| {
+        connection.execute(sql!("extract/insert_cache_players"), &parameters)?;
+        connection.execute(sql!("extract/insert_cache_file"), &name)
+    })
 }
 
 fn set_threads(database: &AnalysisDatabase, threads: u16) -> Result<()> {

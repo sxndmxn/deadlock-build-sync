@@ -54,7 +54,7 @@ Catalog validation uses the shared ability order rule. Asset selection and prese
 | `sync` | Check the game process and resolve the Steam account. Run the build workflow. Prepare and install a managed cache update. |
 | `install` | Read the catalog and verify the patch and client version. Compare managed identities. Validate, back up, and replace the cache. |
 | `status` | Read the artifact and current patch. Compare the expected and installed builds. Report current, unavailable, malformed, missing, or stale stages. |
-| `restore --latest` | Check the game process and lock the cache. Validate the selected backup. Back up the current cache and replace it. |
+| `restore` | Check the game process and lock the cache. Validate the selected backup. Back up the current cache if it exists. Restore the selected file. |
 | `trace-summary` | Read the JSON Lines trace. Summarize timed command and operation records. |
 
 ## State ownership
@@ -64,8 +64,8 @@ The state root uses `XDG_STATE_HOME` or the home directory. CLI options select e
 | Store | Writers and readers | Contract and recovery |
 | --- | --- | --- |
 | Analysis run | Refresh writes `offline/results/<run-id>/manifest.json` and the database. Production and research read the run. | The run lock protects reuse and cleanup. The manifest records the schema, cohort, extracted counts, source hashes, and extraction SQL hash. Resume verifies the available fingerprints. |
-| Run inputs | Analysis writes the seven source JSON files and `raw/api-inputs.json`. Extraction and production consume them. | Source contents have individual fingerprints. The API input file preserves ability queries and build tags for replay. Missing production inputs require collection. |
-| Match cache | DuckDB extraction writes and reads `offline/cache/remote-players-<hash>.duckdb`. | The key includes cohort filters and cache SQL. File records mark completed downloads. One cache serves all runs. Follow the documented single-build constraint. |
+| Run inputs | Analysis writes five source JSON files, the build inputs, and the development ability orders. Extraction and production consume them. | Source contents have individual fingerprints. The API input file preserves ability queries and build tags for replay. Missing production inputs require collection. |
+| Match cache | DuckDB extraction writes and reads `offline/cache/remote-players-<hash>.duckdb`. | The key includes cohort filters and cache SQL. File records mark completed downloads. An exclusive lock protects the shared cache during extraction and cleanup. |
 | Generated artifacts | CLI stages and replaces the artifact directory. Guides validate and serialize `hero-builds.json`. Install and status read it. | The catalog records the schema and method. Install and status derive the snapshot identity from the catalog. An advisory lock and transaction journal support recovery. |
 | Steam cache | Steam and the guarded cache transaction write `cached_hero_builds.kv3`. Install and status read it. | Keep local build IDs, favorites, saved selections, unrelated builds, supported binary versions, and managed markers compatible. Check the original hash and parse the candidate before replacement. |
 | Steam backups | Steam transaction code writes `backups/<account-id>/<timestamp>/`. Restore reads the manifest and cached bytes. | The manifest records the account, path, and hashes. Restore requires a complete backup and a matching identity. The backup may include Steam Cloud metadata. |
@@ -75,6 +75,6 @@ The state root uses `XDG_STATE_HOME` or the home directory. CLI options select e
 
 The workspace uses synchronous Rust and DuckDB SQL. Clap defines CLI inputs. Serde handles JSON contracts. Prost defines Steam messages. The existing native codecs handle Steam cache data.
 
-The shared gate runs rustfmt, Clippy, Arch-lint, Rust code analysis, the syntax checks for asynchronous expressions, SQLFluff, Rust documentation, builds, executable fixtures, and cargo-deny. CI runs the same gate with release archive verification. Cargo enforces an acyclic crate graph. [Contributor instructions](../CONTRIBUTING.md) list the commands.
+The shared gate runs rustfmt, Clippy, Arch-lint, SQLFluff, Rust documentation, Cargo tests, builds, and cargo-deny. CI runs the same gate with release archive verification. Cargo enforces an acyclic crate graph. [Contributor instructions](../CONTRIBUTING.md) list the commands.
 
-Executable fixtures link the owning crate. The optional analysis reference feature exposes three check entry points. The default build omits them. Keep held-out research comparisons separate from tests of serialization, recovery, and data preservation. [Architecture progress](architecture-progress.md) records the known gaps and their verification.
+Integration tests use public crate interfaces and reference fixtures. A Cargo test checks Rust source for asynchronous code. Keep held-out research comparisons separate from tests of serialization, recovery, and data preservation. [Architecture progress](architecture-progress.md) records the known gaps and their verification.

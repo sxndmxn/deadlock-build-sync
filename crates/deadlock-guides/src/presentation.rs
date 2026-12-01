@@ -15,6 +15,8 @@ pub fn tier_panel_name(tier: u8) -> String {
 
 /// The game shows at most this many UTF-8 bytes of a category description or an item annotation.
 const MAXIMUM_TEXT_BYTES: usize = 240;
+/// Maximum size of the complete managed description, including its trailer.
+pub const MAXIMUM_DESCRIPTION_BYTES: usize = 1024;
 
 pub const MANAGED_MARKER: &str = "[deadlock-build-sync:v2]";
 pub const LEGACY_MANAGED_MARKER: &str = "[deadlock-build-sync:v1]";
@@ -49,9 +51,11 @@ impl ManagedTrailer {
             return None;
         }
         let line = |prefix: &str| {
-            description
-                .split('\n')
-                .find_map(|line| line.strip_prefix(prefix)?.strip_suffix('.'))
+            description.lines().find_map(|line| {
+                line.trim_end_matches('\r')
+                    .strip_prefix(prefix)?
+                    .strip_suffix('.')
+            })
         };
         let path_id = line("Build path: ").filter(|path| is_build_path(path))?;
         Some(Self {
@@ -122,6 +126,9 @@ impl BuildPresentation {
         let tags = content.tag_ids;
         if tags.contains(&0) || tags[0] == tags[1] || tags[0] == tags[2] || tags[1] == tags[2] {
             return Err(Error::new("Build requires three distinct positive tags"));
+        }
+        if content.description.len() > MAXIMUM_DESCRIPTION_BYTES {
+            return Err(Error::new("Build description exceeds 1024 UTF-8 bytes"));
         }
         if ManagedTrailer::parse(&content.description).is_none() {
             return Err(Error::new(
@@ -219,4 +226,20 @@ fn validate_abilities(abilities: &PresentationAbilities) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ManagedTrailer;
+
+    #[test]
+    fn reads_windows_trailer() {
+        let trailer = ManagedTrailer {
+            path_id: "1-main".into(),
+            patch_title: "Update".into(),
+            snapshot_id: "reference".into(),
+        };
+        let description = trailer.render().replace('\n', "\r\n");
+        assert_eq!(ManagedTrailer::parse(&description), Some(trailer));
+    }
 }

@@ -39,6 +39,30 @@ impl DeadlockApi {
         api_patch::current_patch(&self.session)
     }
 
+    /// # Errors
+    /// Returns an error when the API supplies an empty or invalid active hero list.
+    pub fn active_hero_ids(&mut self) -> Result<std::collections::BTreeSet<u64>> {
+        let mut parameters = self.session.asset_parameters()?;
+        parameters.insert("only_active".into(), true.into());
+        let rows = crate::api_session::object_rows(
+            self.session.get("/v1/assets/heroes", parameters)?,
+            "Hero",
+        )?;
+        let mut ids = std::collections::BTreeSet::new();
+        for row in rows.iter().filter(|row| api_assets::is_active_hero(row)) {
+            let id = deadlock_data::integer(row, "id")?;
+            if id == 0 || !ids.insert(id) {
+                return Err(deadlock_data::Error::new(
+                    "Active hero IDs must be positive and unique",
+                ));
+            }
+        }
+        if ids.is_empty() {
+            return Err(deadlock_data::Error::new("Active hero list is empty"));
+        }
+        Ok(ids)
+    }
+
     /// Returns ability order statistics. A non-empty `item_ids` limits them to players who own
     /// these items.
     ///

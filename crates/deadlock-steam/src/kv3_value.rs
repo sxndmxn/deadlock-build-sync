@@ -1,55 +1,37 @@
 use deadlock_data::{Error, Result};
 
+/// The optional type flag and extension byte in the source version.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Kv3Flag {
-    #[default]
-    None,
-    Resource,
-    ResourceName,
-    Panorama,
-    SoundEvent,
-    Subclass,
-    EntityName,
+pub struct Kv3Flag {
+    value: Option<u8>,
+    extension: Option<u8>,
 }
 
 impl Kv3Flag {
-    pub(super) fn decode(value: u8, version: u8) -> Result<Self> {
-        match (version, value) {
-            (_, 0) => Ok(Self::None),
-            (_, 1) => Ok(Self::Resource),
-            (_, 2) => Ok(Self::ResourceName),
-            (5, 3) | (0..=4, 8) => Ok(Self::Panorama),
-            (5, 4) | (0..=4, 16) => Ok(Self::SoundEvent),
-            (5, 5) | (0..=4, 32) => Ok(Self::Subclass),
-            (5, 6) => Ok(Self::EntityName),
-            _ => Err(Error::new(format!(
-                "Unsupported KV3 version {version} flag {value}"
-            ))),
-        }
+    const EMPTY: Self = Self {
+        value: None,
+        extension: None,
+    };
+
+    pub(super) fn read_type(
+        input: &mut crate::binary_reader::BinaryCursor<'_>,
+        version: u8,
+    ) -> Result<(u8, Self)> {
+        let tag = input.read_byte()?;
+        let value = (tag & 0x80 != 0).then(|| input.read_byte()).transpose()?;
+        let extension = (version >= 3 && tag & 0x40 != 0)
+            .then(|| input.read_byte())
+            .transpose()?;
+        let mask = if version >= 3 { 0x3f } else { 0x7f };
+        Ok((tag & mask, Self { value, extension }))
     }
 
-    pub(super) fn encode_v4(self) -> Result<u8> {
-        match self {
-            Self::None => Ok(0),
-            Self::Resource => Ok(1),
-            Self::ResourceName => Ok(2),
-            Self::Panorama => Ok(8),
-            Self::SoundEvent => Ok(16),
-            Self::Subclass => Ok(32),
-            Self::EntityName => Err(Error::new("KV3 v4 cannot preserve the entity-name flag")),
-        }
-    }
-
-    pub(super) const fn encode_v5(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Resource => 1,
-            Self::ResourceName => 2,
-            Self::Panorama => 3,
-            Self::SoundEvent => 4,
-            Self::Subclass => 5,
-            Self::EntityName => 6,
-        }
+    pub(super) fn write_type(self, bytes: &mut Vec<u8>, tag: u8) {
+        let flag = u8::from(self.value.is_some()) << 7;
+        let extension = u8::from(self.extension.is_some()) << 6;
+        bytes.push(tag | flag | extension);
+        bytes.extend(self.value);
+        bytes.extend(self.extension);
     }
 }
 
@@ -71,13 +53,32 @@ pub enum Kv3Kind {
 pub struct Kv3Value {
     pub flag: Kv3Flag,
     pub kind: Kv3Kind,
+    pub(super) tag: u8,
+    pub(super) element_type: Option<(u8, Kv3Flag)>,
 }
 
 impl Kv3Value {
     #[must_use]
     pub const fn new(kind: Kv3Kind) -> Self {
+        let tag = match &kind {
+            Kv3Kind::Null => 1,
+            Kv3Kind::Boolean(true) => 13,
+            Kv3Kind::Boolean(false) => 14,
+            Kv3Kind::Signed(0) => 15,
+            Kv3Kind::Signed(1) => 16,
+            Kv3Kind::Signed(_) => 3,
+            Kv3Kind::Unsigned(_) => 4,
+            Kv3Kind::Float32(_) => 19,
+            Kv3Kind::Float64(_) => 5,
+            Kv3Kind::String(_) => 6,
+            Kv3Kind::Blob(_) => 7,
+            Kv3Kind::Array(_) => 8,
+            Kv3Kind::Object(_) => 9,
+        };
         Self {
-            flag: Kv3Flag::None,
+            tag,
+            element_type: None,
+            flag: Kv3Flag::EMPTY,
             kind,
         }
     }
@@ -121,6 +122,7 @@ impl Kv3Value {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Kv3Document {
+    pub version: u8,
     pub format: [u8; 16],
     pub root: Kv3Value,
     pub trailing_zero_bytes: u8,
@@ -135,6 +137,7 @@ impl Kv3Document {
     #[must_use]
     pub const fn generic(root: Kv3Value) -> Self {
         Self {
+            version: 4,
             format: GENERIC_FORMAT,
             root,
             trailing_zero_bytes: 0,

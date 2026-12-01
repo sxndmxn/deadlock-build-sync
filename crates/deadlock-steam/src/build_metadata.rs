@@ -39,17 +39,20 @@ impl HeroBuildMetadata {
     /// Returns the local build ID of a private build of the account.
     ///
     /// Published builds have a publish timestamp and server identifiers. Local identifiers
-    /// stay below 1000.
+    /// range from 1 to 1000.
     #[must_use]
     pub fn private_build_id(&self, account_id: u32) -> Option<u64> {
-        if self.author_account_id != Some(u64::from(account_id))
+        if self
+            .author_account_id
+            .is_some_and(|author| author != u64::from(account_id))
             || self
                 .publish_timestamp
                 .is_some_and(|timestamp| timestamp != 0)
         {
             return None;
         }
-        self.build_id.filter(|identifier| *identifier < 1000)
+        self.build_id
+            .filter(|identifier| (1..=1000).contains(identifier))
     }
 }
 
@@ -71,7 +74,6 @@ pub fn extract_build(bytes: &[u8]) -> Result<&[u8]> {
     for field in Fields::new(bytes)? {
         let field = field?;
         if let (1, FieldValue::Bytes(candidate)) = (field.number, field.value)
-            && is_build(candidate)?
             && build.replace(candidate).is_some()
         {
             return Err(Error::new(
@@ -80,17 +82,6 @@ pub fn extract_build(bytes: &[u8]) -> Result<&[u8]> {
         }
     }
     Ok(build.unwrap_or(bytes))
-}
-
-fn is_build(bytes: &[u8]) -> Result<bool> {
-    let mut hero = false;
-    let mut name = false;
-    for field in Fields::new(bytes)? {
-        let field = field?;
-        hero |= matches!((field.number, field.value), (2, FieldValue::Integer(_)));
-        name |= matches!((field.number, field.value), (5, FieldValue::Bytes(_)));
-    }
-    Ok(hero && name)
 }
 
 fn record_field(metadata: &mut HeroBuildMetadata, field: Field<'_>) -> Result<()> {

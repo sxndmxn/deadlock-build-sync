@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use deadlock_data::{Error, Result};
 use serde_json::Value;
 
-use crate::ability_order::{first_fully_upgraded_ability, select_ability_path};
+use crate::ability_order::{
+    first_fully_upgraded_ability, select_ability_path, select_first_maximum,
+};
 use crate::build_tag_catalog::{BuildTagCatalog, FUNCTION_CLASSES};
 use crate::hero_build::HeroBuild;
 use crate::mechanics_text::clean_mechanical_text;
@@ -28,7 +30,7 @@ struct BuildTagSelection {
 /// Without a complete ability order, the icons use CORE items instead of the ability.
 ///
 /// # Errors
-/// Returns an error when the ability rows are malformed or the build has fewer than three CORE items.
+/// Returns an error when the source assets cannot identify the build icons.
 pub fn assign_build_tags(
     build: &mut HeroBuild,
     rows: &[Value],
@@ -53,18 +55,27 @@ pub fn assign_build_tags(
         })
         .collect::<Vec<_>>();
     core.sort_by_key(|item| std::cmp::Reverse(item.tier));
-    match select_build_tags(&build.ability_ids, &core, assets, catalog) {
-        Ok(selection) => {
-            build.tag_ids = selection.tag_ids;
-            build.key_ability_name = Some(selection.ability_name);
-        }
-        Err(_) => build.tag_ids = select_fallback_tags(build)?,
+    if let Ok(selection) = select_build_tags(&build.ability_ids, &core, assets, catalog) {
+        build.tag_ids = selection.tag_ids;
+        build.key_ability_name = Some(selection.ability_name);
+    } else {
+        build.tag_ids = select_fallback_tags(build, assets, catalog)?;
+        build.key_ability_name = select_first_maximum(rows).and_then(|id| {
+            let asset = assets
+                .iter()
+                .find(|asset| asset["id"].as_u64() == Some(id))?;
+            select_asset_name(asset).ok()
+        });
     }
     Ok(())
 }
 
 /// The key item and the two most expensive other CORE items, for a build without an ability order.
-fn select_fallback_tags(build: &HeroBuild) -> Result<[u64; 3]> {
+fn select_fallback_tags(
+    build: &HeroBuild,
+    assets: &[Value],
+    catalog: &BuildTagCatalog,
+) -> Result<[u64; 3]> {
     let mut ids = vec![build.key_item_id];
     let mut others = build
         .core
@@ -73,8 +84,19 @@ fn select_fallback_tags(build: &HeroBuild) -> Result<[u64; 3]> {
         .collect::<Vec<_>>();
     others.sort_by_key(|item| (std::cmp::Reverse(item.cost), item.item_id));
     ids.extend(others.iter().take(2).map(|item| item.item_id));
+    if ids.len() < 3 {
+        let key = assets
+            .iter()
+            .find(|asset| asset["id"].as_u64() == Some(build.key_item_id))
+            .ok_or_else(|| Error::new("The key item is missing from the pinned assets"))?;
+        ids.push(catalog.require(FUNCTION_CLASSES[classify_function(key)])?);
+        if ids.len() < 3 {
+            let slot = deadlock_data::text(key, "item_slot_type")?;
+            ids.push(catalog.require(&format!("citadel_build_tag_{slot}"))?);
+        }
+    }
     ids.try_into()
-        .map_err(|_| Error::new("Build needs three CORE items for its icons"))
+        .map_err(|_| Error::new("Build requires three distinct icons"))
 }
 
 /// # Errors

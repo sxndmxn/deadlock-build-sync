@@ -56,7 +56,12 @@ impl Patch {
     /// # Errors
     /// Returns an error when a field is empty or the identity does not match the fields.
     pub fn validate(&self) -> Result<()> {
-        if self.title.trim().is_empty() || self.source.trim().is_empty() || self.guid.is_empty() {
+        if self.start_timestamp < 0
+            || self.title.trim() != self.title
+            || self.title.is_empty()
+            || self.source.trim().is_empty()
+            || self.guid.is_empty()
+        {
             return Err(Error::new("Patch requires a title, a source, and a GUID"));
         }
         validate_sha256(&self.content_sha256, "patch content")?;
@@ -78,6 +83,8 @@ impl Patch {
 
 fn identity_of(post: &PatchPost) -> Result<String> {
     fingerprint(&json!({
+        "title": post.title.trim(),
+        "start_timestamp": post.start_timestamp,
         "source": post.source,
         "guid": post.guid,
         "published_at": post.published_at,
