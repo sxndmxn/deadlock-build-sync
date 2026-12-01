@@ -12,7 +12,23 @@ pub struct ArtifactTransaction {
     destination: PathBuf,
     temporary: tempfile::TempDir,
     staged: PathBuf,
-    lock: File,
+    lock: ArtifactLock,
+}
+
+#[derive(Debug)]
+struct ArtifactLock(Option<File>);
+
+impl ArtifactLock {
+    fn unlock(&mut self) -> std::io::Result<()> {
+        self.0.take().map_or(Ok(()), |file| file.unlock())
+    }
+}
+
+impl Drop for ArtifactLock {
+    fn drop(&mut self) {
+        // A child process can briefly hold this file open after a fork.
+        let _ = self.unlock();
+    }
 }
 
 impl ArtifactTransaction {
@@ -69,7 +85,7 @@ impl ArtifactTransaction {
 
     /// # Errors
     /// Returns an error when the directory replacement or recovery fails.
-    pub fn commit(self) -> Result<()> {
+    pub fn commit(mut self) -> Result<()> {
         let previous = self.temporary.path().join("previous");
         let had_previous = file_type(&self.destination)?.is_some();
         let (parent, name) = artifact_location(&self.destination)?;
@@ -142,7 +158,7 @@ fn artifact_location(destination: &Path) -> Result<(&Path, &str)> {
     Ok((parent, name))
 }
 
-fn lock_artifact_directory(parent: &Path, name: &str) -> Result<File> {
+fn lock_artifact_directory(parent: &Path, name: &str) -> Result<ArtifactLock> {
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -151,7 +167,7 @@ fn lock_artifact_directory(parent: &Path, name: &str) -> Result<File> {
         .open(lock_path(parent, name))?;
     lock.try_lock()
         .map_err(|error| Error::new(format!("Cannot lock the artifact directory: {error}")))?;
-    Ok(lock)
+    Ok(ArtifactLock(Some(lock)))
 }
 
 fn lock_path(parent: &Path, name: &str) -> PathBuf {
