@@ -7,7 +7,9 @@ targets = [
 ]
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "DuckDB requires chrono through Apache Arrow." },
+]
 
 [licenses]
 allow = [
