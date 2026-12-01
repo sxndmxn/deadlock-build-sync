@@ -158,27 +158,30 @@ fn penalized_loss(
     prior: &[f64],
     penalty: &[f64],
 ) -> f64 {
-    let loss = rows
-        .iter()
-        .map(|row| {
-            let score = row
-                .features
-                .iter()
-                .map(|(i, v)| coefficients[*i] * v)
-                .sum::<f64>();
-            let margin = if row.label > 0.5 { -score } else { score };
-            margin.max(0.0) + (-margin.abs()).exp().ln_1p()
-        })
-        .sum::<f64>();
-    0.5f64.mul_add(
-        coefficients
+    let observations = rows.iter().map(|row| {
+        let score = row
+            .features
             .iter()
-            .zip(prior)
-            .zip(penalty)
-            .map(|((b, p), k)| k * (b - p).powi(2))
-            .sum::<f64>(),
-        loss,
-    )
+            .map(|(i, v)| coefficients[*i] * v)
+            .sum::<f64>();
+        let margin = if row.label > 0.5 { -score } else { score };
+        margin.max(0.0) + (-margin.abs()).exp().ln_1p()
+    });
+    let penalties = coefficients
+        .iter()
+        .zip(prior)
+        .zip(penalty)
+        .map(|((b, p), k)| 0.5 * k * (b - p).powi(2));
+    // Kahan summation preserves small changes in the total loss near the minimum.
+    let mut total = 0.0;
+    let mut correction = 0.0;
+    for term in observations.chain(penalties) {
+        let corrected = term - correction;
+        let next = total + corrected;
+        correction = (next - total) - corrected;
+        total = next;
+    }
+    total
 }
 
 /// Returns the logistic probability for a linear score.
@@ -253,4 +256,31 @@ fn solve_cholesky(matrix: &[f64], width: usize, right: &[f64]) -> Result<Vec<f64
         solution[row] = (forward[row] - sum) / lower[row * width + row];
     }
     Ok(solution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FeatureRow, fit_ridge_logistic, logistic};
+    use deadlock_data::Result;
+
+    #[test]
+    fn fit_large_grouped_outcomes() -> Result<()> {
+        let win = FeatureRow {
+            features: vec![(0, 1.0)],
+            label: 1.0,
+        };
+        let loss = FeatureRow {
+            features: vec![(0, 1.0)],
+            label: 0.0,
+        };
+        let mut rows = vec![&win; 49_152];
+        rows.resize(65_536, &loss);
+
+        let fit = fit_ridge_logistic(&rows, &[0.0], &[1.0])?;
+        let intercept = fit.coefficients[0];
+        // At the optimum, the predicted win rate plus the penalty term equals the observed rate.
+        let rate = logistic(intercept) + intercept / 65_536.0;
+        assert!((rate - 0.75).abs() < 2e-8);
+        Ok(())
+    }
 }
