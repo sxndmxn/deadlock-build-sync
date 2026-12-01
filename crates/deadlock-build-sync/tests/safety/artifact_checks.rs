@@ -159,7 +159,7 @@ fn check_artifact_lock() -> Result<()> {
     lock.try_lock()
         .map_err(|error| Error::new(error.to_string()))?;
     require_write_error(&destination, catalog, "Cannot lock the artifact directory")?;
-    drop(lock);
+    lock.unlock()?;
     write_build_artifacts(&destination, catalog)
 }
 
