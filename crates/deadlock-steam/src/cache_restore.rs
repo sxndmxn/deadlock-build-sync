@@ -17,7 +17,7 @@ use crate::process_check::ProcessInspection;
 pub struct RestoreResult {
     pub cache_path: PathBuf,
     pub source_directory: PathBuf,
-    pub recovery_backup_directory: PathBuf,
+    pub recovery_backup_directory: Option<PathBuf>,
 }
 
 /// Restores the latest complete backup and first backs up the current cache.
@@ -30,28 +30,38 @@ pub fn restore_latest(
     processes: &impl ProcessInspection,
 ) -> Result<RestoreResult> {
     processes.require_stopped()?;
-    let _lock = lock_cache(location)?;
-    let source_directory = latest_backup(location, state_directory)?;
-    let manifest = BackupManifest::read(&source_directory)?;
-    if !manifest.matches(location)? {
-        return Err(Error::new("Backup identity differs from the destination"));
+    let _lock = lock_cache(location, state_directory)?;
+    let (source_directory, source) = latest_backup(location, state_directory)?;
+    let original = if location.cache_path.try_exists()? {
+        Some(read_limited(&location.cache_path, MAX_BINARY_BYTES)?)
+    } else {
+        None
+    };
+    if original.as_deref() == Some(source.bytes()) {
+        return Ok(RestoreResult {
+            cache_path: location.cache_path.clone(),
+            source_directory,
+            recovery_backup_directory: None,
+        });
     }
-    let source = read_cache(&source_directory.join(CACHE_FILENAME))?;
-    validate_sha256(&manifest.cache_sha256, "Backup cache")?;
-    if source.fingerprint() != manifest.cache_sha256 {
-        return Err(Error::new(
-            "Backup cache fingerprint does not match its manifest",
-        ));
-    }
-    let original = read_limited(&location.cache_path, MAX_BINARY_BYTES)?;
     let details = json!({ "operation": "restore", "source_directory": source_directory });
-    let recovery_backup_directory = create_backup(location, &original, state_directory, &details)?;
-    replace_cache(location, &sha256(&original), source.bytes(), processes).map_err(|error| {
-        error.context(format!(
-            "Restore failed. Recovery backup: {}",
-            recovery_backup_directory.display()
-        ))
-    })?;
+    let recovery_backup_directory = original
+        .as_deref()
+        .map(|bytes| create_backup(location, bytes, state_directory, &details))
+        .transpose()?;
+    let fingerprint = original.as_deref().map(sha256);
+    replace_cache(location, fingerprint.as_deref(), source.bytes(), processes).map_err(
+        |error| {
+            if let Some(path) = &recovery_backup_directory {
+                error.context(format!(
+                    "Restore failed. Recovery backup: {}",
+                    path.display()
+                ))
+            } else {
+                error
+            }
+        },
+    )?;
     Ok(RestoreResult {
         cache_path: location.cache_path.clone(),
         source_directory,
@@ -60,29 +70,57 @@ pub fn restore_latest(
 }
 
 /// Returns the complete backup of this destination with the latest creation time.
-fn latest_backup(location: &CacheLocation, state_directory: &Path) -> Result<PathBuf> {
+fn latest_backup(
+    location: &CacheLocation,
+    state_directory: &Path,
+) -> Result<(PathBuf, crate::SteamCache)> {
     let parent = backup_directory(state_directory, location);
-    if !parent.try_exists()? {
-        return Err(Error::new("No Steam cache backup exists for this account"));
-    }
-    let mut latest: Option<(DateTime<Utc>, PathBuf)> = None;
+    let mut candidates = Vec::new();
     for entry in fs::read_dir(parent)? {
         let path = entry?.path();
         if !is_complete_backup(&path) {
+            eprintln!("Skipping incomplete backup {}", path.display());
             continue;
         }
-        let manifest = BackupManifest::read(&path)?;
-        if !manifest.matches(location)? {
-            continue;
-        }
-        let created = DateTime::parse_from_rfc3339(&manifest.created_at)
-            .map_err(|error| Error::new(format!("Backup creation time is invalid: {error}")))?
-            .with_timezone(&Utc);
-        if latest.as_ref().is_none_or(|(time, _)| created > *time) {
-            latest = Some((created, path));
+        let candidate = || -> Result<_> {
+            let manifest = BackupManifest::read(&path)?;
+            if matches!(
+                manifest
+                    .details
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str),
+                Some("restore" | "automatic_recovery")
+            ) || !manifest.matches(location)?
+            {
+                return Ok(None);
+            }
+            let created = DateTime::parse_from_rfc3339(&manifest.created_at)
+                .map_err(|error| Error::new(format!("Invalid backup creation time: {error}")))?;
+            validate_sha256(&manifest.cache_sha256, "Backup cache")?;
+            Ok(Some((
+                created.with_timezone(&Utc),
+                path.clone(),
+                manifest.cache_sha256,
+            )))
+        };
+        match candidate() {
+            Ok(Some(entry)) => candidates.push(entry),
+            Ok(None) => (),
+            Err(error) => eprintln!("Skipping invalid backup {}: {error}", path.display()),
         }
     }
-    latest
-        .map(|(_, path)| path)
-        .ok_or_else(|| Error::new("No complete Steam cache backup exists for this destination"))
+    candidates.sort_unstable();
+    for (_, path, hash) in candidates.into_iter().rev() {
+        match read_cache(&path.join(CACHE_FILENAME)) {
+            Ok(cache) if cache.fingerprint() == hash => return Ok((path, cache)),
+            Ok(_) => eprintln!(
+                "Skipping backup with incorrect fingerprint: {}",
+                path.display()
+            ),
+            Err(error) => eprintln!("Skipping invalid backup {}: {error}", path.display()),
+        }
+    }
+    Err(Error::new(
+        "No valid installation backup exists for this destination",
+    ))
 }

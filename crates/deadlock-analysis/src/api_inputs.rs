@@ -4,6 +4,7 @@
 //! A resumed run reads the record, so it produces the same catalog as the first build.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use deadlock_data::{Error, Result, atomic_write_json, read_json};
 use deadlock_input::DeadlockApi;
@@ -14,6 +15,7 @@ use crate::refresh_configuration::RunPaths;
 
 /// The record file in the `raw` directory of a run.
 pub const API_INPUTS_FILE: &str = "api-inputs.json";
+pub const DEVELOPMENT_INPUTS_FILE: &str = "development-ability-inputs.json";
 const ABILITY_MINIMUM_MATCHES: u32 = 10;
 const ABILITY_REQUEST_THREADS: usize = 4;
 
@@ -47,11 +49,14 @@ impl ApiInputs {
     /// # Errors
     /// Returns an error when the record exists and is malformed.
     pub fn load(paths: &RunPaths) -> Result<Self> {
-        let path = paths.raw.join(API_INPUTS_FILE);
+        Self::read(&paths.raw.join(API_INPUTS_FILE))
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         if !path.is_file() {
             return Ok(Self::default());
         }
-        let recorded: RecordedInputs = serde_json::from_value(read_json(&path)?)
+        let recorded: RecordedInputs = serde_json::from_value(read_json(path)?)
             .map_err(|error| Error::new(format!("Malformed {API_INPUTS_FILE}: {error}")))?;
         Ok(Self {
             build_tags: recorded.build_tags,
@@ -69,6 +74,10 @@ impl ApiInputs {
     /// # Errors
     /// Returns an error when the write fails.
     pub fn save(&self, paths: &RunPaths) -> Result<()> {
+        self.write(&paths.raw.join(API_INPUTS_FILE))
+    }
+
+    pub(crate) fn write(&self, path: &Path) -> Result<()> {
         if !self.changed {
             return Ok(());
         }
@@ -84,10 +93,7 @@ impl ApiInputs {
                 })
                 .collect(),
         };
-        atomic_write_json(
-            &paths.raw.join(API_INPUTS_FILE),
-            &serde_json::to_value(recorded)?,
-        )
+        atomic_write_json(path, &serde_json::to_value(recorded)?)
     }
 
     /// # Errors

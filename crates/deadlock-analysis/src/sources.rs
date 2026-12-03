@@ -4,7 +4,7 @@ use deadlock_data::{
     Error, Patch, Result, array, atomic_write_json, fingerprint, integer, read_json,
     validate_sha256,
 };
-use deadlock_input::{SourceResponses, parse_patch_feed, request_source_responses};
+use deadlock_input::{SourceResponses, is_active_hero, parse_patch_feed, request_source_responses};
 use serde_json::Value;
 
 use crate::refresh_configuration::RunPaths;
@@ -16,14 +16,12 @@ pub const SHOP_ITEMS_FILE: &str = "items.json";
 const PATCHES_FILE: &str = "patches.json";
 
 /// The API responses that a run captures in its `raw` directory, in capture order.
-pub const SOURCE_FILES: [&str; 7] = [
+pub const SOURCE_FILES: [&str; 5] = [
     "client_versions.json",
     HEROES_FILE,
     ITEM_ASSETS_FILE,
     SHOP_ITEMS_FILE,
-    "ranks.json",
     PATCHES_FILE,
-    "openapi.json",
 ];
 
 pub fn read_snapshot_patch(paths: &RunPaths, as_of: i64) -> Result<Patch> {
@@ -34,7 +32,7 @@ pub fn validate_source_fingerprints(paths: &RunPaths, sources: &SourceRecord) ->
     let hashes = &sources.source_sha256;
     if hashes.len() != SOURCE_FILES.len() {
         return Err(Error::new(
-            "Source snapshot requires all seven fingerprints",
+            "Source snapshot requires all source fingerprints",
         ));
     }
     for name in SOURCE_FILES {
@@ -59,9 +57,7 @@ pub fn capture_sources(paths: &RunPaths, base_url: &str) -> Result<SourceRecord>
         client_versions,
         heroes,
         items,
-        ranks,
         patches,
-        openapi,
     } = request_source_responses(base_url)?;
     let heroes = select_asset_rows(&heroes, is_active_hero)?;
     let shop_items = select_asset_rows(&items, is_shop_item)?;
@@ -72,9 +68,7 @@ pub fn capture_sources(paths: &RunPaths, base_url: &str) -> Result<SourceRecord>
         heroes.into(),
         items,
         shop_items.into(),
-        ranks,
         patches,
-        openapi,
     ];
     let mut source_sha256 = BTreeMap::new();
     for (name, payload) in SOURCE_FILES.into_iter().zip(payloads) {
@@ -104,19 +98,6 @@ fn select_asset_rows(document: &Value, predicate: fn(&Value) -> bool) -> Result<
         integer(row, "id")?;
     }
     Ok(rows)
-}
-
-/// An active hero is one that a player can select in a normal match. Production builds one
-/// build for every hero that passes this test.
-fn is_active_hero(row: &Value) -> bool {
-    row["id"].is_u64()
-        && row["player_selectable"].as_bool().unwrap_or(false)
-        && !row["disabled"].as_bool().unwrap_or(false)
-        && !row["in_development"].as_bool().unwrap_or(false)
-        && row["game_mode"]
-            .as_str()
-            .unwrap_or("normal")
-            .eq_ignore_ascii_case("normal")
 }
 
 fn is_shop_item(row: &Value) -> bool {

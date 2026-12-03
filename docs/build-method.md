@@ -37,8 +37,12 @@ Steam uses the hero ID and variant identifier to update each build separately.
 Validation rejects duplicate hero and build path pairs.
 The hero's Markdown file contains all its catalog builds.
 
+Catalog schema 12 uses method `purchase-windows-v1`. CORE items with measured windows include a `target_net_worth` in souls.
+Schema 11 used method `inventory-effects-v1`. It introduced generic builds and permitted zero buyers on those builds.
+Patch fingerprints include the title and start time. Regenerate artifacts that use the previous fingerprint.
+
 Catalog schema 10 uses method `item-effect-contrasts-v1`. It adds `main_contrast` to each tested additional build and always records the selection rules in `rules`.
-Schema 9 and earlier catalogs remain readable. A schema 9 catalog without `rules` used two distinct items and a separation of 0.30.
+The reader accepts earlier catalog formats when their patch fingerprint validates. A schema 9 catalog without `rules` used two distinct items and a separation of 0.30.
 
 A missing `variant_id` means `main`, which preserves existing Steam build identities.
 Schema 5 remains readable when builds omit `variant_id`. Schema 6 remains readable with its variant identifiers.
@@ -53,12 +57,12 @@ The analysis extracts ranked matches from the public Deadlock data lake.
 The default rank range is Ritualist I to Eternus V.
 The default time range starts at the current patch.
 
-For each player, the analysis records the game state at eight landmark times: 6, 9, 12, 15, 20, 25, 30, and 35 minutes.
+For each player, the analysis records the game state at five fixed times. These times are 9, 15, 20, 25, and 30 minutes.
 The snapshots at these times are exact, so the analysis does not interpolate.
 Each state contains these values:
 
 1. The items that the player owns at that time. An item that the player sold before that time is not owned.
-2. The player's net worth.
+2. The player's net worth and the total shop cost of owned items.
 3. The team lead: own team net worth minus enemy team net worth, divided by their sum.
 4. The average match rank.
 5. The match result.
@@ -69,15 +73,19 @@ The last 20% of matches is the test fold.
 ## Item effects
 
 For each assembly phase, a logistic regression predicts the match result from the state.
-The covariates are relative net worth, team lead, and rank.
-Each item has one coefficient: its effect.
+The model controls for relative net worth, total owned item cost, team lead, and rank.
+It estimates an ownership effect and a net worth interaction for each item.
+It includes the 32 most frequent item pairs with at least 100 observations at the phase.
+Slot investment bonuses and hero level thresholds come from the recorded game assets.
+Items with a supported imbue target use observed upgrade times for that ability.
+The model also measures how high-tier ownership varies with hero level. Ability inputs for fitting end at the development cutoff.
 
 An effect compares players who own the item with players at the same time, wealth, team lead, and rank who spent the same souls on other items.
 A positive effect means that the item wins more than the typical other use of those souls.
 
 The analysis fits two levels of models:
 
-1. A global model uses all heroes. Its item coefficients have a ridge penalty of 200.
+1. A global model uses a separate baseline for each hero. Its item coefficients have a ridge penalty of 200.
 2. A hero model uses one hero. Its ridge penalty of 300 pulls each item coefficient toward the global value.
 
 Thus, a hero with few matches inherits the global estimate, and a hero with many matches uses its own data.
@@ -90,9 +98,11 @@ See [Research log](research-log.md) entries E1 and E2.
 ## Build assembly
 
 The build grows in three phases: lane at 9 minutes, mid game at 20 minutes, and late game at 30 minutes.
-At each phase, the build keeps earlier items that still have a positive score, and then adds items in order of score.
-An item enters only when the total cost stays within the median item spend of hero players at that phase, and the build owns at most 12 items.
-When an item upgrades a component, the component leaves the owned set.
+Each phase starts with the previous inventory.
+The selector scores each legal purchase at the median net worth for that hero and phase.
+The total cost must fit the observed median item budget.
+The inventory permits nine items in lane and twelve later. It permits four active items.
+An upgrade consumes its owned components. The selector excludes all components of an owned upgrade.
 
 The item score is:
 
@@ -101,18 +111,27 @@ The item score is:
 Adoption is the share of hero players who own the item at that phase.
 The first term keeps the build close to items that players at this rank use.
 An item needs an adoption of 3% before the first term becomes positive. It also needs this adoption to enter CORE at all, whatever its effect (E30).
-The second term moves the choice toward items that win more in similar states.
+The effect term accounts for consumed components and changes in investment bonuses, item interactions, and ability timing.
 Paired held-out tests selected the effect scale 0.05 over 0.1 (E14) and then 0.025 over 0.05 after the adoption floor (E32). See [Research log](research-log.md).
 
-MAIN CORE orders items by median net worth at first purchase, then median first purchase time.
-The player buys MAIN CORE from left to right.
+The selector tries each CORE candidate in selection order. It can insert a purchase before items from earlier selection phases.
+It first tries the position given by the upper end of the purchase window. Earlier deadlines have priority.
+It checks the full sequence at each possible position until one fits. It omits a candidate when no position fits.
+Each purchase must fit the available slots and its measured window. An owned component reduces the price of its upgrade once.
+Purchases with missing timing follow measured purchases when the constraints permit.
+
+Each target uses the observed median when the sequence permits it.
+The target must cover all CORE spending so far and stay within the purchase window.
+Targets cannot decrease or exceed the upper end of a later window.
+An item without a measured window has no target.
+The player buys MAIN CORE from left to right at the indicated net worth.
 
 TIER 1 to TIER 4 list situational items: items outside MAIN CORE with an effect above 0.02 and an adoption of at least 1.5% at their most common phase.
 Each tier shows at most six items.
 
 The main build selects its key item from Tier 3 or Tier 4 CORE items.
 The selection combines effect with the hero's adoption divided by adoption across all heroes.
-The power spike is the median net worth when players buy the key item.
+The power spike uses the planned purchase target for the key item.
 The ability order identifies the first ability upgraded to the maximum.
 The inferred ability focus can differ from that ability.
 
@@ -236,7 +255,7 @@ Both rates show their numerator and denominator.
 These counts include purchases at any time. They do not require ownership at a landmark or ownership of a variant's key item.
 The same hero and item have identical display rates across all variants and phases.
 Phase adoption and phase owner win rates remain assembly data. The presentation never substitutes them for missing purchase counts.
-Validation requires positive buyer counts, wins no greater than buyers, and buyers no greater than hero matches.
+Wins cannot exceed buyers, and buyers cannot exceed hero matches. Only generic builds permit zero buyers.
 It also rejects inconsistent counts across builds for the same hero and item.
 
 These are observed item purchase statistics, not the complete build's win rate.
@@ -276,7 +295,10 @@ Without a focus, the title names the first fully upgraded ability from the selec
 This title fallback does not establish an inferred focus.
 The title uses only the key item when no supported ability name is available.
 The first icon shows the focus when available. Otherwise, it shows the first fully upgraded ability when the ability order exists.
-The title states the focus, and the ability panel states the upgrade order. The Steam description names neither. The Markdown file states both.
+The Steam description names the key ability and key item even when the title exceeds its limit.
+It gives the planned net worth for the key item when a purchase window is available.
+Without a complete order, the description can use the most frequently observed first fully upgraded ability.
+Without that evidence, production uses the hero’s first signature ability as the default. It leaves the upgrade order empty.
 The focus is an inference from observed choices and item properties. The build confidence label does not evaluate this inference.
 
 Steam titles add the player name with `player name | title` and never add the hero name.
@@ -286,8 +308,10 @@ The formatter omits the player name if the complete title exceeds that limit.
 ## Evaluation
 
 The analysis assembles each evaluated build from matches outside the test fold.
+Those matches also supply its purchase windows. Installed builds use all selected matches.
+At each phase, the test follows the planned order up to the phase budget, net worth, and slot limits.
 In the test fold, agreement is the cost share of the build's phase set that the player owns.
-A logistic regression predicts the match result from agreement, relative net worth, team lead, rank, and landmark.
+A logistic regression predicts the match result from agreement, relative net worth, owned item cost, team lead, rank, and landmark.
 The agreement coefficient is the change in log-odds from no agreement to full agreement.
 
 | Confidence | Rule |
@@ -298,7 +322,9 @@ The agreement coefficient is the change in log-odds from no agreement to full ag
 
 The test of one build is noisy. In split-half tests, the coefficients of different heroes did not correlate on the large runs.
 The standard error treats each match as one cluster, because the landmarks of one player share one result.
-Thus, the label uses a hierarchical estimate. Each coefficient moves toward the precision-weighted mean of comparable builds: main builds or additional builds.
+Main builds and additional builds have separate pools.
+The pooled mean weights each estimate by the inverse of the sum of its sampling variance and the estimated variance between builds.
+Shared match identifiers account for correlated estimates in the variance calculation.
 The size of the move depends on the variance between builds beyond their noise. A build keeps more of its own result when that variance is large or its own error is small.
 The catalog keeps the result of the build alone, and the Markdown file shows both values. See [Research log](research-log.md), entry E17.
 
@@ -316,10 +342,10 @@ The pooled agreement coefficient was 0.168 ± 0.028 for adoption only and 0.191 
 The difference is small and within the uncertainty of two days of data.
 This comparison does not establish that the score gives every hero a better build than item popularity alone.
 
-The `compare_item_scoring` example repeats this comparison for any extracted run:
+The research runner repeats the comparison for an extracted run.
 
 ```bash
-cargo run --release -p deadlock-analysis --example compare_item_scoring -- RUN_DIRECTORY [EFFECT_SCALE ...]
+cargo run --release -p deadlock-analysis --bin research -- compare_item_scoring RUN_DIRECTORY [EFFECT_SCALE ...]
 ```
 
 It estimates item effects once from development matches.

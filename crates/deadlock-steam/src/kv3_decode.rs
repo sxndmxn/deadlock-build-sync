@@ -61,17 +61,7 @@ impl<'data> Decoder<'data> {
     }
 
     fn read_value_type(&mut self) -> Result<(u8, Kv3Flag)> {
-        let tag = self.buffers.types.read_byte()?;
-        if tag & 0x80 == 0 {
-            return Ok((tag, Kv3Flag::None));
-        }
-        let mut encoded_flag = self.buffers.types.read_byte()?;
-        if self.version <= 2 && tag & 0x7f == 6 {
-            encoded_flag &= !4;
-        }
-        let flag = Kv3Flag::decode(encoded_flag, self.version)?;
-        let mask = if self.version <= 2 { 0x7f } else { 0x3f };
-        Ok((tag & mask, flag))
+        Kv3Flag::read_type(&mut self.buffers.types, self.version)
     }
 
     fn read_value(&mut self, depth: usize) -> Result<Kv3Value> {
@@ -85,6 +75,7 @@ impl<'data> Decoder<'data> {
             .remaining_values
             .checked_sub(1)
             .ok_or_else(|| Error::new("KV3 value count exceeds 1,000,000"))?;
+        let mut element_type = None;
         let kind = match tag {
             1 => Kv3Kind::Null,
             2 => self.read_boolean()?,
@@ -93,7 +84,7 @@ impl<'data> Decoder<'data> {
             5 => Kv3Kind::Float64(self.streams()?.doubles.read_u64()?),
             6 => Kv3Kind::String(self.read_string()?),
             7 => Kv3Kind::Blob(self.read_blob()?),
-            8 | 10 | 24 | 25 => self.read_array(tag, depth)?,
+            8 | 10 | 24 | 25 => self.read_array(tag, depth, &mut element_type)?,
             9 => self.read_object(depth)?,
             11 => Kv3Kind::Signed(i64::from(self.streams()?.integers.read_i32()?)),
             12 => Kv3Kind::Unsigned(u64::from(self.streams()?.integers.read_u32()?)),
@@ -114,7 +105,12 @@ impl<'data> Decoder<'data> {
             23 => Kv3Kind::Unsigned(u64::from(self.streams()?.bytes.read_byte()?)),
             _ => return Err(Error::new(format!("Unsupported KV3 type {tag}"))),
         };
-        Ok(Kv3Value { flag, kind })
+        Ok(Kv3Value {
+            flag,
+            kind,
+            tag,
+            element_type,
+        })
     }
 
     fn read_boolean(&mut self) -> Result<Kv3Kind> {
@@ -141,15 +137,15 @@ impl<'data> Decoder<'data> {
     }
 
     fn read_string(&mut self) -> Result<String> {
-        let identifier = self.streams()?.integers.read_i32()?;
+        let identifier = self.buffers.primary.integers.read_i32()?;
         self.read_indexed_string(identifier)
     }
 
     fn read_blob(&mut self) -> Result<Vec<u8>> {
         if self.version == 1 {
-            let length = self.streams()?.integers.read_length()?;
+            let length = self.buffers.primary.integers.read_length()?;
             self.add_value_bytes(length)?;
-            return Ok(self.streams()?.bytes.read(length)?.to_vec());
+            return Ok(self.buffers.primary.bytes.read(length)?.to_vec());
         }
         let length = *self
             .buffers
@@ -161,27 +157,33 @@ impl<'data> Decoder<'data> {
         Ok(self.buffers.blobs.read(length)?.to_vec())
     }
 
-    fn read_array(&mut self, tag: u8, depth: usize) -> Result<Kv3Kind> {
+    fn read_array(
+        &mut self,
+        tag: u8,
+        depth: usize,
+        array_type: &mut Option<(u8, Kv3Flag)>,
+    ) -> Result<Kv3Kind> {
         let count = if tag >= 24 {
-            usize::from(self.streams()?.bytes.read_byte()?)
+            usize::from(self.buffers.primary.bytes.read_byte()?)
         } else {
-            self.streams()?.integers.read_count()?
+            self.buffers.primary.integers.read_count()?
         };
         self.check_children(count)?;
-        if tag == 8 {
-            return (0..count)
-                .map(|_| self.read_value(depth + 1))
-                .collect::<Result<Vec<_>>>()
-                .map(Kv3Kind::Array);
-        }
         let previous_buffer = self.alternate_active;
-        if tag == 25 {
-            if self.version != 5 {
-                return Err(Error::new("KV3 type 25 requires version 5"));
-            }
-            self.alternate_active = true;
+        if tag == 8 {
+            self.alternate_active = false;
+            let values = (0..count)
+                .map(|_| self.read_value(depth + 1))
+                .collect::<Result<Vec<_>>>();
+            self.alternate_active = previous_buffer;
+            return values.map(Kv3Kind::Array);
         }
+        if tag == 25 && self.version != 5 {
+            return Err(Error::new("KV3 type 25 requires version 5"));
+        }
+        self.alternate_active = tag == 25;
         let (element_tag, element_flag) = self.read_value_type()?;
+        *array_type = Some((element_tag, element_flag));
         let values = (0..count)
             .map(|_| self.read_typed_value(element_tag, element_flag, depth + 1))
             .collect::<Result<Vec<_>>>();
@@ -203,10 +205,12 @@ impl<'data> Decoder<'data> {
             None => self.streams()?.integers.read_count()?,
         };
         self.check_children(count)?;
+        let previous_buffer = self.alternate_active;
+        self.alternate_active = false;
         let mut names = HashSet::with_capacity(count);
         let mut members = Vec::with_capacity(count);
         for index in 0..count {
-            let identifier = self.streams()?.integers.read_i32()?;
+            let identifier = self.buffers.primary.integers.read_i32()?;
             let name = if identifier == -1 {
                 index.to_string()
             } else {
@@ -219,6 +223,7 @@ impl<'data> Decoder<'data> {
             }
             members.push((name, self.read_value(depth + 1)?));
         }
+        self.alternate_active = previous_buffer;
         Ok(Kv3Kind::Object(members))
     }
 

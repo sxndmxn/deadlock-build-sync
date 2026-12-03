@@ -34,11 +34,27 @@ pub fn steam_roots(home: &Path) -> Result<Vec<PathBuf>> {
 /// # Errors
 /// Returns an error when no cache matches, multiple caches match, or the account does not match.
 pub fn discover_cache(search: &CacheSearch, home: &Path) -> Result<CacheLocation> {
+    discover_location(search, home, false)
+}
+
+/// Finds a restore destination when the cache or its previous contents are missing.
+///
+/// # Errors
+/// Returns an error for an ambiguous destination or an invalid account.
+pub fn discover_restore_location(search: &CacheSearch, home: &Path) -> Result<CacheLocation> {
+    discover_location(search, home, true)
+}
+
+fn discover_location(
+    search: &CacheSearch,
+    home: &Path,
+    allow_missing: bool,
+) -> Result<CacheLocation> {
     if search.account_id == Some(0) {
         return Err(Error::new("Steam account ID must be positive"));
     }
     if let Some(path) = &search.cache_path {
-        return resolve_explicit_location(path, search.account_id);
+        return resolve_explicit_location(path, search.account_id, allow_missing);
     }
     let mut candidates = Vec::new();
     let mut seen = BTreeSet::new();
@@ -48,8 +64,10 @@ pub fn discover_cache(search: &CacheSearch, home: &Path) -> Result<CacheLocation
         {
             let app_directory = account.join(APPLICATION_ID);
             let cache_path = app_directory.join(CACHE_RELATIVE_PATH);
-            if cache_path.is_file() {
-                let cache_path = cache_path.canonicalize()?;
+            if cache_path.is_file()
+                || (allow_missing && cache_path.parent().is_some_and(Path::is_dir))
+            {
+                let cache_path = crate::cache_backup::resolve_cache_path(&cache_path)?;
                 if seen.insert(cache_path.clone()) {
                     candidates.push(CacheLocation {
                         account_id,
@@ -87,11 +105,14 @@ fn find_account_directories(userdata: &Path, selected: Option<u32>) -> Result<Ve
     Ok(accounts)
 }
 
-fn resolve_explicit_location(path: &Path, selected: Option<u32>) -> Result<CacheLocation> {
-    let cache_path = path
-        .canonicalize()
+fn resolve_explicit_location(
+    path: &Path,
+    selected: Option<u32>,
+    allow_missing: bool,
+) -> Result<CacheLocation> {
+    let cache_path = crate::cache_backup::resolve_cache_path(path)
         .map_err(|error| Error::new(format!("Cannot resolve cache {}: {error}", path.display())))?;
-    if !cache_path.is_file() {
+    if !cache_path.is_file() && (!allow_missing || cache_path.try_exists()?) {
         return Err(Error::new("Steam cache path must be a regular file"));
     }
     let app_directory = cache_path

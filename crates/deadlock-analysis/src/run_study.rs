@@ -70,6 +70,11 @@ impl RunStudy {
     }
 
     #[must_use]
+    pub const fn development_medians(&self) -> &PurchaseMedians {
+        &self.inputs.development_medians
+    }
+
+    #[must_use]
     pub const fn medians(&self) -> &PurchaseMedians {
         &self.inputs.medians
     }

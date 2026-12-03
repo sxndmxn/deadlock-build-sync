@@ -1,7 +1,6 @@
 //! The sentences and number formats that describe a build.
 //!
-//! The Steam description shows only the stat lines of `build_stats`. The Markdown export
-//! shows the full sentences. Both take their wording from here, so a change lands in one place.
+//! Steam and Markdown use the same purchase guidance and evidence.
 
 use deadlock_data::{Error, Rank, RankRange, Result};
 
@@ -16,14 +15,23 @@ pub fn play_around(build: &HeroBuild) -> Result<String> {
     let key_item = build
         .key_item()
         .ok_or_else(|| Error::new("Build key item is not in CORE"))?;
-    let focus = build.ability_focus.as_ref().map_or_else(
+    let ability = build
+        .ability_focus
+        .as_ref()
+        .map(|focus| focus.name.as_str())
+        .or(build.key_ability_name.as_deref());
+    let focus = ability.map_or_else(
         || key_item.name.clone(),
-        |focus| format!("{} with {}", focus.name, key_item.name),
+        |name| format!("{name} with {}", key_item.name),
     );
-    Ok(format!(
-        "Play around: {focus} at about {} net worth.",
-        format_souls(build.power_spike_net_worth)
-    ))
+    Ok(if build.power_spike_net_worth > 0 {
+        format!(
+            "Play around {focus} at about {} net worth.",
+            format_souls(build.power_spike_net_worth)
+        )
+    } else {
+        format!("Play around {focus} when the key item is ready. Purchase timing is unknown.")
+    })
 }
 
 /// The sentence that names the first ability to upgrade to the maximum, when known.
@@ -32,6 +40,7 @@ pub fn ability_order(build: &HeroBuild) -> Option<String> {
     build
         .key_ability_name
         .as_ref()
+        .filter(|_| !build.ability_ids.is_empty())
         .map(|ability| format!("Ability order: max {ability} first."))
 }
 
@@ -151,11 +160,15 @@ pub fn build_stats(build: &HeroBuild, catalog: &HeroBuildCatalog) -> Result<Vec<
         ));
     }
     lines.extend([
-        format!(
-            "POWER SPIKE: {} at {}",
-            key_item.name,
-            format_souls(build.power_spike_net_worth)
-        ),
+        if build.power_spike_net_worth == 0 {
+            format!("POWER SPIKE: buy {} (net worth unavailable)", key_item.name)
+        } else {
+            format!(
+                "POWER SPIKE: {} at {}",
+                key_item.name,
+                format_souls(build.power_spike_net_worth)
+            )
+        },
         format!(
             "CONFIDENCE: {}, n={}",
             build.evaluation.confidence.label(),
@@ -211,16 +224,30 @@ pub const fn phase_label(phase_s: u32) -> &'static str {
 #[must_use]
 fn format_souls(value: u32) -> String {
     if value >= 1000 {
-        format!("{}k", (value + 500) / 1000)
+        format!("{}k", (u64::from(value) + 500) / 1000)
     } else {
         value.to_string()
     }
 }
 
-/// A net worth range in thousands, for example `8k-16k`. The upper bound is above the lower.
+/// Shows both measured net worth limits in souls.
 #[must_use]
 pub fn format_soul_window([lower, upper]: [u32; 2]) -> String {
-    let lower = (lower + 500) / 1000;
-    let upper = ((upper + 500) / 1000).max(lower + 1);
-    format!("{lower}k-{upper}k")
+    if upper == 0 && lower == 0 {
+        return "unavailable".into();
+    }
+    if lower.is_multiple_of(1000) && upper.is_multiple_of(1000) {
+        return format!("{}k-{}k", lower / 1000, upper / 1000);
+    }
+    format!("{lower}-{upper}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_soul_window;
+
+    #[test]
+    fn show_measured_window_endpoints() {
+        assert_eq!(format_soul_window([1748, 2320]), "1748-2320");
+    }
 }

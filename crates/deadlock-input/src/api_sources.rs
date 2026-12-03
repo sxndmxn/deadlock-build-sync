@@ -16,9 +16,7 @@ pub struct SourceResponses {
     pub client_versions: Value,
     pub heroes: Value,
     pub items: Value,
-    pub ranks: Value,
     pub patches: Value,
-    pub openapi: Value,
 }
 
 /// Requests the source data and uses one client version for all versioned assets.
@@ -43,8 +41,6 @@ pub fn request_source_responses(base_url: &str) -> Result<SourceResponses> {
         client_versions,
         heroes: client.get_json("/v1/assets/heroes", &hero_parameters)?,
         items: client.get_json("/v1/assets/items", &parameters)?,
-        ranks: client.get_json("/v1/assets/ranks", &parameters)?,
         patches: client.get_json(PATCH_FEED_PATH, &BTreeMap::new())?,
-        openapi: client.get_json("/openapi.json", &BTreeMap::new())?,
     })
 }

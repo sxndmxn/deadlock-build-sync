@@ -10,9 +10,7 @@ WITH expanded AS (
         unnest(p."items.item_id") AS item_id,
         unnest(p."items.game_time_s") AS buy_time,
         unnest(p."items.sold_time_s") AS sold_time,
-        unnest(p."items.imbued_ability_id") AS imbued_ability_id,
-        p."stats.time_stamp_s" AS stat_times,
-        p."stats.net_worth" AS stat_net_worths
+        unnest(p."items.imbued_ability_id") AS imbued_ability_id
     FROM source_players AS p
     INNER JOIN eligible_matches AS e ON p.match_id = e.match_id
 ),
@@ -28,18 +26,14 @@ valid_purchases AS (
         e.buy_time,
         e.sold_time,
         e.imbued_ability_id,
-        -- SQLFluff 4.3 reads DuckDB lambda parameters as column references.
-        -- noqa: disable=RF02
-        list_last(list_transform(
-            list_filter(
-                list_zip(e.stat_times, e.stat_net_worths),
-                LAMBDA x: x[1] <= e.buy_time
-            ),
-            LAMBDA x: x[2]
-        )) AS own_net_worth_at_buy
-        -- noqa: enable=RF02
+        s.net_worth AS own_net_worth_at_buy
     FROM expanded AS e
     SEMI JOIN item_assets AS a ON e.item_id = a.item_id
+    ASOF LEFT JOIN player_snapshots AS s
+        ON
+            e.match_id = s.match_id
+            AND e.player_slot = s.player_slot
+            AND e.buy_time >= s.stat_time
     WHERE e.buy_time > 0 AND e.buy_time <= e.duration_s
 )
 

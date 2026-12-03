@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use deadlock_analysis::{RefreshRequest, extract_run, produce_hero_builds};
@@ -112,19 +112,36 @@ fn markdown_name(hero_name: &str) -> String {
 /// # Errors
 /// Returns an error when the API is unavailable.
 pub fn describe_staleness(catalog: &HeroBuildCatalog, base_url: &str) -> Result<Option<String>> {
+    check_catalog(catalog, base_url).map(std::result::Result::err)
+}
+
+fn check_catalog(
+    catalog: &HeroBuildCatalog,
+    base_url: &str,
+) -> Result<std::result::Result<std::collections::BTreeSet<u64>, String>> {
     let mut api = DeadlockApi::new(ApiOptions {
         base_url: base_url.into(),
         ..ApiOptions::default()
     })?;
     let client = api.resolve_client_version()?;
     let patch = api.current_patch()?;
-    Ok(if catalog.client_version != client {
-        Some("Hero builds use another client version".into())
-    } else if catalog.patch.identity != patch.identity {
-        Some("Hero builds use another patch".into())
-    } else {
-        None
-    })
+    if catalog.client_version != client {
+        return Ok(Err("Hero builds use another client version".into()));
+    }
+    if catalog.patch.identity != patch.identity {
+        return Ok(Err("Hero builds use another patch".into()));
+    }
+    let expected = api.active_hero_ids()?;
+    if catalog
+        .heroes
+        .iter()
+        .map(|hero| hero.hero_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        != expected
+    {
+        return Ok(Err("Hero catalog differs from the active hero list".into()));
+    }
+    Ok(Ok(expected))
 }
 
 /// Returns the snapshot identity of a catalog: the fingerprint of its JSON document.
@@ -145,12 +162,14 @@ pub fn catalog_snapshot(catalog: &HeroBuildCatalog) -> Result<BuildSnapshot> {
 /// # Errors
 /// Returns an error when no persona is available.
 pub fn resolve_persona(location: &CacheLocation, configured: Option<&str>) -> Result<String> {
+    let lookup = || -> Result<Option<String>> {
+        local_steam_persona(location.account_id, &steam_roots(&home_directory()?)?)
+    };
     configured
-        .map(str::to_owned)
-        .or(local_steam_persona(
-            location.account_id,
-            &steam_roots(&home_directory()?)?,
-        )?)
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| Ok(name.to_owned()))
+        .or_else(|| lookup().transpose())
+        .transpose()?
         .filter(|name| !name.trim().is_empty())
         .ok_or_else(|| Error::new("Cannot resolve the local Steam persona. Supply --persona NAME"))
 }
@@ -166,22 +185,14 @@ pub fn install_catalog(
     base_url: &str,
 ) -> Result<InstallResult> {
     catalog.validate()?;
-    if let Some(reason) = describe_staleness(catalog, base_url)? {
-        return Err(Error::new(format!(
-            "{reason}. Run deadlock-build-sync sync"
-        )));
-    }
+    let expected = check_catalog(catalog, base_url)?
+        .map_err(|reason| Error::new(format!("{reason}. Run deadlock-build-sync sync")))?;
     let snapshot = catalog_snapshot(catalog)?;
     let builds = catalog
         .heroes
         .iter()
         .map(|build| create_managed_build(build, catalog, &snapshot, persona))
         .collect::<Result<Vec<_>>>()?;
-    let expected = catalog
-        .heroes
-        .iter()
-        .map(|build| build.hero_id)
-        .collect::<BTreeSet<_>>();
     let original = read_cache(&location.cache_path)?;
     let update = trace_operation("steam.prepare_update", Some("prepare_steam_update"), || {
         prepare_cache_update(

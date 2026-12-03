@@ -3,348 +3,363 @@ use std::collections::{HashMap, HashSet};
 use deadlock_data::{Error, Result};
 
 use crate::binary_reader::{MAX_VALUE_COUNT, check_count, check_depth, checked_total};
-use crate::kv3_value::{Kv3Document, Kv3Flag, Kv3Kind, Kv3Value, TRAILER};
+use crate::kv3_value::{Kv3Document, Kv3Kind, Kv3Value, TRAILER};
 
-#[derive(Debug)]
-struct Encoder {
-    version5: bool,
-    objects: Vec<u8>,
-    strings: Vec<String>,
-    identifiers: HashMap<String, i32>,
+#[derive(Default)]
+struct ScalarStreams {
+    bytes: Vec<u8>,
+    shorts: Vec<u8>,
     integers: Vec<u8>,
     doubles: Vec<u8>,
+}
+
+impl ScalarStreams {
+    fn append(&self, output: &mut Vec<u8>, force_alignment: bool) {
+        for (bytes, width) in [
+            (&self.bytes, 1),
+            (&self.shorts, 2),
+            (&self.integers, 4),
+            (&self.doubles, 8),
+        ] {
+            if force_alignment || !bytes.is_empty() {
+                output.resize(output.len().next_multiple_of(width), 0);
+                output.extend_from_slice(bytes);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Encoder {
+    version: u8,
+    primary: ScalarStreams,
+    auxiliary: ScalarStreams,
     types: Vec<u8>,
+    object_lengths: Vec<u8>,
+    strings: Vec<u8>,
+    identifiers: HashMap<String, i32>,
     blobs: Vec<u8>,
-    blob_lengths: Vec<u32>,
-    string_bytes: usize,
+    blob_lengths: Vec<u8>,
+    object_count: usize,
+    array_count: usize,
+    value_count: usize,
     value_bytes: usize,
-    remaining_values: usize,
 }
 
 impl Encoder {
-    fn new(version5: bool) -> Self {
-        Self {
-            version5,
-            objects: Vec::new(),
-            strings: Vec::new(),
-            identifiers: HashMap::new(),
-            integers: if version5 { Vec::new() } else { vec![0; 4] },
-            doubles: Vec::new(),
-            types: Vec::new(),
-            blobs: Vec::new(),
-            blob_lengths: Vec::new(),
-            string_bytes: 0,
-            value_bytes: 0,
-            remaining_values: MAX_VALUE_COUNT,
-        }
-    }
-
-    fn register_string(&mut self, value: &str) -> Result<i32> {
+    fn string_id(&mut self, value: &str) -> Result<i32> {
         self.value_bytes = checked_total([self.value_bytes, value.len()])?;
         if value.is_empty() {
             return Ok(-1);
         }
         if value.contains('\0') {
-            return Err(Error::new("KV3 strings cannot contain null bytes"));
+            return Err(Error::new("KV3 string contains a null byte"));
         }
-        if let Some(identifier) = self.identifiers.get(value) {
-            return Ok(*identifier);
+        if let Some(id) = self.identifiers.get(value) {
+            return Ok(*id);
         }
-        self.string_bytes = checked_total([self.string_bytes, value.len(), 1])?;
-        check_count(self.strings.len() + 1)?;
-        let identifier = i32::try_from(self.strings.len())?;
-        self.strings.push(value.to_owned());
-        self.identifiers.insert(value.to_owned(), identifier);
-        Ok(identifier)
+        let id = i32::try_from(self.identifiers.len())?;
+        self.identifiers.insert(value.into(), id);
+        self.strings.extend_from_slice(value.as_bytes());
+        self.strings.push(0);
+        Ok(id)
     }
 
-    fn write_type_tag(&mut self, tag: u8, flag: Kv3Flag) -> Result<()> {
-        let encoded_flag = if self.version5 {
-            flag.encode_v5()
+    fn scalar(&mut self, bytes: &[u8], auxiliary: bool) {
+        let lane = if auxiliary {
+            &mut self.auxiliary
         } else {
-            flag.encode_v4()?
+            &mut self.primary
         };
-        if encoded_flag == 0 {
-            self.types.push(tag);
+        let stream = if self.version == 0 {
+            &mut self.types
         } else {
-            self.types.extend_from_slice(&[tag | 0x80, encoded_flag]);
-        }
-        Ok(())
-    }
-
-    fn write_value(&mut self, value: &Kv3Value, depth: usize) -> Result<()> {
-        check_depth(depth)?;
-        self.remaining_values = self
-            .remaining_values
-            .checked_sub(1)
-            .ok_or_else(|| Error::new("KV3 value count exceeds 1,000,000"))?;
-        let flag = value.flag;
-        match &value.kind {
-            Kv3Kind::Null => self.write_type_tag(1, flag),
-            Kv3Kind::Boolean(value) => self.write_type_tag(if *value { 13 } else { 14 }, flag),
-            Kv3Kind::Signed(value) => self.write_signed_integer(*value, flag),
-            Kv3Kind::Unsigned(value) => self.write_scalar64(4, value.to_le_bytes(), flag),
-            Kv3Kind::Float32(bits) => {
-                self.write_type_tag(19, flag)?;
-                self.integers.extend_from_slice(&bits.to_le_bytes());
-                Ok(())
+            match bytes.len() {
+                1 => &mut lane.bytes,
+                2 => &mut lane.shorts,
+                4 => &mut lane.integers,
+                _ => &mut lane.doubles,
             }
-            Kv3Kind::Float64(bits) => self.write_scalar64(5, bits.to_le_bytes(), flag),
-            Kv3Kind::String(value) => self.write_string(value, flag),
-            Kv3Kind::Blob(bytes) => self.write_blob(bytes, flag),
-            Kv3Kind::Array(values) => self.write_array(values, flag, depth),
-            Kv3Kind::Object(members) => self.write_object(members, flag, depth),
-        }
-    }
-
-    fn write_signed_integer(&mut self, value: i64, flag: Kv3Flag) -> Result<()> {
-        match value {
-            0 => self.write_type_tag(15, flag),
-            1 => self.write_type_tag(16, flag),
-            _ => self.write_scalar64(3, value.to_le_bytes(), flag),
-        }
-    }
-
-    fn write_scalar64(&mut self, tag: u8, bytes: [u8; 8], flag: Kv3Flag) -> Result<()> {
-        self.write_type_tag(tag, flag)?;
-        self.doubles.extend_from_slice(&bytes);
-        Ok(())
-    }
-
-    fn write_string(&mut self, value: &str, flag: Kv3Flag) -> Result<()> {
-        self.write_type_tag(6, flag)?;
-        let identifier = self.register_string(value)?;
-        self.integers.extend_from_slice(&identifier.to_le_bytes());
-        Ok(())
-    }
-
-    fn write_blob(&mut self, bytes: &[u8], flag: Kv3Flag) -> Result<()> {
-        self.write_type_tag(7, flag)?;
-        self.value_bytes = checked_total([self.value_bytes, bytes.len()])?;
-        self.blob_lengths.push(u32::try_from(bytes.len())?);
-        self.blobs.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn write_array(&mut self, values: &[Kv3Value], flag: Kv3Flag, depth: usize) -> Result<()> {
-        check_count(values.len())?;
-        self.write_type_tag(8, flag)?;
-        self.integers
-            .extend_from_slice(&u32::try_from(values.len())?.to_le_bytes());
-        for value in values {
-            self.write_value(value, depth + 1)?;
-        }
-        Ok(())
-    }
-
-    fn write_object(
-        &mut self,
-        members: &[(String, Kv3Value)],
-        flag: Kv3Flag,
-        depth: usize,
-    ) -> Result<()> {
-        check_count(members.len())?;
-        self.write_type_tag(9, flag)?;
-        let counts = if self.version5 {
-            &mut self.objects
-        } else {
-            &mut self.integers
         };
-        counts.extend_from_slice(&u32::try_from(members.len())?.to_le_bytes());
-        let mut names = HashSet::with_capacity(members.len());
-        for (name, value) in members {
+        stream.extend_from_slice(bytes);
+    }
+
+    fn write_value(
+        &mut self,
+        node: &Kv3Value,
+        depth: usize,
+        typed: bool,
+        auxiliary: bool,
+    ) -> Result<()> {
+        check_depth(depth)?;
+        self.value_count += 1;
+        if self.value_count > MAX_VALUE_COUNT {
+            return Err(Error::new("KV3 value count exceeds the limit"));
+        }
+        if !typed {
+            node.flag.write_type(&mut self.types, node.tag);
+        }
+        match (&node.kind, node.tag) {
+            (Kv3Kind::Null, 1)
+            | (Kv3Kind::Boolean(true), 13)
+            | (Kv3Kind::Boolean(false), 14)
+            | (Kv3Kind::Signed(0), 15)
+            | (Kv3Kind::Signed(1), 16) => (),
+            (Kv3Kind::Float64(bits), 17 | 18) if *bits == f64::from(node.tag - 17).to_bits() => (),
+            (Kv3Kind::Boolean(value), 2) => self.scalar(&[u8::from(*value)], auxiliary),
+            (Kv3Kind::Signed(value), 3) => self.scalar(&value.to_le_bytes(), auxiliary),
+            (Kv3Kind::Unsigned(value), 4) | (Kv3Kind::Float64(value), 5) => {
+                self.scalar(&value.to_le_bytes(), auxiliary);
+            }
+            (Kv3Kind::Float32(value), 19) => self.scalar(&value.to_le_bytes(), auxiliary),
+            (Kv3Kind::Signed(value), 11) => {
+                self.scalar(&i32::try_from(*value)?.to_le_bytes(), auxiliary);
+            }
+            (Kv3Kind::Unsigned(value), 12) => {
+                self.scalar(&u32::try_from(*value)?.to_le_bytes(), auxiliary);
+            }
+            (Kv3Kind::Signed(value), 20) => {
+                self.scalar(&i16::try_from(*value)?.to_le_bytes(), auxiliary);
+            }
+            (Kv3Kind::Unsigned(value), 21) => {
+                self.scalar(&u16::try_from(*value)?.to_le_bytes(), auxiliary);
+            }
+            (Kv3Kind::Signed(value), 22) => {
+                self.scalar(&i8::try_from(*value)?.to_le_bytes(), auxiliary);
+            }
+            (Kv3Kind::Unsigned(value), 23) => self.scalar(&[u8::try_from(*value)?], auxiliary),
+            (Kv3Kind::String(value), 6) => {
+                let id = self.string_id(value)?;
+                self.scalar(&id.to_le_bytes(), false);
+            }
+            (Kv3Kind::Blob(bytes), 7) => self.write_blob(bytes)?,
+            (Kv3Kind::Array(values), 8 | 10 | 24 | 25) => self.write_array(node, values, depth)?,
+            (Kv3Kind::Object(fields), 9) => self.write_object(fields, depth)?,
+            _ => return Err(Error::new("KV3 value differs from its type tag")),
+        }
+        Ok(())
+    }
+
+    fn write_blob(&mut self, bytes: &[u8]) -> Result<()> {
+        self.value_bytes = checked_total([self.value_bytes, bytes.len()])?;
+        let length = u32::try_from(bytes.len())?.to_le_bytes();
+        if self.version <= 1 {
+            self.scalar(&length, false);
+            if self.version == 0 {
+                self.types.extend_from_slice(bytes);
+            } else {
+                self.primary.bytes.extend_from_slice(bytes);
+            }
+        } else {
+            self.blob_lengths.extend_from_slice(&length);
+            self.blobs.extend_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    fn write_array(&mut self, node: &Kv3Value, values: &[Kv3Value], depth: usize) -> Result<()> {
+        self.array_count += 1;
+        check_count(values.len())?;
+        if node.tag >= 24 {
+            self.scalar(&[u8::try_from(values.len())?], false);
+        } else {
+            self.scalar(&u32::try_from(values.len())?.to_le_bytes(), false);
+        }
+        if let Some((tag, flag)) = node.element_type {
+            flag.write_type(&mut self.types, tag);
+            if values
+                .iter()
+                .any(|value| (value.tag, value.flag) != (tag, flag))
+            {
+                return Err(Error::new("KV3 array member has an incorrect type"));
+            }
+        }
+        for value in values {
+            self.write_value(
+                value,
+                depth + 1,
+                node.element_type.is_some(),
+                node.tag == 25,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_object(&mut self, fields: &[(String, Kv3Value)], depth: usize) -> Result<()> {
+        self.object_count += 1;
+        check_count(fields.len())?;
+        let count = u32::try_from(fields.len())?.to_le_bytes();
+        if self.version == 5 {
+            self.object_lengths.extend_from_slice(&count);
+        } else {
+            self.scalar(&count, false);
+        }
+        let mut names = HashSet::new();
+        for (name, child) in fields {
             if name.is_empty() || !names.insert(name) {
                 return Err(Error::new(
                     "KV3 object has an empty or duplicate field name",
                 ));
             }
-            let identifier = self.register_string(name)?;
-            self.integers.extend_from_slice(&identifier.to_le_bytes());
-            self.write_value(value, depth + 1)?;
+            let id = self.string_id(name)?;
+            self.scalar(&id.to_le_bytes(), false);
+            self.write_value(child, depth + 1, false, false)?;
         }
         Ok(())
     }
 
-    fn build_payload(&mut self) -> Result<Vec<u8>> {
-        if self.version5 {
-            return self.build_v5_payload();
-        }
-        self.integers[..4].copy_from_slice(&u32::try_from(self.strings.len())?.to_le_bytes());
-        let padding = (8 - self.integers.len() % 8) % 8;
-        let size = checked_total([
-            self.integers.len(),
-            padding,
-            self.doubles.len(),
-            self.string_bytes,
-            self.types.len(),
-            self.blob_lengths.len() * 4,
-            4,
-        ])?;
-        let mut output = Vec::with_capacity(size);
-        output.extend_from_slice(&self.integers);
-        output.resize(output.len() + padding, 0);
-        output.extend_from_slice(&self.doubles);
-        for value in &self.strings {
-            output.extend_from_slice(value.as_bytes());
-            output.push(0);
-        }
-        output.extend_from_slice(&self.types);
-        for length in &self.blob_lengths {
-            output.extend_from_slice(&length.to_le_bytes());
-        }
-        output.extend_from_slice(&TRAILER.to_le_bytes());
-        Ok(output)
-    }
-
-    fn build_header(&self, format: &[u8; 16], payload_size: usize) -> Result<Vec<u8>> {
-        if self.version5 {
-            return self.build_v5_header(format, payload_size);
-        }
-        let mut output = Vec::with_capacity(72);
-        output.extend_from_slice(&0x4b56_3304_u32.to_le_bytes());
-        output.extend_from_slice(format);
-        let fields = [
-            0,
-            0,
-            0,
-            self.integers.len() / 4,
-            self.doubles.len() / 8,
-            self.string_bytes + self.types.len(),
-            0,
-            payload_size,
-            payload_size,
-            self.blob_lengths.len(),
-            self.blobs.len(),
-            0,
-            0,
-        ];
-        for field in fields {
-            output.extend_from_slice(&u32::try_from(field)?.to_le_bytes());
-        }
-        Ok(output)
-    }
-
-    fn calculate_first_buffer_size(&self) -> Result<usize> {
-        checked_total([self.string_bytes.next_multiple_of(4), 4])
-    }
-
-    fn build_v5_payload(&self) -> Result<Vec<u8>> {
+    fn legacy_bytes(&mut self, document: &Kv3Document, string_count: [u8; 4]) -> Vec<u8> {
         let mut output = Vec::new();
-        for value in &self.strings {
-            output.extend_from_slice(value.as_bytes());
-            output.push(0);
-        }
-        output.resize(self.string_bytes.next_multiple_of(4), 0);
-        output.extend_from_slice(&u32::try_from(self.strings.len())?.to_le_bytes());
-        let first_size = output.len();
-        output.extend_from_slice(&self.objects);
-        output.extend_from_slice(&self.integers);
-        if !self.doubles.is_empty() {
-            let second_size = (output.len() - first_size).next_multiple_of(8);
-            output.resize(checked_total([first_size, second_size])?, 0);
-        }
-        output.extend_from_slice(&self.doubles);
-        output.extend_from_slice(&self.types);
-        for length in &self.blob_lengths {
-            output.extend_from_slice(&length.to_le_bytes());
-        }
-        output.extend_from_slice(&TRAILER.to_le_bytes());
-        checked_total([output.len()])?;
-        Ok(output)
+        output.extend_from_slice(b"VKV\x03");
+        output.extend_from_slice(&crate::kv3_legacy::RAW_ENCODING);
+        output.extend_from_slice(&document.format);
+        output.extend_from_slice(&string_count);
+        output.append(&mut self.strings);
+        output.append(&mut self.types);
+        output.extend_from_slice(&u32::MAX.to_le_bytes());
+        output
     }
 
-    fn build_v5_header(&self, format: &[u8; 16], payload_size: usize) -> Result<Vec<u8>> {
-        let first_size = self.calculate_first_buffer_size()?;
-        let second_size = payload_size
-            .checked_sub(first_size)
-            .ok_or_else(|| Error::new("KV3 second buffer size is invalid"))?;
-        let mut output = Vec::with_capacity(120);
-        output.extend_from_slice(&0x4b56_3305_u32.to_le_bytes());
-        output.extend_from_slice(format);
-        let fields = [
-            0,
-            0,
-            self.string_bytes,
-            1,
-            0,
-            self.types.len(),
-            0,
-            payload_size,
-            0,
-            self.blob_lengths.len(),
-            self.blobs.len(),
-            0,
-            0,
-            first_size,
-            0,
-            second_size,
-            0,
-            0,
-            0,
-            self.integers.len() / 4,
-            self.doubles.len() / 8,
-            0,
-            self.objects.len() / 4,
-            0,
-            0,
-        ];
-        for field in fields {
-            output.extend_from_slice(&u32::try_from(field)?.to_le_bytes());
+    fn write_v5_header(
+        &self,
+        output: &mut Vec<u8>,
+        first_size: usize,
+        second_size: usize,
+    ) -> Result<()> {
+        write_counts(
+            output,
+            &[
+                first_size,
+                0,
+                second_size,
+                0,
+                self.primary.bytes.len(),
+                self.primary.shorts.len() / 2,
+                self.primary.integers.len() / 4,
+                self.primary.doubles.len() / 8,
+                0,
+                self.object_count,
+                self.array_count,
+                0,
+            ],
+        )
+    }
+
+    fn finish(mut self, document: &Kv3Document) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        let string_count = u32::try_from(self.identifiers.len())?.to_le_bytes();
+        if self.version == 0 {
+            return Ok(self.legacy_bytes(document, string_count));
+        }
+        output.extend_from_slice(&[self.version, 0x33, 0x56, 0x4b]);
+        output.extend_from_slice(&document.format);
+        output.extend_from_slice(&0_u32.to_le_bytes());
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let type_size = self.types.len()
+            + if self.version == 5 {
+                0
+            } else {
+                self.strings.len()
+            };
+        let first_streams = if self.version == 5 {
+            self.strings.append(&mut self.auxiliary.bytes);
+            self.auxiliary.bytes = std::mem::take(&mut self.strings);
+            self.auxiliary.integers.splice(0..0, string_count);
+            self.auxiliary.append(&mut first, false);
+            second.append(&mut self.object_lengths);
+            self.primary.append(&mut second, false);
+            &self.auxiliary
+        } else {
+            self.primary.integers.splice(0..0, string_count);
+            self.primary.append(&mut first, true);
+            &self.primary
+        };
+        let payload = if self.version == 5 {
+            &mut second
+        } else {
+            &mut first
+        };
+        if self.version < 5 {
+            payload.extend_from_slice(&self.strings);
+        }
+        payload.append(&mut self.types);
+        payload.extend_from_slice(&self.blob_lengths);
+        payload.extend_from_slice(&TRAILER.to_le_bytes());
+        let size = checked_total([first.len(), second.len()])?;
+        if self.version > 1 {
+            output.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        write_counts(
+            &mut output,
+            &[
+                first_streams.bytes.len(),
+                first_streams.integers.len() / 4,
+                first_streams.doubles.len() / 8,
+            ],
+        )?;
+        if self.version == 1 {
+            write_counts(&mut output, &[size])?;
+        } else {
+            write_counts(&mut output, &[type_size])?;
+            let (objects, arrays) = if self.version == 5 {
+                (0, 0)
+            } else {
+                (self.object_count, self.array_count)
+            };
+            output.extend_from_slice(&u16::try_from(objects)?.to_le_bytes());
+            output.extend_from_slice(&u16::try_from(arrays)?.to_le_bytes());
+            write_counts(
+                &mut output,
+                &[
+                    size,
+                    if self.version == 5 { 0 } else { size },
+                    self.blob_lengths.len() / 4,
+                    self.blobs.len(),
+                ],
+            )?;
+            if self.version >= 4 {
+                write_counts(&mut output, &[first_streams.shorts.len() / 2, 0])?;
+            }
+            if self.version == 5 {
+                self.write_v5_header(&mut output, first.len(), second.len())?;
+            }
+        }
+        output.append(&mut first);
+        output.append(&mut second);
+        if !self.blob_lengths.is_empty() {
+            output.append(&mut self.blobs);
+            output.extend_from_slice(&TRAILER.to_le_bytes());
         }
         Ok(output)
     }
 }
 
-/// Encodes KV3 v4 data. Uses v5 when an entity-name flag requires it.
+fn write_counts(output: &mut Vec<u8>, counts: &[usize]) -> Result<()> {
+    for count in counts {
+        output.extend_from_slice(&u32::try_from(*count)?.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Encodes a document with its source version and value types.
 ///
 /// # Errors
-/// Returns an error when the document exceeds limits or contains an invalid value.
+/// Returns an error when the document exceeds a format limit.
 pub fn encode_kv3(document: &Kv3Document) -> Result<Vec<u8>> {
     document.root.object()?;
-    if document.trailing_zero_bytes > 15 {
-        return Err(Error::new("KV3 trailing padding exceeds 15 bytes"));
+    if document.trailing_zero_bytes > 15 || document.version > 5 {
+        return Err(Error::new("KV3 version or trailing padding is invalid"));
     }
-    let mut encoder = Encoder::new(requires_v5(&document.root, 0)?);
-    encoder.write_value(&document.root, 0)?;
-    let payload = encoder.build_payload()?;
-    let mut output = encoder.build_header(&document.format, payload.len())?;
-    checked_total([
-        output.len(),
-        payload.len(),
-        encoder.blobs.len(),
-        4,
-        usize::from(document.trailing_zero_bytes),
-    ])?;
-    output.extend_from_slice(&payload);
-    if !encoder.blob_lengths.is_empty() {
-        output.extend_from_slice(&encoder.blobs);
-        output.extend_from_slice(&TRAILER.to_le_bytes());
-    }
-    output.resize(output.len() + usize::from(document.trailing_zero_bytes), 0);
+    let mut encoder = Encoder {
+        version: document.version,
+        ..Encoder::default()
+    };
+    encoder.write_value(&document.root, 0, false, false)?;
+    let mut output = encoder.finish(document)?;
+    output.resize(
+        checked_total([output.len(), usize::from(document.trailing_zero_bytes)])?,
+        0,
+    );
     Ok(output)
-}
-
-fn requires_v5(value: &Kv3Value, depth: usize) -> Result<bool> {
-    check_depth(depth)?;
-    if value.flag == Kv3Flag::EntityName {
-        return Ok(true);
-    }
-    match &value.kind {
-        Kv3Kind::Array(values) => {
-            for value in values {
-                if requires_v5(value, depth + 1)? {
-                    return Ok(true);
-                }
-            }
-        }
-        Kv3Kind::Object(members) => {
-            for (_, value) in members {
-                if requires_v5(value, depth + 1)? {
-                    return Ok(true);
-                }
-            }
-        }
-        _ => (),
-    }
-    Ok(false)
 }

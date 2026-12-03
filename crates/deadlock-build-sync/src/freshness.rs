@@ -8,7 +8,7 @@ use deadlock_steam::{
 };
 use serde_json::{Value, json};
 
-use crate::artifact_transaction::CATALOG_FILE;
+use crate::artifact_transaction::{ArtifactTransaction, CATALOG_FILE};
 use crate::build_workflow::{catalog_snapshot, describe_staleness};
 
 /// Reports whether the generated builds match the current game and whether Steam has them.
@@ -17,18 +17,27 @@ use crate::build_workflow::{catalog_snapshot, describe_staleness};
 /// unavailable, and 2 when a stage needs a new sync.
 ///
 /// # Errors
-/// Returns an error when the API is unavailable.
+/// Reports unavailable API data in the result with exit code 1.
 pub fn build_freshness_report(
     directory: &Path,
     base_url: &str,
     location: Result<CacheLocation>,
 ) -> Result<(u8, Value)> {
     let path = directory.join(CATALOG_FILE);
-    let (builds, catalog) = if path.is_file() {
+    let (builds, catalog) = if let Err(error) = ArtifactTransaction::recover(directory) {
+        (
+            build_stage("hero_builds", "unavailable", &error.to_string()),
+            None,
+        )
+    } else if path.is_file() {
         match HeroBuildCatalog::read(&path) {
-            Ok(catalog) => match describe_staleness(&catalog, base_url)? {
-                Some(reason) => (build_stage("hero_builds", "stale", &reason), Some(catalog)),
-                None => (
+            Ok(catalog) => match describe_staleness(&catalog, base_url) {
+                Err(error) => (
+                    build_stage("hero_builds", "unavailable", &error.to_string()),
+                    Some(catalog),
+                ),
+                Ok(Some(reason)) => (build_stage("hero_builds", "stale", &reason), Some(catalog)),
+                Ok(None) => (
                     build_stage(
                         "hero_builds",
                         "current",

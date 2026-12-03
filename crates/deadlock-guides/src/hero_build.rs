@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ability_order::first_fully_upgraded_ability;
 
-pub const HERO_BUILD_SCHEMA_VERSION: u32 = 10;
-pub const HERO_BUILD_METHOD: &str = "item-effect-contrasts-v1";
+pub const HERO_BUILD_SCHEMA_VERSION: u32 = 12;
+pub const HERO_BUILD_METHOD: &str = "purchase-windows-v1";
 /// The largest number of items in one counter panel.
 pub const MAXIMUM_COUNTER_ITEMS: usize = 4;
 /// A counter phase with a z value below this limit contradicts the counter effect.
@@ -237,6 +237,8 @@ impl BuildCohort {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeroBuild {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generic: bool,
     pub hero_id: u64,
     pub hero_name: String,
     /// A stable variant identity. Older builds use the main variant.
@@ -334,6 +336,9 @@ pub struct BuildItem {
     pub statistics: Option<ItemStatistics>,
     pub effect: f64,
     pub median_net_worth: u32,
+    /// The net worth at which the player can buy this CORE item in the planned order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_net_worth: Option<u32>,
     /// The lower and upper quartile of net worth at the first purchase.
     pub soul_window: [u32; 2],
     pub imbue_target: Option<ImbueTarget>,
@@ -352,10 +357,7 @@ impl ItemStatistics {
     /// # Errors
     /// Returns an error for empty or inconsistent counts.
     pub fn validate(&self) -> Result<()> {
-        if self.buyer_matches == 0
-            || self.buyer_wins > self.buyer_matches
-            || self.buyer_matches > self.hero_matches
-        {
+        if self.buyer_wins > self.buyer_matches || self.buyer_matches > self.hero_matches {
             return Err(Error::new("Item purchase statistics have invalid counts"));
         }
         Ok(())
@@ -374,6 +376,9 @@ impl BuildItem {
         };
         statistics.validate()?;
         let format_rate = |count, total| -> Result<String> {
+            if total == 0 {
+                return Ok("unavailable (0/0)".into());
+            }
             let rate = 100.0 * count_as_f64(count)? / count_as_f64(total)?;
             Ok(format!("{rate:.1}% ({count}/{total})"))
         };
@@ -616,11 +621,13 @@ impl HeroBuildCatalog {
             }
             (6, "item-effect-variants-v1")
             | (7, "item-effect-variants-v2")
-            | (8 | 9, "item-effect-counters-v1") => true,
+            | (8 | 9, "item-effect-counters-v1")
+            | (10, "item-effect-contrasts-v1")
+            | (11, "inventory-effects-v1") => true,
             _ => false,
         };
         self.rules().validate()?;
-        if current && self.rules.is_none() {
+        if self.schema_version >= 10 && self.rules.is_none() {
             return Err(Error::new(
                 "Current hero builds require their selection rules",
             ));
@@ -656,11 +663,56 @@ impl HeroBuildCatalog {
                     "Build variants use different names for the same hero",
                 ));
             }
+            if self.schema_version >= 11
+                && hero
+                    .key_ability_name
+                    .as_deref()
+                    .is_none_or(|name| name.trim().is_empty())
+            {
+                return Err(Error::new("Current builds require a key ability name"));
+            }
             validate_hero(hero)?;
+            if current {
+                validate_purchase_targets(hero)?;
+            }
             validate_counters(hero, &targets)?;
         }
-        validate_purchase_statistics(self, current)
+        validate_purchase_statistics(self, self.schema_version >= 10)
     }
+}
+
+fn validate_purchase_targets(hero: &HeroBuild) -> Result<()> {
+    let mut previous = 0;
+    for item in &hero.core {
+        let [lower, upper] = item.soul_window;
+        match item.target_net_worth {
+            None if [lower, upper] == [0, 0] => {}
+            Some(target)
+                if upper > 0
+                    && (lower..=upper).contains(&target)
+                    && target >= previous.max(item.cost) =>
+            {
+                previous = target;
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "Invalid CORE purchase target for {} on {}",
+                    item.name, hero.hero_name
+                )));
+            }
+        }
+    }
+    if hero.power_spike_net_worth
+        != hero
+            .key_item()
+            .and_then(|item| item.target_net_worth)
+            .unwrap_or(0)
+    {
+        return Err(Error::new(
+            "The power spike must match the key item purchase target",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_purchase_statistics(catalog: &HeroBuildCatalog, required: bool) -> Result<()> {
@@ -677,7 +729,8 @@ fn validate_purchase_statistics(catalog: &HeroBuildCatalog, required: bool) -> R
                 continue;
             };
             statistics.validate()?;
-            if statistics.hero_matches > catalog.cohort.player_matches
+            if (statistics.buyer_matches == 0 && !hero.generic)
+                || statistics.hero_matches > catalog.cohort.player_matches
                 || hero_counts
                     .insert(hero.hero_id, statistics.hero_matches)
                     .is_some_and(|previous| previous != statistics.hero_matches)
@@ -696,6 +749,13 @@ fn validate_purchase_statistics(catalog: &HeroBuildCatalog, required: bool) -> R
 
 fn validate_hero(hero: &HeroBuild) -> Result<()> {
     validate_variant_id(hero.variant_id.as_deref())?;
+    if hero.generic
+        && (hero.variant_id.is_some() || hero.evaluation.confidence != Confidence::Limited)
+    {
+        return Err(Error::new(
+            "Generic builds require limited confidence and a main build identity",
+        ));
+    }
     if let Some(contrast) = &hero.main_contrast {
         if hero.variant_id.is_none() {
             return Err(Error::new(format!(

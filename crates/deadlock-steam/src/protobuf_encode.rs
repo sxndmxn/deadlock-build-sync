@@ -28,18 +28,18 @@ pub fn encode_hero_build(
     }
     let content = presentation.content();
     let build = HeroBuild {
-        build_id,
-        hero_id: content.hero_id,
-        author_account_id: u64::from(account_id),
-        timestamp,
-        name: content.name.clone(),
-        description: content.description.clone(),
-        update_timestamp: 0,
-        version: 0,
-        source_build_id: 0,
-        details: build_presentation_details(content)?,
+        build_id: Some(build_id),
+        hero_id: Some(content.hero_id),
+        author_account_id: Some(u64::from(account_id)),
+        timestamp: Some(timestamp),
+        name: Some(content.name.clone()),
+        description: Some(content.description.clone()),
+        update_timestamp: Some(0),
+        version: Some(0),
+        source_build_id: Some(0),
+        details: Some(build_presentation_details(content)?),
         tag_ids: content.tag_ids.to_vec(),
-        published: false,
+        published: Some(false),
     };
     checked_total([build.encoded_len()])?;
     Ok(build.encode_to_vec())
@@ -49,34 +49,65 @@ pub fn encode_hero_build(
 /// Returns an error when the encoded build exceeds the binary size limit.
 pub fn wrap_hero_build(build: Vec<u8>) -> Result<Vec<u8>> {
     let envelope = Envelope {
-        build,
-        user_data: Vec::new(),
-        status: 0,
-        timestamp: 0,
+        build: Some(build),
+        user_data: Some(Vec::new()),
+        status: Some(0),
+        timestamp: Some(0),
     };
     checked_total([envelope.encoded_len()])?;
     Ok(envelope.encode_to_vec())
 }
 
 pub fn same_build_content(previous: &[u8], current: &[u8]) -> Result<bool> {
-    let decode = |bytes: &[u8]| {
-        HeroBuild::decode(bytes).map_err(|error| Error::new(format!("Invalid hero build: {error}")))
-    };
-    let mut previous = decode(extract_build(previous)?)?;
-    let mut current = decode(extract_build(current)?)?;
-    previous.timestamp = 0;
-    current.timestamp = 0;
+    let mut previous = decode_hero_build(previous)?;
+    let mut current = decode_hero_build(current)?;
+    for build in [&mut previous, &mut current] {
+        build.timestamp = None;
+        omit_default(&mut build.update_timestamp);
+        omit_default(&mut build.version);
+        omit_default(&mut build.source_build_id);
+        omit_default(&mut build.published);
+        if let Some(details) = &mut build.details {
+            normalize_details(details);
+        }
+    }
     Ok(previous == current)
 }
 
 pub fn matches_presentation(bytes: &[u8], presentation: &BuildPresentation) -> Result<bool> {
-    let installed = HeroBuild::decode(extract_build(bytes)?)
-        .map_err(|error| Error::new(format!("Invalid hero build: {error}")))?;
+    let mut installed = decode_hero_build(bytes)?;
     let expected = presentation.content();
-    Ok(installed.hero_id == expected.hero_id
-        && installed.description == expected.description
+    let mut expected_details = build_presentation_details(expected)?;
+    normalize_details(&mut expected_details);
+    if let Some(details) = &mut installed.details {
+        normalize_details(details);
+    }
+    Ok(installed.hero_id == Some(expected.hero_id)
+        && installed.description.as_ref() == Some(&expected.description)
         && installed.tag_ids == expected.tag_ids
-        && installed.details == build_presentation_details(expected)?)
+        && installed.details == Some(expected_details))
+}
+
+/// Steam may omit optional scalar fields whose value equals the protobuf default.
+fn normalize_details(details: &mut Details) {
+    for category in &mut details.categories {
+        omit_default(&mut category.description);
+        omit_default(&mut category.optional);
+        for item in &mut category.items {
+            omit_default(&mut item.annotation);
+        }
+    }
+    if let Some(order) = &mut details.abilities {
+        for purchase in &mut order.purchases {
+            omit_default(&mut purchase.annotation);
+        }
+    }
+}
+
+fn omit_default<T: Default + PartialEq>(field: &mut Option<T>) {
+    if field.as_ref() == Some(&T::default()) {
+        *field = None;
+    }
 }
 
 fn build_presentation_details(content: &PresentationContent) -> Result<Details> {
@@ -92,8 +123,8 @@ fn build_presentation_details(content: &PresentationContent) -> Result<Details> 
 
 fn build_item_modification(value: &PresentationItem) -> ItemModification {
     ItemModification {
-        item_id: value.item_id,
-        annotation: value.annotation.clone(),
+        item_id: Some(value.item_id),
+        annotation: Some(value.annotation.clone()),
         required_flex_slots: value.required_flex_slots,
         sell_priority: value.sell_priority,
         imbue_target_ability_id: value.imbue_target_ability_id,
@@ -103,11 +134,11 @@ fn build_item_modification(value: &PresentationItem) -> ItemModification {
 fn build_category(value: &PresentationCategory) -> Category {
     Category {
         items: value.items.iter().map(build_item_modification).collect(),
-        name: value.name.clone(),
-        description: value.description.clone(),
-        width: value.width,
-        height: value.height,
-        optional: value.optional,
+        name: Some(value.name.clone()),
+        description: Some(value.description.clone()),
+        width: Some(value.width),
+        height: Some(value.height),
+        optional: Some(value.optional),
     }
 }
 
@@ -129,11 +160,20 @@ fn build_ability_order(value: &PresentationAbilities) -> Result<AbilityOrder> {
         };
         *count += 1;
         purchases.push(AbilityPurchase {
-            ability_id: *ability_id,
-            currency_type,
-            delta,
+            ability_id: Some(*ability_id),
+            currency_type: Some(currency_type),
+            delta: Some(delta),
             annotation: (index == 0).then(|| value.annotation.clone()),
         });
     }
     Ok(AbilityOrder { purchases })
+}
+
+/// Reads an encoded hero build with or without a Steam envelope.
+///
+/// # Errors
+/// Returns an error for malformed protobuf fields.
+pub fn decode_hero_build(bytes: &[u8]) -> Result<HeroBuild> {
+    HeroBuild::decode(extract_build(bytes)?)
+        .map_err(|error| Error::new(format!("Invalid hero build: {error}")))
 }

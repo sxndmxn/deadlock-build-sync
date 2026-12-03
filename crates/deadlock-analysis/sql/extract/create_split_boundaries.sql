@@ -8,7 +8,5 @@ WITH matches AS (
     GROUP BY match_id
 )
 
-SELECT
-    quantile_cont(epoch(started), 0.6) AS train_end,
-    quantile_cont(epoch(started), 0.8) AS validation_end
+SELECT quantile_cont(epoch(started), 0.8) AS development_end
 FROM matches;

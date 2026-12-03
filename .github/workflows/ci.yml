@@ -42,24 +42,30 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain
 
-      - name: Restore Rust build and tool caches
+      - name: Cache verification tools
+        id: tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/arch-lint
+            ~/.cargo/bin/jaq
+            ~/.cargo/bin/rg
+          key: cli-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml', 'rust-toolchain.toml', 'scripts/check_repository.sh') }}
+
+      - name: Cache build dependencies and compiled targets
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            ~/.cargo/bin/cargo-deny
-            ~/.cargo/bin/arch-lint
-            ~/.cargo/bin/rust-code-analysis-cli
-            ~/.cargo/bin/fd
-            ~/.cargo/bin/jaq
-            ~/.cargo/bin/rg
-            ~/.cargo/.crates.toml
-            ~/.cargo/.crates2.json
             target
-          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', '.github/workflows/ci.yml', 'scripts/check_repository.sh') }}
+          key: target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
 
       - name: Install verification tools
+        if: steps.tools.outputs.cache-hit != 'true'
         run: bash scripts/check_repository.sh --install-tools
 
       - name: Install the SQL tool runner
@@ -69,15 +75,6 @@ jobs:
         id: verify
         shell: bash
         run: bash scripts/check_repository.sh --release
-
-      - name: Retain Rust code metrics
-        if: ${{ !cancelled() && steps.verify.outputs.metrics_directory != '' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: rust-code-analysis
-          path: ${{ steps.verify.outputs.metrics_directory }}
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Retain the verified Linux release archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

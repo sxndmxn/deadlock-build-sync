@@ -53,11 +53,8 @@ impl BackupManifest {
         if self.account_id != location.account_id {
             return Ok(false);
         }
-        match Path::new(&self.cache_path).canonicalize() {
-            Ok(path) => Ok(path == location.cache_path.canonicalize()?),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        Ok(resolve_cache_path(Path::new(&self.cache_path))?
+            == resolve_cache_path(&location.cache_path)?)
     }
 }
 
@@ -132,4 +129,20 @@ fn write_backup_file(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(Error::new("Backup bytes do not match the source"));
     }
     Ok(())
+}
+
+pub fn resolve_cache_path(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let name = path
+                .file_name()
+                .ok_or_else(|| Error::new("Cache path requires a file name"))?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| Error::new("Cache path requires a parent directory"))?;
+            Ok(parent.canonicalize()?.join(name))
+        }
+        Err(error) => Err(error.into()),
+    }
 }

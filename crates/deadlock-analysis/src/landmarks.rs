@@ -18,21 +18,8 @@ pub const EVALUATION_LANDMARKS: [u32; 5] = [
     SECOND_EVALUATION_LANDMARK,
     LATE_GAME_PHASE,
 ];
-/// The run query also loads snapshots needed for research.
-pub const SNAPSHOT_LANDMARKS: [u32; 8] = [
-    360,
-    LANE_PHASE,
-    720,
-    FIRST_EVALUATION_LANDMARK,
-    MID_GAME_PHASE,
-    SECOND_EVALUATION_LANDMARK,
-    LATE_GAME_PHASE,
-    2100,
-];
-
 const _: () = assert!(contains_all(&PHASES, &LATE_PHASES));
 const _: () = assert!(contains_all(&EVALUATION_LANDMARKS, &PHASES));
-const _: () = assert!(contains_all(&SNAPSHOT_LANDMARKS, &EVALUATION_LANDMARKS));
 
 /// Returns true when every item is in the set. The landmark lists use it at compile time.
 #[must_use]

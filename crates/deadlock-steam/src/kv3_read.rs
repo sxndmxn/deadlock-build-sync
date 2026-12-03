@@ -34,6 +34,7 @@ pub fn decode_kv3(bytes: &[u8]) -> Result<Kv3Document> {
         return Err(Error::new("KV3 root must be an object"));
     }
     Ok(Kv3Document {
+        version: header.version,
         format: header.format,
         root,
         trailing_zero_bytes,
@@ -80,6 +81,7 @@ fn read_v1(input: &mut BinaryCursor<'_>) -> Result<Kv3Document> {
     let root = read_root(buffers, 1)?;
     root.object()?;
     Ok(Kv3Document {
+        version: 1,
         format,
         root,
         trailing_zero_bytes: input.trailing_padding()?,

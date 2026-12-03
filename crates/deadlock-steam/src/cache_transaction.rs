@@ -39,7 +39,7 @@ pub fn install_cache_update(
             "Cache update account does not match the destination",
         ));
     }
-    let _lock = lock_cache(location)?;
+    let _lock = lock_cache(location, state_directory)?;
     require_unchanged(&location.cache_path, &update.original_fingerprint)?;
     let changed = update.original_bytes != update.replacement.bytes();
     let backup_directory = if changed {
@@ -51,7 +51,7 @@ pub fn install_cache_update(
         )?;
         let result = replace_cache(
             location,
-            &update.original_fingerprint,
+            Some(&update.original_fingerprint),
             update.replacement.bytes(),
             processes,
         );
@@ -106,7 +106,7 @@ fn recover_installation(
         )?;
         replace_cache(
             location,
-            &sha256(&current),
+            Some(&sha256(&current)),
             &update.original_bytes,
             processes,
         )
@@ -123,14 +123,15 @@ fn recover_installation(
     }
 }
 
-pub fn lock_cache(location: &CacheLocation) -> Result<File> {
-    let parent = cache_parent(location)?;
+pub fn lock_cache(location: &CacheLocation, state_directory: &Path) -> Result<File> {
+    let parent = state_directory.join("locks");
+    fs::create_dir_all(&parent)?;
     let file = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(parent.join(".deadlock-build-sync.lock"))?;
+        .open(parent.join(format!("{}.lock", location.account_id)))?;
     file.try_lock()
         .map_err(|error| Error::new(format!("Cannot lock the Steam cache: {error}")))?;
     Ok(file)
@@ -147,17 +148,20 @@ pub fn require_unchanged(path: &Path, fingerprint: &str) -> Result<()> {
 
 pub fn replace_cache(
     location: &CacheLocation,
-    expected_fingerprint: &str,
+    expected_fingerprint: Option<&str>,
     bytes: &[u8],
     processes: &impl ProcessInspection,
 ) -> Result<()> {
     let parent = cache_parent(location)?;
-    let permissions = fs::metadata(&location.cache_path)?.permissions();
     let mut temporary = tempfile::Builder::new()
         .prefix(".cached_hero_builds.")
         .suffix(".tmp")
         .tempfile_in(parent)?;
-    temporary.as_file().set_permissions(permissions)?;
+    if expected_fingerprint.is_some() {
+        temporary
+            .as_file()
+            .set_permissions(fs::metadata(&location.cache_path)?.permissions())?;
+    }
     temporary.write_all(bytes)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
@@ -168,10 +172,13 @@ pub fn replace_cache(
         ));
     }
     processes.require_stopped()?;
-    require_unchanged(&location.cache_path, expected_fingerprint)?;
-    temporary
-        .persist(&location.cache_path)
-        .map_err(|error| Error::from(error.error))?;
+    if let Some(expected) = expected_fingerprint {
+        require_unchanged(&location.cache_path, expected)?;
+        temporary.persist(&location.cache_path)
+    } else {
+        temporary.persist_noclobber(&location.cache_path)
+    }
+    .map_err(|error| Error::from(error.error))?;
     sync_directory(parent)?;
     let installed = read_cache(&location.cache_path)?;
     if installed.bytes() != bytes {

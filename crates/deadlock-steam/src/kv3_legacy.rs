@@ -7,7 +7,7 @@ use crate::kv3_compression::decompress;
 use crate::kv3_streams::read_strings;
 use crate::kv3_value::{Kv3Document, Kv3Flag, Kv3Kind, Kv3Value};
 
-const RAW_ENCODING: [u8; 16] = [
+pub const RAW_ENCODING: [u8; 16] = [
     0, 5, 134, 27, 216, 247, 193, 64, 173, 130, 117, 164, 130, 103, 231, 20,
 ];
 const BLOCK_ENCODING: [u8; 16] = [
@@ -56,6 +56,7 @@ pub fn read_legacy(input: &mut BinaryCursor<'_>) -> Result<Kv3Document> {
         return Err(Error::new("KV3 trailing padding exceeds 15 bytes"));
     }
     Ok(Kv3Document {
+        version: 0,
         format,
         root,
         trailing_zero_bytes,
@@ -96,15 +97,7 @@ fn read_compressed_blocks(input: &mut BinaryCursor<'_>) -> Result<Vec<u8>> {
 
 impl LegacyDecoder<'_> {
     fn read_value_type(&mut self) -> Result<(u8, Kv3Flag)> {
-        let tag = self.input.read_byte()?;
-        if tag & 0x80 == 0 {
-            return Ok((tag, Kv3Flag::None));
-        }
-        let mut flag = self.input.read_byte()?;
-        if tag & 0x7f == 6 {
-            flag &= !4;
-        }
-        Ok((tag & 0x7f, Kv3Flag::decode(flag, 0)?))
+        Kv3Flag::read_type(&mut self.input, 0)
     }
 
     fn read_value(&mut self, depth: usize) -> Result<Kv3Value> {
@@ -118,6 +111,7 @@ impl LegacyDecoder<'_> {
             .remaining_values
             .checked_sub(1)
             .ok_or_else(|| Error::new("KV3 value count exceeds 1,000,000"))?;
+        let mut element_type = None;
         let kind = match tag {
             1 => Kv3Kind::Null,
             2 => match self.input.read_byte()? {
@@ -134,7 +128,7 @@ impl LegacyDecoder<'_> {
                 self.value_bytes = checked_total([self.value_bytes, length])?;
                 Kv3Kind::Blob(self.input.read(length)?.to_vec())
             }
-            8 | 10 => self.read_array(tag, depth)?,
+            8 | 10 => self.read_array(tag, depth, &mut element_type)?,
             9 => self.read_object(depth)?,
             11 => Kv3Kind::Signed(i64::from(self.input.read_i32()?)),
             12 => Kv3Kind::Unsigned(u64::from(self.input.read_u32()?)),
@@ -146,7 +140,12 @@ impl LegacyDecoder<'_> {
             18 => Kv3Kind::Float64(1.0_f64.to_bits()),
             _ => return Err(Error::new(format!("Unsupported legacy KV3 type {tag}"))),
         };
-        Ok(Kv3Value { flag, kind })
+        Ok(Kv3Value {
+            flag,
+            kind,
+            tag,
+            element_type,
+        })
     }
 
     fn read_string(&mut self) -> Result<String> {
@@ -170,9 +169,15 @@ impl LegacyDecoder<'_> {
         Ok(count)
     }
 
-    fn read_array(&mut self, tag: u8, depth: usize) -> Result<Kv3Kind> {
+    fn read_array(
+        &mut self,
+        tag: u8,
+        depth: usize,
+        array_type: &mut Option<(u8, Kv3Flag)>,
+    ) -> Result<Kv3Kind> {
         let count = self.read_child_count()?;
         let element_type = (tag == 10).then(|| self.read_value_type()).transpose()?;
+        *array_type = element_type;
         (0..count)
             .map(|_| match element_type {
                 Some((tag, flag)) => self.read_typed_value(tag, flag, depth + 1),

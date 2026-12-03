@@ -1,5 +1,3 @@
-use num_traits::ToPrimitive;
-
 use crate::error::{Error, Result};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -38,10 +36,14 @@ impl ObservationCounts {
 }
 
 /// # Errors
-/// Returns an error when the count cannot be converted to a finite floating point number.
+/// Returns an error when the count exceeds the exact integer range of an f64.
 pub fn count_as_f64(count: u64) -> Result<f64> {
-    count
-        .to_f64()
-        .filter(|value| value.is_finite())
-        .ok_or_else(|| Error::new("Observation count cannot be represented as a finite number"))
+    if count > 1 << 53 {
+        return Err(Error::new(
+            "Observation count exceeds the exact integer range",
+        ));
+    }
+    let high = u32::try_from(count >> 32)?;
+    let low = u32::try_from(count & u64::from(u32::MAX))?;
+    Ok(f64::from(high).mul_add(4_294_967_296.0, f64::from(low)))
 }

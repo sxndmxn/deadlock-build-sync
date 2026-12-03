@@ -8,8 +8,8 @@ use crate::item_effects::{ItemCatalog, LandmarkState, covariate_features};
 use crate::landmarks::EVALUATION_LANDMARKS;
 use crate::ridge_logistic::{FeatureRow, fit_ridge_logistic};
 
-const AGREEMENT_COLUMN: usize = 4;
-const WIDTH: usize = 5 + EVALUATION_LANDMARKS.len() - 1;
+const AGREEMENT_COLUMN: usize = crate::item_effects::COVARIATES;
+const WIDTH: usize = AGREEMENT_COLUMN + EVALUATION_LANDMARKS.len();
 const MINIMUM_OBSERVATIONS: usize = 200;
 const PENALTY: f64 = 1.0;
 
@@ -28,13 +28,23 @@ pub fn evaluate_build(
     phase_sets: &PhaseSets,
     catalog: &ItemCatalog,
 ) -> Result<BuildEvaluation> {
-    let samples = states
+    Ok(evaluate_build_with_matches(states, phase_sets, catalog)?.0)
+}
+
+pub type MatchInfluences = BTreeMap<u64, f64>;
+
+pub fn evaluate_build_with_matches(
+    states: &[&LandmarkState],
+    phase_sets: &PhaseSets,
+    catalog: &ItemCatalog,
+) -> Result<(BuildEvaluation, MatchInfluences)> {
+    let rows = states
         .iter()
         .filter_map(|state| {
-            measure_agreement(state, phase_sets, catalog).map(|agreement| (*state, agreement))
+            build_evaluation_row(state, phase_sets, catalog).map(|row| (row, state.match_id))
         })
         .collect::<Vec<_>>();
-    evaluate_agreements(&samples)
+    fit_agreement(&rows, WIDTH)
 }
 
 /// Tests given agreements of held-out states of one hero, as `evaluate_build` does.
@@ -48,7 +58,7 @@ pub fn evaluate_agreements(samples: &[(&LandmarkState, f64)]) -> Result<BuildEva
             agreement_row(state, *agreement).map(|row| (row, state.match_id))
         })
         .collect::<Vec<_>>();
-    fit_agreement(&rows, WIDTH)
+    Ok(fit_agreement(&rows, WIDTH)?.0)
 }
 
 /// Tests several builds with one model, for example one build per hero.
@@ -79,18 +89,24 @@ pub fn evaluate_pooled_builds(
             rows.push((row, state.match_id));
         }
     }
-    fit_agreement(&rows, WIDTH + groups.len().saturating_sub(1))
+    Ok(fit_agreement(&rows, WIDTH + groups.len().saturating_sub(1))?.0)
 }
 
-fn fit_agreement(rows: &[(FeatureRow, u64)], width: usize) -> Result<BuildEvaluation> {
+fn fit_agreement(
+    rows: &[(FeatureRow, u64)],
+    width: usize,
+) -> Result<(BuildEvaluation, MatchInfluences)> {
     if rows.len() < MINIMUM_OBSERVATIONS {
-        return Ok(BuildEvaluation {
-            agreement_coefficient: 0.0,
-            standard_error: 0.0,
-            observations: u64::try_from(rows.len())?,
-            confidence: Confidence::Limited,
-            hero_estimate: None,
-        });
+        return Ok((
+            BuildEvaluation {
+                agreement_coefficient: 0.0,
+                standard_error: 0.0,
+                observations: u64::try_from(rows.len())?,
+                confidence: Confidence::Limited,
+                hero_estimate: None,
+            },
+            MatchInfluences::new(),
+        ));
     }
     let references = rows.iter().map(|(row, _)| row).collect::<Vec<_>>();
     let matches = rows
@@ -99,14 +115,18 @@ fn fit_agreement(rows: &[(FeatureRow, u64)], width: usize) -> Result<BuildEvalua
         .collect::<Vec<_>>();
     let fit = fit_ridge_logistic(&references, &vec![0.0; width], &vec![PENALTY; width])?;
     let coefficient = fit.coefficients[AGREEMENT_COLUMN];
-    let standard_error = fit.clustered_standard_error(AGREEMENT_COLUMN, &references, &matches)?;
-    Ok(BuildEvaluation {
-        agreement_coefficient: coefficient,
-        standard_error,
-        observations: u64::try_from(rows.len())?,
-        confidence: Confidence::classify(coefficient, standard_error),
-        hero_estimate: None,
-    })
+    let influences = fit.match_influences(AGREEMENT_COLUMN, &references, &matches)?;
+    let standard_error = influences.values().map(|s| s * s).sum::<f64>().sqrt();
+    Ok((
+        BuildEvaluation {
+            agreement_coefficient: coefficient,
+            standard_error,
+            observations: u64::try_from(rows.len())?,
+            confidence: Confidence::classify(coefficient, standard_error),
+            hero_estimate: None,
+        },
+        influences,
+    ))
 }
 
 /// Returns the cost share of the build's latest phase set that the player owns at the state.
@@ -160,7 +180,7 @@ fn agreement_row(state: &LandmarkState, agreement: f64) -> Option<FeatureRow> {
 /// variant-only shares, and half of the variant-only share minus the main-only share.
 pub type ContrastSample<'a> = (&'a LandmarkState, [f64; 3]);
 
-const CONTRAST_COLUMN: usize = 6;
+const CONTRAST_COLUMN: usize = AGREEMENT_COLUMN + 2;
 const CONTRAST_WIDTH: usize = CONTRAST_COLUMN + EVALUATION_LANDMARKS.len();
 
 /// Tests an additional build against the main build of its hero on held-out states (E39, E41).
@@ -281,48 +301,75 @@ pub fn fit_contrast(samples: &[ContrastSample<'_>]) -> Result<Option<BuildContra
 /// `docs/research-log.md`). The pull depends on the variance between builds beyond the noise:
 /// a build keeps more of its own result when that variance is large or its own error is small.
 /// Untested builds and pools with fewer than three tested builds do not change.
-pub fn shrink_evaluations(evaluations: &mut [&mut BuildEvaluation]) {
+pub fn shrink_evaluations(evaluations: &mut [(&mut BuildEvaluation, &MatchInfluences)]) {
     let tested = evaluations
         .iter()
-        .filter(|evaluation| evaluation.standard_error > 0.0)
-        .map(|evaluation| (evaluation.agreement_coefficient, evaluation.standard_error))
+        .filter(|(e, _)| e.standard_error > 0.0)
         .collect::<Vec<_>>();
     if tested.len() < 3 {
         return;
     }
     let count = f64::from(u32::try_from(tested.len()).unwrap_or(u32::MAX));
-    let weight_sum = tested.iter().map(|(_, error)| error.powi(-2)).sum::<f64>();
-    let pooled = tested
-        .iter()
-        .map(|(coefficient, error)| coefficient * error.powi(-2))
-        .sum::<f64>()
-        / weight_sum;
     let mean = tested
         .iter()
-        .map(|(coefficient, _)| coefficient)
+        .map(|(e, _)| e.agreement_coefficient)
         .sum::<f64>()
         / count;
     let spread = tested
         .iter()
-        .map(|(coefficient, _)| (coefficient - mean).powi(2))
-        .sum::<f64>()
-        / (count - 1.0);
-    let noise = tested.iter().map(|(_, error)| error.powi(2)).sum::<f64>() / count;
-    let between = (spread - noise).max(0.0);
-    for evaluation in evaluations
+        .map(|(e, _)| (e.agreement_coefficient - mean).powi(2))
+        .sum::<f64>();
+    let total_variance = tested
+        .iter()
+        .map(|(e, _)| e.standard_error.powi(2))
+        .sum::<f64>();
+    let mut sums = MatchInfluences::new();
+    for (_, scores) in &tested {
+        add_match_scores(&mut sums, scores, 1.0);
+    }
+    let sum_variance = |scores: &MatchInfluences| scores.values().map(|s| s * s).sum::<f64>();
+    let noise = total_variance - sum_variance(&sums) / count;
+    let between = ((spread - noise) / (count - 1.0)).max(0.0);
+    let weight = |e: &BuildEvaluation| 1.0 / e.standard_error.mul_add(e.standard_error, between);
+    let weight_sum = tested.iter().map(|(e, _)| weight(e)).sum::<f64>();
+    let mut pooled = 0.0;
+    let mut squared_weights = 0.0;
+    sums.clear();
+    for (e, scores) in tested {
+        let fraction = weight(e) / weight_sum;
+        pooled += fraction * e.agreement_coefficient;
+        squared_weights += fraction.powi(2);
+        add_match_scores(&mut sums, scores, fraction);
+    }
+    let pooled_variance = sum_variance(&sums);
+    for (e, scores) in evaluations
         .iter_mut()
-        .filter(|evaluation| evaluation.standard_error > 0.0)
+        .filter(|(e, _)| e.standard_error > 0.0)
     {
-        let error = evaluation.standard_error;
-        let pull = error.powi(2) / error.mul_add(error, between);
-        let coefficient = (evaluation.agreement_coefficient - pooled).mul_add(1.0 - pull, pooled);
-        let standard_error = (between * pull + pull.powi(2) / weight_sum).sqrt();
-        evaluation.hero_estimate = Some(HeroEstimate {
-            agreement_coefficient: evaluation.agreement_coefficient,
-            standard_error: error,
+        let variance = e.standard_error.powi(2);
+        let fraction = weight(e) / weight_sum;
+        let pull = variance / (variance + between);
+        let covariance = scores.iter().map(|(id, s)| sums[id] * s).sum::<f64>();
+        let sampling = (2.0 * pull * (1.0 - pull)).mul_add(
+            covariance,
+            (1.0 - pull)
+                .powi(2)
+                .mul_add(variance, pull.powi(2) * pooled_variance),
+        );
+        let heterogeneity =
+            pull.powi(2) * between * (2.0f64.mul_add(-fraction, 1.0) + squared_weights);
+        e.hero_estimate = Some(HeroEstimate {
+            agreement_coefficient: e.agreement_coefficient,
+            standard_error: e.standard_error,
         });
-        evaluation.agreement_coefficient = coefficient;
-        evaluation.standard_error = standard_error;
-        evaluation.confidence = Confidence::classify(coefficient, standard_error);
+        e.agreement_coefficient = (e.agreement_coefficient - pooled).mul_add(1.0 - pull, pooled);
+        e.standard_error = (sampling + heterogeneity).max(0.0).sqrt();
+        e.confidence = Confidence::classify(e.agreement_coefficient, e.standard_error);
+    }
+}
+
+fn add_match_scores(total: &mut MatchInfluences, scores: &MatchInfluences, weight: f64) {
+    for (id, score) in scores {
+        *total.entry(*id).or_default() += weight * score;
     }
 }

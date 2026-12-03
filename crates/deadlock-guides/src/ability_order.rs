@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use deadlock_data::{Error, ObservationCounts, Result};
@@ -49,16 +48,10 @@ pub struct AbilityPath {
     pub matches: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-struct DecisionState {
-    position: u8,
-    ranks: BTreeMap<u64, u8>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct Continuation {
-    path: Vec<u64>,
-    matches: u64,
+#[derive(Default)]
+struct AbilityPrefix {
+    complete_matches: u64,
+    children: BTreeMap<u64, Self>,
 }
 
 #[derive(Debug)]
@@ -67,26 +60,68 @@ struct Observation {
     counts: ObservationCounts,
 }
 
-type Decisions = BTreeMap<DecisionState, BTreeMap<u64, ObservationCounts>>;
-type Continuations = BTreeMap<DecisionState, Option<Continuation>>;
-
-/// Selects a complete ability order from the most supported legal decision states.
+/// Selects the complete order with the most observed matches.
 ///
 /// # Errors
-/// Returns an error when combined observation counts exceed 64 bits.
+/// Returns an error when the total match count exceeds 64 bits.
 pub fn select_ability_path(rows: &[Value]) -> Result<Option<AbilityPath>> {
-    let observations = rows
-        .iter()
-        .filter_map(parse_observation)
-        .collect::<Vec<_>>();
-    let decisions = aggregate_decisions(&observations)?;
-    Ok(
-        resolve_ability_continuation(&decisions, &DecisionState::default(), &mut BTreeMap::new())
-            .map(|selected| AbilityPath {
-                ability_ids: selected.path,
-                matches: selected.matches,
-            }),
-    )
+    let mut root = AbilityPrefix::default();
+    for observation in rows.iter().filter_map(parse_observation) {
+        if !is_complete_ability_order(&observation.path) {
+            continue;
+        }
+        let mut node = &mut root;
+        for ability in observation.path {
+            node = node.children.entry(ability).or_default();
+        }
+        node.complete_matches = node
+            .complete_matches
+            .checked_add(observation.counts.matches)
+            .ok_or_else(|| deadlock_data::Error::new("Ability path count exceeds 64 bits"))?;
+    }
+    Ok(best_continuation(&root))
+}
+
+/// Computes the best complete continuation once for each distinct ability prefix.
+fn best_continuation(prefix: &AbilityPrefix) -> Option<AbilityPath> {
+    if prefix.complete_matches > 0 {
+        return Some(AbilityPath {
+            ability_ids: Vec::new(),
+            matches: prefix.complete_matches,
+        });
+    }
+    let mut best: Option<AbilityPath> = None;
+    for (ability, child) in &prefix.children {
+        if let Some(mut path) = best_continuation(child)
+            && best
+                .as_ref()
+                .is_none_or(|previous| path.matches > previous.matches)
+        {
+            path.ability_ids.insert(0, *ability);
+            best = Some(path);
+        }
+    }
+    best
+}
+
+/// Selects the first fully upgraded ability with the most support in the available orders.
+pub fn select_first_maximum(rows: &[Value]) -> Option<u64> {
+    let mut matches = BTreeMap::<u64, u128>::new();
+    for observation in rows.iter().filter_map(parse_observation) {
+        let mut levels = BTreeMap::<u64, u8>::new();
+        for ability in observation.path {
+            let level = levels.entry(ability).or_default();
+            *level += 1;
+            if *level == UPGRADES_PER_ABILITY {
+                *matches.entry(ability).or_default() += u128::from(observation.counts.matches);
+                break;
+            }
+        }
+    }
+    matches
+        .into_iter()
+        .min_by_key(|(id, count)| (std::cmp::Reverse(*count), *id))
+        .map(|(id, _)| id)
 }
 
 fn parse_observation(row: &Value) -> Option<Observation> {
@@ -113,71 +148,4 @@ fn parse_observation(row: &Value) -> Option<Observation> {
     .validate()
     .ok()?;
     (counts.matches > 0).then_some(Observation { path, counts })
-}
-
-fn aggregate_decisions(observations: &[Observation]) -> Result<Decisions> {
-    let mut decisions = Decisions::new();
-    for observation in observations {
-        let mut state = DecisionState::default();
-        for ability in &observation.path {
-            let counts = decisions
-                .entry(state.clone())
-                .or_default()
-                .entry(*ability)
-                .or_default();
-            *counts = counts.checked_add(observation.counts)?;
-            *state.ranks.entry(*ability).or_default() += 1;
-            state.position += 1;
-        }
-    }
-    Ok(decisions)
-}
-
-fn resolve_ability_continuation(
-    decisions: &Decisions,
-    state: &DecisionState,
-    cache: &mut Continuations,
-) -> Option<Continuation> {
-    if let Some(continuation) = cache.get(state) {
-        return continuation.clone();
-    }
-    let result = select_continuation(decisions, state, cache);
-    cache.insert(state.clone(), result.clone());
-    result
-}
-
-fn select_continuation(
-    decisions: &Decisions,
-    state: &DecisionState,
-    cache: &mut Continuations,
-) -> Option<Continuation> {
-    if state.position == ABILITY_ORDER_LENGTH {
-        return (state.ranks.len() == usize::from(ABILITY_COUNT)
-            && state
-                .ranks
-                .values()
-                .all(|count| *count == UPGRADES_PER_ABILITY))
-        .then(Continuation::default);
-    }
-    let mut candidates = decisions
-        .get(state)?
-        .iter()
-        .filter(|(ability, _)| {
-            state.ranks.get(ability).copied().unwrap_or(0) < UPGRADES_PER_ABILITY
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|(ability, counts)| (Reverse(counts.matches), **ability));
-    for (ability, counts) in candidates {
-        let mut next = state.clone();
-        next.position += 1;
-        *next.ranks.entry(*ability).or_default() += 1;
-        if let Some(mut continuation) = resolve_ability_continuation(decisions, &next, cache) {
-            if continuation.path.is_empty() {
-                continuation.matches = counts.matches;
-            }
-            continuation.path.insert(0, *ability);
-            return Some(continuation);
-        }
-    }
-    None
 }

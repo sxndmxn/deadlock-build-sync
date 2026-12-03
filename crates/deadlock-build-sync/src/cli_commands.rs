@@ -134,8 +134,7 @@ pub fn run_status(arguments: &StatusArguments, base_url: &str) -> Result<u8> {
 }
 
 pub fn run_restore(arguments: &RestoreArguments) -> Result<u8> {
-    // The command line requires --latest, so the arguments cannot select another backup.
-    let location = cache_location(&arguments.location)?;
+    let location = crate::cli_paths::restore_location(&arguments.location)?;
     let result = restore_latest(&location, &state_directory()?, &LinuxProcesses)?;
     print_json(
         &json!({"cache_path":result.cache_path,"source_backup":result.source_directory,"recovery_backup":result.recovery_backup_directory}),

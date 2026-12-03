@@ -101,11 +101,11 @@ impl JsonHttpClient {
                     delay,
                     rate_limited,
                 } => {
-                    if attempt + 1 == self.maximum_attempts {
-                        return Err(error.context("JSON GET failed after retries"));
-                    }
                     if rate_limited {
                         self.postpone_requests(delay)?;
+                    }
+                    if attempt + 1 == self.maximum_attempts {
+                        return Err(error.context("JSON GET failed after retries"));
                     }
                     std::thread::sleep(delay);
                 }
@@ -115,21 +115,23 @@ impl JsonHttpClient {
     }
 
     fn wait_for_request_slot(&self) -> Result<()> {
-        let mut schedule = self
-            .schedule
-            .lock()
-            .map_err(|_| Error::new("Request schedule lock failed"))?;
-        let delay = schedule
-            .next_request
-            .saturating_duration_since(Instant::now());
-        if !delay.is_zero() {
+        loop {
+            let delay = {
+                let mut schedule = self
+                    .schedule
+                    .lock()
+                    .map_err(|_| Error::new("Request schedule lock failed"))?;
+                let now = Instant::now();
+                if now >= schedule.next_request {
+                    schedule.next_request = now
+                        .checked_add(schedule.minimum_interval)
+                        .ok_or_else(|| Error::new("Request interval exceeds the clock range"))?;
+                    return Ok(());
+                }
+                schedule.next_request.duration_since(now)
+            };
             std::thread::sleep(delay);
         }
-        schedule.next_request = Instant::now()
-            .checked_add(schedule.minimum_interval)
-            .ok_or_else(|| Error::new("Request interval exceeds the clock range"))?;
-        drop(schedule);
-        Ok(())
     }
 
     fn postpone_requests(&self, delay: Duration) -> Result<()> {
@@ -167,7 +169,7 @@ impl JsonHttpClient {
             .call();
         let mut response = match response {
             Ok(response) => response,
-            Err(error) => return build_retry_outcome(Error::new(error.to_string()), attempt),
+            Err(error) => return classify_transport_error(&error, attempt),
         };
         let status = response.status();
         if !status.is_success() {
@@ -177,9 +179,7 @@ impl JsonHttpClient {
                     .headers()
                     .get("retry-after")
                     .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|value| value.is_finite())
-                    .and_then(|value| Duration::try_from_secs_f64(value.clamp(0.0, 30.0)).ok())
+                    .and_then(parse_retry_after)
                     .unwrap_or_else(|| calculate_retry_delay(attempt));
                 return RequestOutcome::Retry {
                     error,
@@ -187,7 +187,7 @@ impl JsonHttpClient {
                     rate_limited: true,
                 };
             }
-            return if status.is_server_error() {
+            return if matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504) {
                 build_retry_outcome(error, attempt)
             } else {
                 RequestOutcome::Failed(error)
@@ -200,11 +200,11 @@ impl JsonHttpClient {
             .read_to_vec()
         {
             Ok(content) => content,
-            Err(error) => return build_retry_outcome(Error::new(error.to_string()), attempt),
+            Err(error) => return classify_transport_error(&error, attempt),
         };
         match serde_json::from_slice(&content) {
             Ok(data) => RequestOutcome::Complete(data),
-            Err(error) => build_retry_outcome(Error::from(error), attempt),
+            Err(error) => RequestOutcome::Failed(Error::from(error)),
         }
     }
 }
@@ -243,6 +243,43 @@ fn build_retry_outcome(error: Error, attempt: u32) -> RequestOutcome {
     }
 }
 
+fn classify_transport_error(error: &ureq::Error, attempt: u32) -> RequestOutcome {
+    let transient = match error {
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => true,
+        _ => false,
+    };
+    let error = Error::new(error.to_string());
+    if transient {
+        build_retry_outcome(error, attempt)
+    } else {
+        RequestOutcome::Failed(error)
+    }
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    if let Ok(seconds) = value.trim().parse::<f64>() {
+        return Duration::try_from_secs_f64(seconds).ok();
+    }
+    let deadline = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = deadline.signed_duration_since(chrono::Utc::now());
+    Some(wait.to_std().unwrap_or_default())
+}
+
 fn calculate_retry_delay(attempt: u32) -> Duration {
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        % 250_000_000;
     Duration::from_secs(1_u64.checked_shl(attempt).unwrap_or(u64::MAX).min(30))
+        + Duration::from_nanos(u64::from(jitter))
 }

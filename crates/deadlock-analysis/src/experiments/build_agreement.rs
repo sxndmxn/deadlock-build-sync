@@ -8,7 +8,7 @@ use crate::build_evaluation::{
     ContrastSample, evaluate_agreements, evaluate_build, evaluate_pooled_builds, fit_contrast,
     measure_agreement, measure_contrast_samples,
 };
-use crate::build_variants::{VariantSelection, select_item_variants_with_rule};
+use crate::build_variants::VariantSelection;
 use crate::item_effects::{EffectTable, LandmarkState, covariate_features, estimate_item_effects};
 use crate::landmarks::{EVALUATION_LANDMARKS, LATE_PHASES, PHASES};
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
@@ -77,7 +77,7 @@ fn test_item_scoring(
                 *hero_id,
                 effects,
                 study.catalog(),
-                study.medians(),
+                study.development_medians(),
                 scoring,
             )?;
             adoptions.extend(build.core.iter().map(|item| item.adoption));
@@ -133,8 +133,15 @@ pub fn compare_variant_agreement(
 ) -> Result<AgreementPair> {
     let study = RunStudy::load(paths, resources)?;
     let catalog = study.catalog();
-    let (test, development) = study.folds();
-    let effects = study.development_effects()?;
+    let test = study.test();
+    let context = crate::hero_assembly::AssemblyContext {
+        effects: study.all_effects()?,
+        development_effects: study.development_effects()?,
+        catalog,
+        medians: study.medians(),
+        development_medians: study.development_medians(),
+        selection,
+    };
     let mut samples = Vec::new();
     let mut heroes = 0;
     let hero_ids = test
@@ -142,23 +149,16 @@ pub fn compare_variant_agreement(
         .map(|state| state.hero_id)
         .collect::<BTreeSet<_>>();
     for hero_id in hero_ids {
-        let Some(main) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let states = study
+            .states()
+            .iter()
+            .filter(|s| s.hero_id == hero_id)
+            .collect::<Vec<_>>();
+        let assembly = crate::hero_assembly::HeroAssembly::assemble(hero_id, &states, &context)?;
+        let Some(main) = assembly.development_main else {
             continue;
         };
-        let hero_development = development
-            .iter()
-            .copied()
-            .filter(|state| state.hero_id == hero_id)
-            .collect::<Vec<_>>();
-        let variants = select_item_variants_with_rule(
-            hero_id,
-            &hero_development,
-            effects,
-            catalog,
-            study.medians(),
-            &main,
-            selection,
-        )?;
+        let variants = assembly.variants;
         if variants.is_empty() {
             continue;
         }
@@ -171,7 +171,9 @@ pub fn compare_variant_agreement(
             let base = measure_agreement(state, &main.phase_sets, catalog);
             let alternative = variants
                 .iter()
-                .filter_map(|variant| measure_agreement(state, &variant.build.phase_sets, catalog))
+                .filter_map(|variant| {
+                    measure_agreement(state, &variant.development_build.phase_sets, catalog)
+                })
                 .max_by(f64::total_cmp);
             if let (Some(base), Some(alternative)) = (base, alternative) {
                 samples.push((state, base, alternative));
@@ -263,7 +265,13 @@ fn build_scoring_samples(
         .collect::<BTreeSet<_>>();
     for hero_id in hero_ids {
         let assemble = |scoring| {
-            assemble_build_with_scoring(hero_id, effects, catalog, study.medians(), scoring)
+            assemble_build_with_scoring(
+                hero_id,
+                effects,
+                catalog,
+                study.development_medians(),
+                scoring,
+            )
         };
         let (Some(base_build), Some(alternative_build)) = (assemble(base), assemble(alternative))
         else {
@@ -296,19 +304,27 @@ fn fit_agreement_pair(samples: &[AgreementSample<'_>], heroes: usize) -> Result<
         .into_iter()
         .skip(1)
         .enumerate()
-        .map(|(offset, group)| (group, 5 + EVALUATION_LANDMARKS.len() + offset))
+        .map(|(offset, group)| {
+            (
+                group,
+                crate::item_effects::COVARIATES + 1 + EVALUATION_LANDMARKS.len() + offset,
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     let rows = samples
         .iter()
         .map(|(state, base, alternative)| {
             let mut features = covariate_features(state).to_vec();
-            features.extend([(4, *base), (5, *alternative)]);
+            features.extend([
+                (crate::item_effects::COVARIATES, *base),
+                (crate::item_effects::COVARIATES + 1, *alternative),
+            ]);
             if let Some(position) = EVALUATION_LANDMARKS
                 .iter()
                 .position(|landmark| *landmark == state.landmark_s)
                 .filter(|position| *position > 0)
             {
-                features.push((5 + position, 1.0));
+                features.push((crate::item_effects::COVARIATES + 1 + position, 1.0));
             }
             if let Some(column) = hero_columns.get(&(state.hero_id, state.landmark_s)) {
                 features.push((*column, 1.0));
@@ -323,7 +339,8 @@ fn fit_agreement_pair(samples: &[AgreementSample<'_>], heroes: usize) -> Result<
         .iter()
         .map(|(state, _, _)| state.match_id)
         .collect::<Vec<_>>();
-    let width = 5 + EVALUATION_LANDMARKS.len() + hero_columns.len();
+    let width =
+        crate::item_effects::COVARIATES + 1 + EVALUATION_LANDMARKS.len() + hero_columns.len();
     let references = rows.iter().collect::<Vec<_>>();
     let fit = fit_ridge_logistic(&references, &vec![0.0; width], &vec![1.0; width])?;
     let interaction = |index| -> Result<CoefficientEstimate> {
@@ -333,8 +350,8 @@ fn fit_agreement_pair(samples: &[AgreementSample<'_>], heroes: usize) -> Result<
         })
     };
     Ok(AgreementPair {
-        base: interaction(4)?,
-        alternative: interaction(5)?,
+        base: interaction(crate::item_effects::COVARIATES)?,
+        alternative: interaction(crate::item_effects::COVARIATES + 1)?,
         heroes,
         observations: rows.len(),
     })
@@ -369,7 +386,8 @@ pub fn measure_label_halves(
         .collect::<BTreeSet<_>>();
     let mut results = Vec::new();
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         let (even, odd): (Vec<_>, Vec<_>) = test
@@ -416,8 +434,14 @@ pub fn compare_scoring_by_landmark(
         let builds = hero_ids
             .iter()
             .filter_map(|hero_id| {
-                assemble_build_with_scoring(*hero_id, effects, catalog, study.medians(), *scoring)
-                    .map(|build| (*hero_id, build.phase_sets))
+                assemble_build_with_scoring(
+                    *hero_id,
+                    effects,
+                    catalog,
+                    study.development_medians(),
+                    *scoring,
+                )
+                .map(|build| (*hero_id, build.phase_sets))
             })
             .collect::<Vec<_>>();
         for landmark_s in EVALUATION_LANDMARKS {
@@ -502,7 +526,7 @@ pub fn compare_training_fractions(
         let builds = test_by_hero
             .iter()
             .filter_map(|(hero_id, states)| {
-                assemble_build(*hero_id, &effects, catalog, study.medians())
+                assemble_build(*hero_id, &effects, catalog, study.development_medians())
                     .map(|build| (states.clone(), build.phase_sets))
             })
             .collect::<Vec<_>>();
@@ -538,7 +562,8 @@ pub fn compare_situational_signal(
     let mut samples = Vec::new();
     let mut heroes = 0;
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         let situational = build
@@ -623,10 +648,16 @@ pub fn measure_build_stability(
                 hero_id,
                 &earlier_effects,
                 catalog,
-                study.medians(),
+                study.development_medians(),
                 scoring,
             ),
-            assemble_build_with_scoring(hero_id, &later_effects, catalog, study.medians(), scoring),
+            assemble_build_with_scoring(
+                hero_id,
+                &later_effects,
+                catalog,
+                study.development_medians(),
+                scoring,
+            ),
         ) else {
             continue;
         };
@@ -673,7 +704,8 @@ pub fn measure_label_placebo(
         .collect::<BTreeSet<_>>();
     let mut z_values = Vec::new();
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         let samples = test
@@ -728,7 +760,8 @@ pub fn compare_key_item_signal(
     let mut samples = Vec::new();
     let mut heroes = 0;
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         heroes += 1;
@@ -786,27 +819,27 @@ pub fn compare_variant_contrasts(
 ) -> Result<Vec<VariantContrast>> {
     let study = RunStudy::load(paths, resources)?;
     let catalog = study.catalog();
-    let (test, development) = study.folds();
-    let effects = study.development_effects()?;
+    let test = study.test();
+    let context = crate::hero_assembly::AssemblyContext {
+        effects: study.all_effects()?,
+        development_effects: study.development_effects()?,
+        catalog,
+        medians: study.medians(),
+        development_medians: study.development_medians(),
+        selection,
+    };
     let mut contrasts = Vec::new();
     for hero_id in study.test_hero_ids() {
-        let Some(main) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let states = study
+            .states()
+            .iter()
+            .filter(|s| s.hero_id == hero_id)
+            .collect::<Vec<_>>();
+        let assembly = crate::hero_assembly::HeroAssembly::assemble(hero_id, &states, &context)?;
+        let Some(main) = assembly.development_main else {
             continue;
         };
-        let hero_development = development
-            .iter()
-            .copied()
-            .filter(|state| state.hero_id == hero_id)
-            .collect::<Vec<_>>();
-        let variants = select_item_variants_with_rule(
-            hero_id,
-            &hero_development,
-            effects,
-            catalog,
-            study.medians(),
-            &main,
-            selection,
-        )?;
+        let variants = assembly.variants;
         for variant in variants {
             let hero_test = test
                 .iter()
@@ -816,7 +849,7 @@ pub fn compare_variant_contrasts(
             let samples = measure_contrast_samples(
                 &hero_test,
                 &main.phase_sets,
-                &variant.build.phase_sets,
+                &variant.development_build.phase_sets,
                 catalog,
             );
             let half = |parity: u64| {

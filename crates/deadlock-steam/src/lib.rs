@@ -30,7 +30,7 @@ mod steam_identity;
 
 pub use build_metadata::{HeroBuildMetadata, parse_hero_build_metadata};
 pub use cache_backup::{BackupManifest, backup_directory};
-pub use cache_discovery::{discover_cache, steam_roots};
+pub use cache_discovery::{discover_cache, discover_restore_location, steam_roots};
 pub use cache_location::{CacheLocation, CacheSearch};
 pub use cache_plan::{CacheUpdate, prepare_cache_update};
 pub use cache_read::{SteamCache, read_cache};
@@ -43,5 +43,5 @@ pub use kv3_encode::encode_kv3;
 pub use kv3_read::decode_kv3;
 pub use kv3_value::{Kv3Document, Kv3Kind, Kv3Value};
 pub use process_check::{LinuxProcesses, ProcessInspection, require_deadlock_stopped};
-pub use protobuf_encode::{encode_hero_build, wrap_hero_build};
+pub use protobuf_encode::{decode_hero_build, encode_hero_build, wrap_hero_build};
 pub use steam_identity::local_steam_persona;
