@@ -50,6 +50,16 @@ fn check_item_statistics() -> Result<()> {
     catalog.schema_version = HERO_BUILD_SCHEMA_VERSION;
     catalog.method = HERO_BUILD_METHOD.into();
     catalog.rules = Some(BuildRules::default());
+    let build = &mut catalog.heroes[0];
+    build.core[1].soul_window = [10_000, 14_000];
+    build.core[1].median_net_worth = 12_000;
+    for item in &mut build.core {
+        item.target_net_worth = Some(item.median_net_worth);
+    }
+    build.power_spike_net_worth = build
+        .key_item()
+        .and_then(|item| item.target_net_worth)
+        .unwrap_or(0);
     if catalog.validate().is_ok() {
         return Err(Error::new(
             "Current catalog accepted missing item purchase counts",

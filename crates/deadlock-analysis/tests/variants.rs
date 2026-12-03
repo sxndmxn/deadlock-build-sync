@@ -172,6 +172,7 @@ fn check_fallback_build(
     hero.core.clone_from(&fallback.core);
     hero.situational.clone_from(&fallback.situational);
     hero.key_item_id = fallback.key_item_id;
+    hero.power_spike_net_worth = 0;
     deadlock_analysis::attach_item_statistics(
         hero,
         &deadlock_analysis::HeroItemStatistics::default(),
@@ -485,6 +486,7 @@ fn check_production_drop(
         development_effects: effects,
         catalog,
         medians,
+        development_medians: medians,
         selection: VariantSelection::default(),
     };
     let assembly = HeroAssembly::assemble(1, &references, &context)?;

@@ -226,7 +226,7 @@ impl InventoryDesign {
 pub struct InventoryEffects {
     design: InventoryDesign,
     coefficients: Vec<f64>,
-    net_worth: u32,
+    pub(crate) net_worth: u32,
 }
 
 impl InventoryEffects {

@@ -230,13 +230,24 @@ fn format_souls(value: u32) -> String {
     }
 }
 
-/// A net worth range in thousands, for example `8k-16k`. The upper bound is above the lower.
+/// Shows both measured net worth limits in souls.
 #[must_use]
 pub fn format_soul_window([lower, upper]: [u32; 2]) -> String {
     if upper == 0 && lower == 0 {
         return "unavailable".into();
     }
-    let lower = (u64::from(lower) + 500) / 1000;
-    let upper = ((u64::from(upper) + 500) / 1000).max(lower + 1);
-    format!("{lower}k-{upper}k")
+    if lower.is_multiple_of(1000) && upper.is_multiple_of(1000) {
+        return format!("{}k-{}k", lower / 1000, upper / 1000);
+    }
+    format!("{lower}-{upper}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_soul_window;
+
+    #[test]
+    fn show_measured_window_endpoints() {
+        assert_eq!(format_soul_window([1748, 2320]), "1748-2320");
+    }
 }

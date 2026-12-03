@@ -131,12 +131,15 @@ fn compact_category_size(item_count: usize) -> Result<(f32, f32)> {
     Ok((width, height))
 }
 
-/// Shows the game phase, purchase rates with counts, and the soul window.
+/// Shows the purchase target or the selection phase, the purchase rates, and the soul window.
 fn describe_item(item: &BuildItem) -> Result<String> {
     let [win_rate, pick_rate] = item.describe_rates()?;
+    let timing = item.target_net_worth.map_or_else(
+        || phase_label(item.phase_s).to_owned(),
+        |target| format!("TARGET NET WORTH: {target}"),
+    );
     Ok(format!(
-        "{}\nITEM WIN RATE: {win_rate}\nPICK RATE: {pick_rate}\nSOUL WINDOW: {}",
-        phase_label(item.phase_s),
+        "{timing}\nITEM WIN RATE: {win_rate}\nPICK RATE: {pick_rate}\nSOUL WINDOW: {}",
         format_soul_window(item.soul_window)
     ))
 }

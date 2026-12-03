@@ -107,19 +107,21 @@ On a short run, almost every BEST mark is the default main build, because the te
 Each item shows four lines:
 
 ```text
-MID GAME
+TARGET NET WORTH: 12000
 ITEM WIN RATE: 52.3% (523/1000)
 PICK RATE: 50.0% (1000/2000)
 SOUL WINDOW: 8k-16k
 ```
 
-The phase is the time when the build adds the item: early game (9 minutes), mid game (20 minutes), or late game (30 minutes).
+Buy MAIN CORE items from left to right at their target net worth.
+The target includes earlier CORE purchases and credits any owned upgrade components.
+Optional items show the phase when the analysis selected them.
 The item win rate is wins divided by buyer matches for this hero.
 The pick rate is buyer matches divided by all selected matches for this hero.
 Both rates show their numerator and denominator. Each player match counts once per item, regardless of purchase time or build variant.
 These are observed item purchase statistics. They do not measure the complete build or prove an item causes wins.
 Catalogs without purchase counts show `unavailable` until regeneration.
-The soul window is the net worth range in which most players buy the item: the middle half of the first purchases.
+The soul window contains the middle half of the recorded net worth values at first purchase.
 
 Items with sufficient match evidence also select an ability in the native **IMBUE ABILITY** control.
 The target needs at least 20 first purchases and more than half of the recorded imbue selections for that hero and item.

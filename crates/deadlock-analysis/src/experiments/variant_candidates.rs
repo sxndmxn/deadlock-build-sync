@@ -38,6 +38,7 @@ pub fn explain_variant_candidates(
         development_effects: study.development_effects()?,
         catalog,
         medians: study.medians(),
+        development_medians: study.development_medians(),
         selection: rule,
     };
     let mut reports = Vec::new();
@@ -61,7 +62,7 @@ pub fn explain_variant_candidates(
             &development,
             context.development_effects,
             catalog,
-            context.medians,
+            context.development_medians,
             development_main,
             rule,
         )?;

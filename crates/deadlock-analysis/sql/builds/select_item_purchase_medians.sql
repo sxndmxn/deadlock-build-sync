@@ -10,6 +10,14 @@ SELECT
 FROM purchases
 WHERE
     average_badge BETWEEN $minimum_badge AND $maximum_badge
+    AND (
+        $development_only = 0
+        OR match_id IN (
+            SELECT m.match_id
+            FROM match_folds AS m
+            WHERE m.fold <> 'test'
+        )
+    )
     AND item_purchase_ordinal = 1
     AND NOT calibration
 GROUP BY hero_id, item_id

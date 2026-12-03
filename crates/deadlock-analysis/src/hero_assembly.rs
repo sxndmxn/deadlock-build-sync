@@ -22,6 +22,7 @@ pub struct AssemblyContext<'a> {
     pub development_effects: &'a EffectTable,
     pub catalog: &'a ItemCatalog,
     pub medians: &'a PurchaseMedians,
+    pub development_medians: &'a PurchaseMedians,
     pub selection: VariantSelection,
 }
 
@@ -68,6 +69,7 @@ impl HeroAssembly {
             development_effects,
             catalog,
             medians,
+            development_medians,
             selection,
         } = *context;
         let (main, generic) = match assemble_build(hero_id, effects, catalog, medians) {
@@ -78,7 +80,8 @@ impl HeroAssembly {
                 true,
             ),
         };
-        let development_main = assemble_build(hero_id, development_effects, catalog, medians);
+        let development_main =
+            assemble_build(hero_id, development_effects, catalog, development_medians);
         let mut assembly = Self {
             main,
             development_main,
@@ -99,7 +102,7 @@ impl HeroAssembly {
             &development,
             development_effects,
             catalog,
-            medians,
+            development_medians,
             development_main,
             selection,
         )?;

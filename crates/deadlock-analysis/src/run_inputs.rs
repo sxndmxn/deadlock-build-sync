@@ -32,6 +32,7 @@ pub struct AssemblyInputs {
     pub states: Vec<LandmarkState>,
     pub catalog: ItemCatalog,
     pub medians: PurchaseMedians,
+    pub development_medians: PurchaseMedians,
 }
 
 /// Opens the run database with the rank parameters of the run cohort.
@@ -107,8 +108,26 @@ pub fn load_assembly_inputs(
         &inputs,
         &imbues,
     )?;
-    let medians = database
-        .query_rows::<PurchaseMedianRow>(sql!("builds/select_item_purchase_medians"), parameters)?
+    Ok(AssemblyInputs {
+        states,
+        catalog,
+        medians: load_purchase_medians(database, parameters, false)?,
+        development_medians: load_purchase_medians(database, parameters, true)?,
+    })
+}
+
+fn load_purchase_medians(
+    database: &AnalysisDatabase,
+    parameters: &Parameters,
+    development_only: bool,
+) -> Result<PurchaseMedians> {
+    let mut parameters = parameters.clone();
+    parameters.insert(
+        "development_only".into(),
+        SqlValue::UTinyInt(u8::from(development_only)),
+    );
+    Ok(database
+        .query_rows::<PurchaseMedianRow>(sql!("builds/select_item_purchase_medians"), &parameters)?
         .into_iter()
         .map(|row| {
             (
@@ -120,12 +139,7 @@ pub fn load_assembly_inputs(
                 },
             )
         })
-        .collect();
-    Ok(AssemblyInputs {
-        states,
-        catalog,
-        medians,
-    })
+        .collect())
 }
 
 fn read_landmark_state(row: &Row<'_>) -> Result<LandmarkState> {

@@ -108,21 +108,23 @@ pub fn render_build_markdown(build: &HeroBuild, catalog: &HeroBuildCatalog) -> R
 
 fn write_items(text: &mut String, items: &[BuildItem]) -> Result<()> {
     text.push_str(
-        "| Item | Tier | Cost | Phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Net worth |\n",
+        "| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |\n",
     );
-    text.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    text.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for item in items {
         let [win_rate, pick_rate] = item.describe_rates()?;
         let _ = writeln!(
             text,
-            "| {} | {} | {} | {} | {win_rate} | {pick_rate} | {} | {:+.3} | {} |",
+            "| {} | {} | {} | {} | {win_rate} | {pick_rate} | {} | {:+.3} | {} | {} |",
             item.name,
             item.tier,
             item.cost,
             phase_label(item.phase_s),
             format_soul_window(item.soul_window),
             item.effect,
-            item.median_net_worth
+            item.median_net_worth,
+            item.target_net_worth
+                .map_or_else(|| "—".into(), |value| value.to_string())
         );
     }
     Ok(())

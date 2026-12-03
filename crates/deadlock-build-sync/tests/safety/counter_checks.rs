@@ -25,6 +25,14 @@ fn create_counter_catalog() -> Result<HeroBuildCatalog> {
     catalog.method = HERO_BUILD_METHOD.into();
     catalog.rules = Some(BuildRules::default());
     let build = &mut catalog.heroes[0];
+    build.core.sort_by_key(|item| item.median_net_worth);
+    for item in &mut build.core {
+        item.target_net_worth = Some(item.median_net_worth);
+    }
+    build.power_spike_net_worth = build
+        .key_item()
+        .and_then(|item| item.target_net_worth)
+        .unwrap_or(0);
     for item in build.core.iter_mut().chain(&mut build.situational) {
         item.statistics = Some(ItemStatistics {
             hero_matches: 100,

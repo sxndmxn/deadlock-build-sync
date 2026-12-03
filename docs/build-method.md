@@ -37,7 +37,8 @@ Steam uses the hero ID and variant identifier to update each build separately.
 Validation rejects duplicate hero and build path pairs.
 The hero's Markdown file contains all its catalog builds.
 
-Catalog schema 11 uses method `inventory-effects-v1`. It records generic builds and permits zero buyers on those builds.
+Catalog schema 12 uses method `purchase-windows-v1`. CORE items with measured windows include a `target_net_worth` in souls.
+Schema 11 used method `inventory-effects-v1`. It introduced generic builds and permitted zero buyers on those builds.
 Patch fingerprints include the title and start time. Regenerate artifacts that use the previous fingerprint.
 
 Catalog schema 10 uses method `item-effect-contrasts-v1`. It adds `main_contrast` to each tested additional build and always records the selection rules in `rules`.
@@ -113,16 +114,24 @@ An item needs an adoption of 3% before the first term becomes positive. It also 
 The effect term accounts for consumed components and changes in investment bonuses, item interactions, and ability timing.
 Paired held-out tests selected the effect scale 0.05 over 0.1 (E14) and then 0.025 over 0.05 after the adoption floor (E32). See [Research log](research-log.md).
 
-MAIN CORE orders purchases within each phase by observed net worth. Purchases with missing timing follow known purchases when the inventory permits.
-Components precede their upgrades.
-The player buys MAIN CORE from left to right.
+The selector tries each CORE candidate in selection order. It can insert a purchase before items from earlier selection phases.
+It first tries the position given by the upper end of the purchase window. Earlier deadlines have priority.
+It checks the full sequence at each possible position until one fits. It omits a candidate when no position fits.
+Each purchase must fit the available slots and its measured window. An owned component reduces the price of its upgrade once.
+Purchases with missing timing follow measured purchases when the constraints permit.
+
+Each target uses the observed median when the sequence permits it.
+The target must cover all CORE spending so far and stay within the purchase window.
+Targets cannot decrease or exceed the upper end of a later window.
+An item without a measured window has no target.
+The player buys MAIN CORE from left to right at the indicated net worth.
 
 TIER 1 to TIER 4 list situational items: items outside MAIN CORE with an effect above 0.02 and an adoption of at least 1.5% at their most common phase.
 Each tier shows at most six items.
 
 The main build selects its key item from Tier 3 or Tier 4 CORE items.
 The selection combines effect with the hero's adoption divided by adoption across all heroes.
-The power spike is the median net worth when players buy the key item.
+The power spike uses the planned purchase target for the key item.
 The ability order identifies the first ability upgraded to the maximum.
 The inferred ability focus can differ from that ability.
 
@@ -287,7 +296,7 @@ This title fallback does not establish an inferred focus.
 The title uses only the key item when no supported ability name is available.
 The first icon shows the focus when available. Otherwise, it shows the first fully upgraded ability when the ability order exists.
 The Steam description names the key ability and key item even when the title exceeds its limit.
-It gives the median purchase net worth when available.
+It gives the planned net worth for the key item when a purchase window is available.
 Without a complete order, the description can use the most frequently observed first fully upgraded ability.
 Without that evidence, production uses the hero’s first signature ability as the default. It leaves the upgrade order empty.
 The focus is an inference from observed choices and item properties. The build confidence label does not evaluate this inference.
@@ -299,6 +308,8 @@ The formatter omits the player name if the complete title exceeds that limit.
 ## Evaluation
 
 The analysis assembles each evaluated build from matches outside the test fold.
+Those matches also supply its purchase windows. Installed builds use all selected matches.
+At each phase, the test follows the planned order up to the phase budget, net worth, and slot limits.
 In the test fold, agreement is the cost share of the build's phase set that the player owns.
 A logistic regression predicts the match result from agreement, relative net worth, owned item cost, team lead, rank, and landmark.
 The agreement coefficient is the change in log-odds from no agreement to full agreement.

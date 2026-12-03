@@ -66,6 +66,16 @@ fn create_variant_catalog() -> Result<HeroBuildCatalog> {
     third.title = "Early item build".into();
     third.core.reverse();
     catalog.heroes.extend([second, third]);
+    for build in &mut catalog.heroes {
+        build.core.sort_by_key(|item| item.median_net_worth);
+        for item in &mut build.core {
+            item.target_net_worth = Some(item.median_net_worth);
+        }
+        build.power_spike_net_worth = build
+            .key_item()
+            .and_then(|item| item.target_net_worth)
+            .unwrap_or(0);
+    }
     catalog.validate()?;
     Ok(catalog)
 }

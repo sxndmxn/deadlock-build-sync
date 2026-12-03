@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ability_order::first_fully_upgraded_ability;
 
-pub const HERO_BUILD_SCHEMA_VERSION: u32 = 11;
-pub const HERO_BUILD_METHOD: &str = "inventory-effects-v1";
+pub const HERO_BUILD_SCHEMA_VERSION: u32 = 12;
+pub const HERO_BUILD_METHOD: &str = "purchase-windows-v1";
 /// The largest number of items in one counter panel.
 pub const MAXIMUM_COUNTER_ITEMS: usize = 4;
 /// A counter phase with a z value below this limit contradicts the counter effect.
@@ -336,6 +336,9 @@ pub struct BuildItem {
     pub statistics: Option<ItemStatistics>,
     pub effect: f64,
     pub median_net_worth: u32,
+    /// The net worth at which the player can buy this CORE item in the planned order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_net_worth: Option<u32>,
     /// The lower and upper quartile of net worth at the first purchase.
     pub soul_window: [u32; 2],
     pub imbue_target: Option<ImbueTarget>,
@@ -619,7 +622,8 @@ impl HeroBuildCatalog {
             (6, "item-effect-variants-v1")
             | (7, "item-effect-variants-v2")
             | (8 | 9, "item-effect-counters-v1")
-            | (10, "item-effect-contrasts-v1") => true,
+            | (10, "item-effect-contrasts-v1")
+            | (11, "inventory-effects-v1") => true,
             _ => false,
         };
         self.rules().validate()?;
@@ -659,7 +663,7 @@ impl HeroBuildCatalog {
                     "Build variants use different names for the same hero",
                 ));
             }
-            if current
+            if self.schema_version >= 11
                 && hero
                     .key_ability_name
                     .as_deref()
@@ -668,10 +672,47 @@ impl HeroBuildCatalog {
                 return Err(Error::new("Current builds require a key ability name"));
             }
             validate_hero(hero)?;
+            if current {
+                validate_purchase_targets(hero)?;
+            }
             validate_counters(hero, &targets)?;
         }
         validate_purchase_statistics(self, self.schema_version >= 10)
     }
+}
+
+fn validate_purchase_targets(hero: &HeroBuild) -> Result<()> {
+    let mut previous = 0;
+    for item in &hero.core {
+        let [lower, upper] = item.soul_window;
+        match item.target_net_worth {
+            None if [lower, upper] == [0, 0] => {}
+            Some(target)
+                if upper > 0
+                    && (lower..=upper).contains(&target)
+                    && target >= previous.max(item.cost) =>
+            {
+                previous = target;
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "Invalid CORE purchase target for {} on {}",
+                    item.name, hero.hero_name
+                )));
+            }
+        }
+    }
+    if hero.power_spike_net_worth
+        != hero
+            .key_item()
+            .and_then(|item| item.target_net_worth)
+            .unwrap_or(0)
+    {
+        return Err(Error::new(
+            "The power spike must match the key item purchase target",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_purchase_statistics(catalog: &HeroBuildCatalog, required: bool) -> Result<()> {

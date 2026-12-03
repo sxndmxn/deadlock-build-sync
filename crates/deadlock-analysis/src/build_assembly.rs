@@ -6,6 +6,10 @@ use crate::item_effects::{
     ALL_HEROES, EXPENSIVE_TIER, EffectTable, HeroLandmarkEffects, ItemCatalog,
 };
 use crate::landmarks::PHASES;
+
+mod purchase_order;
+#[cfg(test)]
+mod tests;
 /// The smallest share of hero players who own an item at a phase before CORE can use it.
 const MINIMUM_ADOPTION: f64 = 0.03;
 /// One effect step of this size equals a factor of e in adoption in the item score.
@@ -13,6 +17,7 @@ const EFFECT_SCALE: f64 = 0.025;
 /// The effect scale of the key item value. E14 tested only the CORE item score.
 const KEY_ITEM_EFFECT_SCALE: f64 = 0.1;
 const MAXIMUM_OWNED: usize = 12;
+const LANE_ITEM_LIMIT: usize = 9;
 const SITUATIONAL_MINIMUM_EFFECT: f64 = 0.02;
 const SITUATIONAL_ITEMS_PER_TIER: usize = 6;
 
@@ -143,7 +148,6 @@ pub fn assemble_build_with_scoring(
 ) -> Option<AssembledBuild> {
     let mut owned = BTreeSet::new();
     let mut added = Vec::new();
-    let mut phase_sets = BTreeMap::new();
     for phase in PHASES {
         let Some(effects) = table.get(&(hero_id, phase)) else {
             continue;
@@ -156,54 +160,15 @@ pub fn assemble_build_with_scoring(
             &mut added,
             (hero_id, phase),
         );
-        phase_sets.insert(phase, owned.clone());
     }
     if added.is_empty() {
         return None;
     }
-    let mut core = added
-        .iter()
-        .filter_map(|(phase, item)| describe_item(hero_id, *item, *phase, table, catalog, medians))
-        .collect::<Vec<_>>();
-    let buy_time = |item: &BuildItem| {
-        medians
-            .get(&(hero_id, item.item_id))
-            .map_or(f64::MAX, |median| median.buy_time_s)
-    };
-    core.sort_by(|first, second| {
-        let key = |item: &BuildItem| {
-            (
-                item.phase_s,
-                item.median_net_worth == 0,
-                item.median_net_worth,
-                item.tier,
-                item.cost,
-            )
-        };
-        key(first)
-            .cmp(&key(second))
-            .then_with(|| buy_time(first).total_cmp(&buy_time(second)))
-    });
-    // Choose the earliest purchase whose selected components are already in the order.
-    let mut ordered = Vec::with_capacity(core.len());
-    while !core.is_empty() {
-        let index = core.iter().position(|item| {
-            !core
-                .iter()
-                .any(|other| catalog.components[&item.item_id].contains(&other.item_id))
-        })?;
-        ordered.push(core.remove(index));
-    }
-    let core = if has_legal_order(&ordered, catalog) {
-        ordered
-    } else {
-        added
-            .iter()
-            .filter_map(|(phase, item)| {
-                describe_item(hero_id, *item, *phase, table, catalog, medians)
-            })
-            .collect()
-    };
+    let candidates = added
+        .into_iter()
+        .filter_map(|(phase, item)| describe_item(hero_id, item, phase, table, catalog, medians));
+    let (core, phase_sets) =
+        purchase_order::plan_purchases(hero_id, candidates, table, catalog, medians);
     let key_item_id = select_key_item(&core, table, catalog)?;
     let situational = select_situational(hero_id, &core, table, catalog, medians);
     Some(AssembledBuild {
@@ -214,19 +179,12 @@ pub fn assemble_build_with_scoring(
     })
 }
 
-fn has_legal_order(core: &[BuildItem], catalog: &ItemCatalog) -> bool {
-    let mut owned = BTreeSet::new();
-    core.iter().all(|item| {
-        for component in &catalog.components[&item.item_id] {
-            owned.remove(component);
-        }
-        owned.insert(item.item_id);
-        is_legal_inventory(&owned, item.phase_s, catalog)
-    })
-}
-
 fn is_legal_inventory(owned: &BTreeSet<u64>, phase: u32, catalog: &ItemCatalog) -> bool {
-    let cap = if phase == PHASES[0] { 9 } else { MAXIMUM_OWNED };
+    let cap = if phase == PHASES[0] {
+        LANE_ITEM_LIMIT
+    } else {
+        MAXIMUM_OWNED
+    };
     owned.len() <= cap
         && owned
             .iter()
@@ -316,6 +274,7 @@ pub fn describe_item(
         statistics: None,
         effect: effects.effects[column],
         median_net_worth: median.map_or(0, |median| median.net_worth),
+        target_net_worth: None,
         soul_window: median.map_or([0, 0], |median| median.soul_window),
         imbue_target: None,
     })

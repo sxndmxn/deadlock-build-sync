@@ -77,7 +77,7 @@ fn test_item_scoring(
                 *hero_id,
                 effects,
                 study.catalog(),
-                study.medians(),
+                study.development_medians(),
                 scoring,
             )?;
             adoptions.extend(build.core.iter().map(|item| item.adoption));
@@ -139,6 +139,7 @@ pub fn compare_variant_agreement(
         development_effects: study.development_effects()?,
         catalog,
         medians: study.medians(),
+        development_medians: study.development_medians(),
         selection,
     };
     let mut samples = Vec::new();
@@ -264,7 +265,13 @@ fn build_scoring_samples(
         .collect::<BTreeSet<_>>();
     for hero_id in hero_ids {
         let assemble = |scoring| {
-            assemble_build_with_scoring(hero_id, effects, catalog, study.medians(), scoring)
+            assemble_build_with_scoring(
+                hero_id,
+                effects,
+                catalog,
+                study.development_medians(),
+                scoring,
+            )
         };
         let (Some(base_build), Some(alternative_build)) = (assemble(base), assemble(alternative))
         else {
@@ -379,7 +386,8 @@ pub fn measure_label_halves(
         .collect::<BTreeSet<_>>();
     let mut results = Vec::new();
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         let (even, odd): (Vec<_>, Vec<_>) = test
@@ -426,8 +434,14 @@ pub fn compare_scoring_by_landmark(
         let builds = hero_ids
             .iter()
             .filter_map(|hero_id| {
-                assemble_build_with_scoring(*hero_id, effects, catalog, study.medians(), *scoring)
-                    .map(|build| (*hero_id, build.phase_sets))
+                assemble_build_with_scoring(
+                    *hero_id,
+                    effects,
+                    catalog,
+                    study.development_medians(),
+                    *scoring,
+                )
+                .map(|build| (*hero_id, build.phase_sets))
             })
             .collect::<Vec<_>>();
         for landmark_s in EVALUATION_LANDMARKS {
@@ -512,7 +526,7 @@ pub fn compare_training_fractions(
         let builds = test_by_hero
             .iter()
             .filter_map(|(hero_id, states)| {
-                assemble_build(*hero_id, &effects, catalog, study.medians())
+                assemble_build(*hero_id, &effects, catalog, study.development_medians())
                     .map(|build| (states.clone(), build.phase_sets))
             })
             .collect::<Vec<_>>();
@@ -548,7 +562,8 @@ pub fn compare_situational_signal(
     let mut samples = Vec::new();
     let mut heroes = 0;
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         let situational = build
@@ -633,10 +648,16 @@ pub fn measure_build_stability(
                 hero_id,
                 &earlier_effects,
                 catalog,
-                study.medians(),
+                study.development_medians(),
                 scoring,
             ),
-            assemble_build_with_scoring(hero_id, &later_effects, catalog, study.medians(), scoring),
+            assemble_build_with_scoring(
+                hero_id,
+                &later_effects,
+                catalog,
+                study.development_medians(),
+                scoring,
+            ),
         ) else {
             continue;
         };
@@ -683,7 +704,8 @@ pub fn measure_label_placebo(
         .collect::<BTreeSet<_>>();
     let mut z_values = Vec::new();
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         let samples = test
@@ -738,7 +760,8 @@ pub fn compare_key_item_signal(
     let mut samples = Vec::new();
     let mut heroes = 0;
     for hero_id in hero_ids {
-        let Some(build) = assemble_build(hero_id, effects, catalog, study.medians()) else {
+        let Some(build) = assemble_build(hero_id, effects, catalog, study.development_medians())
+        else {
             continue;
         };
         heroes += 1;
@@ -802,6 +825,7 @@ pub fn compare_variant_contrasts(
         development_effects: study.development_effects()?,
         catalog,
         medians: study.medians(),
+        development_medians: study.development_medians(),
         selection,
     };
     let mut contrasts = Vec::new();

@@ -229,6 +229,7 @@ fn assemble_hero_builds(
         development_effects,
         catalog,
         medians,
+        development_medians: study.development_medians(),
         selection,
     };
     let mut builds = assemble_all_heroes(heroes, states, &context)?;
@@ -433,7 +434,8 @@ fn create_hero_build(
             .core
             .iter()
             .find(|item| item.item_id == build.key_item_id)
-            .map_or(0, |item| item.median_net_worth),
+            .and_then(|item| item.target_net_worth)
+            .unwrap_or(0),
         title: String::new(),
         tag_ids: [0; 3],
         key_ability_name: None,

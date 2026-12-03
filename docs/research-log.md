@@ -1306,3 +1306,39 @@ Their means were 0.25 and 0.20. Their standard deviations were 1.07 and 1.05.
 
 **Decision.** Apply the inventory limits, purchase timing, and statistical controls.
 These samples establish coverage and exercise the selection rules. They do not establish a win rate improvement.
+
+## E44. CORE purchase windows on two patches
+
+**Hypothesis.** A left-to-right purchase plan can keep every CORE purchase within its observed net worth window.
+
+**Method.** Generate both versions from the same matches for each patch. Use Ritualist I through Eternus V.
+For each purchase, add its cost and credit its owned components once.
+Carry forward the larger of the previous net worth, total spending, and the lower window limit.
+Count a late purchase when that minimum exceeds the upper limit.
+For the revised builds, also check the displayed targets, component order, inventory size, and active item count.
+
+**Result.** Both versions covered all 42 heroes on both patches.
+
+| Cohort start (UTC) | Ranked matches | Method | Builds | CORE purchases | Late purchases |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 2026-11-28 | 4,998 | Phase order | 65 | 858 | 223 |
+| 2026-11-28 | 4,998 | Purchase windows | 64 | 812 | 0 |
+| 2026-11-30 | 25,534 | Phase order | 78 | 1,020 | 278 |
+| 2026-11-30 | 25,534 | Purchase windows | 74 | 915 | 0 |
+
+All 1,727 revised targets covered the cumulative purchase cost and fell within the measured window.
+The revised McGinnis main build starts with Monster Rounds at 1,891 net worth.
+Enchanter's Emblem follows at 7,203. Mystic Slow and Enduring Speed precede Escalating Exposure.
+
+**Verification.** The McGinnis test first failed because Emblem preceded Monster Rounds.
+The cost test first failed because two purchases required 6,400 souls before a 4,200 limit.
+The display test first failed because rounding changed a measured window of 1,748–2,320 to 2k–3k.
+All three tests passed after correction.
+
+```bash
+cargo test --locked -p deadlock-analysis --lib build_assembly::tests
+cargo test --locked -p deadlock-guides --lib show_measured_window_endpoints
+bash scripts/check_repository.sh
+```
+
+**Decision.** Use the affordable purchase sequence for MAIN CORE and for the phase inventories in the held-out test.
