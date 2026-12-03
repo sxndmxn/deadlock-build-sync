@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use deadlock_data::{Result, count_as_f64};
 
-use crate::build_assembly::PHASES;
 use crate::counter_items::{CONDITION_SCALE, mean_enemy_spirit_share};
 use crate::item_effects::{
     COVARIATES, EffectPenalties, ItemCatalog, LandmarkState, build_feature_row,
     estimate_item_effects, fit_landmark_models, standardized_rank,
 };
+use crate::landmarks::PHASES;
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::ridge_logistic::{FeatureRow, logistic};
 use crate::run_study::RunStudy;

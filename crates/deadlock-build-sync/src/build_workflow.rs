@@ -2,8 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use deadlock_analysis::{RefreshRequest, extract_run, produce_hero_builds};
-use deadlock_data::{Error, Result, atomic_write, fingerprint, state_directory, trace_operation};
-use deadlock_guides::{BuildRules, HeroBuild, HeroBuildCatalog, build_hero_presentation};
+use deadlock_data::{
+    Error, Result, atomic_write, fingerprint, home_directory, state_directory, trace_operation,
+};
+use deadlock_guides::{
+    BuildRules, HeroBuild, HeroBuildCatalog, build_hero_presentation, render_build_markdown,
+};
 use deadlock_input::{ApiOptions, DeadlockApi};
 use deadlock_steam::{
     BuildIdentity, BuildSnapshot, CacheLocation, CacheUpdateRequest, InstallResult, LinuxProcesses,
@@ -13,8 +17,6 @@ use deadlock_steam::{
 use serde_json::json;
 
 use crate::artifact_transaction::{ArtifactTransaction, CATALOG_FILE};
-use crate::build_markdown::render_build_markdown;
-use crate::cli_paths::home_directory;
 
 /// One request to generate builds: the match extraction, the selection rules, and the output.
 #[derive(Clone, Debug)]

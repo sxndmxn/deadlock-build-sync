@@ -68,6 +68,7 @@ It makes private builds for every active hero from public ranked match data.
 Distinct build variants for the same hero are permitted. Reject duplicate hero and variant identities.
 The player buys MAIN CORE items from left to right. VS WEAPON, VS SPIRIT, and VS SUSTAIN hold tested counter items. TIER 1 to TIER 4 hold situational items.
 Each build states a short idea of what to play around and the confidence of its evidence.
+Each additional build is tested against the main build. A build that tests worse is removed, and the BEST build of each hero with several builds has a `BEST` title.
 It installs the builds under Steam's **My Builds**.
 [docs/build-method.md](docs/build-method.md) describes the build method.
 The main command is:
@@ -135,6 +136,7 @@ It must not damage or discard user-owned Steam data.
   Fixture validation does not certify live builds.
 - Do not add unit tests until the user requests them.
   Verify correctness and safety changes with isolated executable checks and existing reference fixtures.
+  Link the owning crate in executable checks. Use the standard Rust module layout.
 - Run formatting, strict Clippy, Arch-lint, Rust code analysis, SQLFluff, documentation, dependency, and default-build checks before delivery.
   Run `bash scripts/check_repository.sh` with the tools documented in [CONTRIBUTING.md](CONTRIBUTING.md).
   CI runs the same script with `--release`.

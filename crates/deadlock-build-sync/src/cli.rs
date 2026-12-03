@@ -1,10 +1,9 @@
-use deadlock_data::{Result, TraceSession, state_directory, trace_operation};
+use deadlock_data::{Result, TraceSession, render_trace_summary, state_directory, trace_operation};
 
 use crate::cli_arguments::{Cli, Command, TraceMode};
 use crate::cli_commands::{run_build, run_install, run_restore, run_status, run_sync};
 use crate::cli_output::print_text;
 use crate::cli_paths::absolute_path;
-use crate::trace_summary::render_trace_summary;
 
 /// # Errors
 /// Returns an error when command inputs, generation, validation, storage, or trace configuration fails.

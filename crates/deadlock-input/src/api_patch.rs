@@ -4,6 +4,8 @@ use serde_json::{Map, Value};
 
 use crate::api_session::{ApiSession, object_rows};
 
+pub const PATCH_FEED_PATH: &str = "/v2/patches";
+
 /// Returns true when the title or text of a feed post contains the word "update".
 ///
 /// Game updates use this word, for example "Minor Update" and "City Never Sleeps".
@@ -19,7 +21,7 @@ fn is_game_update(row: &Value) -> bool {
 }
 
 pub fn current_patch(session: &ApiSession) -> Result<Patch> {
-    let response = session.get("/v2/patches", Map::new())?;
+    let response = session.get(PATCH_FEED_PATH, Map::new())?;
     parse_patch_feed(&response, None)
 }
 

@@ -1,10 +1,8 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use deadlock_data::{Error, Result, sha256};
 use deadlock_guides::{HeroBuildCatalog, ImbueTarget, build_hero_presentation};
 use deadlock_steam::{encode_hero_build, wrap_hero_build};
-use prost::Message as _;
-
-#[path = "../../../deadlock-steam/src/protobuf_schema.rs"]
-mod protobuf_schema;
 
 pub fn check_imbue_encoding() -> Result<()> {
     let catalog: HeroBuildCatalog = serde_json::from_str(include_str!(
@@ -28,20 +26,12 @@ pub fn check_imbue_encoding() -> Result<()> {
         build_hero_presentation(build, &catalog, &sha256(b"imbue fixture"), "Reference")?;
     let bytes = encode_hero_build(&presentation, 1, 7, 1)?;
     let wrapped = wrap_hero_build(bytes)?;
-    let envelope = protobuf_schema::Envelope::decode(wrapped.as_slice())
-        .map_err(|error| Error::new(format!("Cannot decode the imbue envelope: {error}")))?;
-    let decoded = protobuf_schema::HeroBuild::decode(envelope.build.as_slice())
-        .map_err(|error| Error::new(format!("Cannot decode the imbue reference: {error}")))?;
-    let targets = decoded
-        .details
-        .categories
-        .iter()
-        .flat_map(|category| &category.items)
-        .map(|item| (item.item_id, item.imbue_target_ability_id))
-        .collect::<Vec<_>>();
-    if targets != [(10, Some(101)), (16, None), (17, Some(102))] {
+    let reference = STANDARD
+        .decode(include_str!("../../../../tests/fixtures/imbue-steam-build.pb.b64").trim())
+        .map_err(|error| Error::new(format!("Cannot decode the Steam build reference: {error}")))?;
+    if wrapped != reference {
         return Err(Error::new(
-            "Steam encoding lost or changed a native imbue target",
+            "Steam encoding differs from the native imbue reference",
         ));
     }
     check_invalid_catalogs(&catalog)

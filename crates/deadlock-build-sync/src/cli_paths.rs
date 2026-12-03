@@ -1,17 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use deadlock_data::{Error, Result, state_directory};
+use deadlock_data::{Result, home_directory, state_directory};
 use deadlock_steam::{CacheLocation, CacheSearch, discover_cache};
 
 use crate::cli_arguments::LocationArguments;
-
-pub fn home_directory() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| Error::new("Cannot determine the user home directory"))
-}
 
 pub fn absolute_path(path: &Path) -> Result<PathBuf> {
     let expanded = if path == Path::new("~") {

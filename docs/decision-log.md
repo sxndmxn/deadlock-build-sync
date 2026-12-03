@@ -128,3 +128,53 @@ Not done, with the reason:
 - `layout_checks` has no sizes for 3, 7 to 9, 11, or more than 14 items. The sizes come from the game and cannot be invented.
 - The `#[path]` includes in `check_imbues`, `check_item_statistics`, `check_variants`, `imbue_checks`, and `artifact_checks` compile private modules. They stay until the checks move behind public interfaces.
 - The examples `compare_key_item_signal`, `compare_situational_signal`, and `compare_variant_agreement` differ only by the function they call.
+
+## Define the match snapshot times in analysis
+
+Assembly, evaluation, and research use different subsets of the same match snapshot times. One Rust module defines the times and checks the subset relations at compile time.
+
+The alternative was to retain the independent SQL list and check it at run time. A bound SQL parameter lets the Rust policy set the query times directly. The query remains in the build SQL, so its change keeps existing extraction fingerprints valid.
+
+## Share the default model estimates
+
+Production needed the same default development and all-match fits already available from `RunStudy`. Production supplies its existing inputs after it closes DuckDB. This shares the two fits and avoids a second database connection.
+
+Research keeps its separate model calls for experimental settings and subsets. The default development fit uses the same fold membership and input order in both workflows.
+
+## Keep build rendering in guides
+
+Markdown and Steam display related build evidence in different formats. Their shared text rules now stay inside guides. The CLI consumes one complete Markdown document per build and keeps file layout and directory replacement.
+
+## Separate API requests from source storage
+
+Input owns endpoint names, parameters, and HTTP timing. Analysis owns the exact payloads it stores, its asset filters, and its source fingerprints. The source request capability preserves the longer timeout and retry limit used during capture.
+
+The original checkout already has a typed JSON reader in progress. Integrate that change before migrating other typed file readers. Keep run, catalog, recorded-input, and backup validation with their respective owners.
+
+## Link executable checks to their owning crate
+
+The analysis reference feature exposes three isolated checks without exporting database or model internals. The normal build excludes those entry points. The artifact fixture reaches the public writer and CLI. The Steam fixture compares reviewed wire bytes.
+
+Cargo examples use the standard module layout. Arch-lint rejects the path attribute because it can compile another crate's source under different settings.
+
+## Share configuration for verification tools
+
+The repository gate owns the tool version table and the install command. CI installs from this table. Local setup uses the same command.
+
+The Rust version comes from the pinned toolchain file. The dependency policy retains the existing compatibility for local file and JSON utilities.
+
+## Remove catalog dependencies on guide presentation and selection
+
+Path identity belongs to the catalog. Focus support needs build state and the shared ability order rule. Panel names belong to presentation. Apply these rules at their owners to remove the guide cycles.
+
+Arch-lint permits the catalog to import the ability order module. Other internal modules can consume the catalog without a dependency in the opposite direction.
+
+## Give shared paths and trace format one owner
+
+State fallback and Steam discovery validate the same home path. Data owns that check. The state workflow keeps its own error context.
+
+The trace reader uses the writer's file name, event names, and size limit. The CLI calls the complete trace operation and writes its output.
+
+## Share the recorded source file names
+
+The snapshot writer, fingerprint check, and production readers use the same names. Refresh and production read the patch through one function. The file contents, names, and patch cutoff remain compatible.
