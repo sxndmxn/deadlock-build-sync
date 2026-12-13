@@ -5,9 +5,7 @@ use deadlock_analysis::{RefreshRequest, extract_run, produce_hero_builds};
 use deadlock_data::{
     Error, Result, atomic_write, fingerprint, home_directory, state_directory, trace_operation,
 };
-use deadlock_guides::{
-    BuildRules, HeroBuild, HeroBuildCatalog, build_hero_presentation, render_build_markdown,
-};
+use deadlock_guides::{BuildRules, HeroBuild, HeroBuildCatalog, build_hero_presentation};
 use deadlock_input::{ApiOptions, DeadlockApi};
 use deadlock_steam::{
     BuildIdentity, BuildSnapshot, CacheLocation, CacheUpdateRequest, InstallResult, LinuxProcesses,
@@ -16,7 +14,7 @@ use deadlock_steam::{
 };
 use serde_json::json;
 
-use crate::artifact_transaction::{ArtifactTransaction, CATALOG_FILE};
+use crate::artifact_transaction::{ArtifactTransaction, CATALOG_FILE, build_documents};
 
 /// One request to generate builds: the match extraction, the selection rules, and the output.
 #[derive(Clone, Debug)]
@@ -73,38 +71,21 @@ pub fn write_build_artifacts(directory: &Path, catalog: &HeroBuildCatalog) -> Re
     catalog.write(&staged.join(CATALOG_FILE))?;
     let builds = staged.join("builds");
     std::fs::create_dir(&builds)?;
-    let mut documents = BTreeMap::<String, (u64, String)>::new();
-    for build in &catalog.heroes {
-        let (hero_id, text) = documents
-            .entry(markdown_name(&build.hero_name))
-            .or_insert_with(|| (build.hero_id, String::new()));
-        if *hero_id != build.hero_id {
-            return Err(Error::new(
-                "Different heroes have the same Markdown file name",
-            ));
-        }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&render_build_markdown(build, catalog)?);
+    let mut hashes = BTreeMap::new();
+    hashes.insert(
+        CATALOG_FILE.to_owned(),
+        deadlock_data::sha256(&std::fs::read(staged.join(CATALOG_FILE))?),
+    );
+    for (name, (_, text)) in build_documents(catalog, false)? {
+        let path = format!("builds/{name}.md");
+        atomic_write(&staged.join(&path), text.as_bytes())?;
+        hashes.insert(path, deadlock_data::sha256(text.as_bytes()));
     }
-    for (name, (_, text)) in documents {
-        atomic_write(&builds.join(format!("{name}.md")), text.as_bytes())?;
-    }
+    deadlock_data::atomic_write_json(
+        &staged.join(crate::artifact_transaction::MANIFEST),
+        &json!(hashes),
+    )?;
     transaction.commit()
-}
-
-fn markdown_name(hero_name: &str) -> String {
-    hero_name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect()
 }
 
 /// Returns why the catalog is stale, or `None` when it matches the current patch and client.
@@ -140,6 +121,10 @@ fn check_catalog(
         != expected
     {
         return Ok(Err("Hero catalog differs from the active hero list".into()));
+    }
+    let assets = api.item_assets()?;
+    if let Err(error) = deadlock_analysis::validate_catalog_assets(catalog, &assets) {
+        return Ok(Err(error.to_string()));
     }
     Ok(Ok(expected))
 }
@@ -179,6 +164,7 @@ pub fn resolve_persona(location: &CacheLocation, configured: Option<&str>) -> Re
 /// # Errors
 /// Returns an error when the catalog is malformed or stale, or the guarded installation fails.
 pub fn install_catalog(
+    directory: &Path,
     location: &CacheLocation,
     catalog: &HeroBuildCatalog,
     persona: &str,
@@ -193,6 +179,7 @@ pub fn install_catalog(
         .iter()
         .map(|build| create_managed_build(build, catalog, &snapshot, persona))
         .collect::<Result<Vec<_>>>()?;
+    let _publication = ArtifactTransaction::lock_catalog(directory, catalog)?;
     let original = read_cache(&location.cache_path)?;
     let update = trace_operation("steam.prepare_update", Some("prepare_steam_update"), || {
         prepare_cache_update(

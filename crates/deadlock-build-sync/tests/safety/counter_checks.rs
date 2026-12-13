@@ -22,6 +22,7 @@ fn create_counter_catalog() -> Result<HeroBuildCatalog> {
         "../../../../tests/fixtures/imbue-catalog.json"
     ))?;
     catalog.schema_version = HERO_BUILD_SCHEMA_VERSION;
+    catalog.cohort.player_matches = 1200;
     catalog.method = HERO_BUILD_METHOD.into();
     catalog.rules = Some(BuildRules::default());
     let build = &mut catalog.heroes[0];

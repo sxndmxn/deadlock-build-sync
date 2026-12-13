@@ -5,6 +5,7 @@ mod api_inputs;
 mod build_assembly;
 mod build_evaluation;
 mod build_variants;
+mod catalog_assets;
 mod counter_items;
 mod experiments;
 
@@ -26,6 +27,7 @@ mod run_study;
 mod sources;
 mod sql_resources;
 
+pub use catalog_assets::validate_catalog_assets;
 pub use experiments::{
     EffectModel, EnemyHeroResult, EnemyHeroStudy, EnemyHeroTest, Interaction,
     compare_effect_models, compare_item_scoring, compare_key_item_signal,

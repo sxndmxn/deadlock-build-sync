@@ -34,8 +34,13 @@ It adds counter evidence to the catalog and counter panels to each build.
 Each additional build has a stable `variant_id` with lowercase letters, digits, or hyphens.
 The identifier has 1 to 80 characters. It does not depend on the title or catalog order.
 Steam uses the hero ID and variant identifier to update each build separately.
-Validation rejects duplicate hero and build path pairs.
+Validation requires exactly one main build for each active hero.
+It rejects duplicate identities and reserves the identifier `main`.
 The hero's Markdown file contains all its catalog builds.
+
+Catalog schema 13 uses method `purchase-windows-v2`.
+Each available comparison records the distinct match counts in `main_contrast.support.main_matches` and `main_contrast.support.variant_matches`.
+Older catalogs remain readable. A comparison without these counts cannot select the BEST build.
 
 Catalog schema 12 uses method `purchase-windows-v1`. CORE items with measured windows include a `target_net_worth` in souls.
 Schema 11 used method `inventory-effects-v1`. It introduced generic builds and permitted zero buyers on those builds.
@@ -56,6 +61,16 @@ The main build keeps its existing identity. Additional builds use `item-ITEM_ID`
 The analysis extracts ranked matches from the public Deadlock data lake.
 The default rank range is Ritualist I to Eternus V.
 The default time range starts at the current patch.
+Capture and resume apply the same lower bound at the rank reset.
+The extractor retains revision keys for excluded players. A newer excluded revision supersedes an earlier eligible record.
+It combines identical snapshot values and rejects conflicting net worth values for the same player and time.
+A hero with purchases but no spirit items contributes zero to the team mean spirit share.
+The shop must contain 1 to 1,024 items with unique positive IDs and positive integer prices.
+The total cost must fit in an unsigned 32-bit integer.
+A valid match contains two teams of six players each.
+The match result must agree with each player outcome. All winners must belong to one team.
+The analysis reports the rejected match count.
+The enemy inventory includes all six players before the analysis excludes calibration players from the model.
 
 For each player, the analysis records the game state at five fixed times. These times are 9, 15, 20, 25, and 30 minutes.
 The snapshots at these times are exact, so the analysis does not interpolate.
@@ -78,10 +93,16 @@ It estimates an ownership effect and a net worth interaction for each item.
 It includes the 32 most frequent item pairs with at least 100 observations at the phase.
 Slot investment bonuses and hero level thresholds come from the recorded game assets.
 Items with a supported imbue target use observed upgrade times for that ability.
+Ability selection and upgrade timing use the same checks on match, win and loss counts.
+The split-sample experiment derives imbues separately for each half. It excludes API timing data that combines both halves.
 The model also measures how high-tier ownership varies with hero level. Ability inputs for fitting end at the development cutoff.
 
 An effect compares players who own the item with players at the same time, wealth, team lead, and rank who spent the same souls on other items.
 A positive effect means that the item wins more than the typical other use of those souls.
+
+Regression fits share a 512 MiB budget for dense matrices.
+A fit waits for memory when other fits hold the required capacity.
+A single fit that exceeds the limit stops the run.
 
 The analysis fits two levels of models:
 
@@ -163,9 +184,16 @@ The two runs are one patch. E37 required a second patch, and the owner asked for
 Selection maximizes that cost difference multiplied by the square root of the distinct owner count.
 The selector repeats this comparison against the main build and each selected additional build.
 
-Production rebuilds the selected item strategies with all source folds and checks separation again.
-Each additional build gets its own held-out evaluation from its development purchase sets.
-Ability order selection uses matches that include the variant's key item.
+The selector fixes the candidate list from development matches.
+The model evaluates and pools all selected candidates before the production fit.
+Production uses all folds to rebuild these candidates and checks both separation rules again.
+A cost threshold of zero leaves the item count requirement in effect.
+The analysis keeps the evaluation with its hero ID and key item ID. It adds no replacement candidates.
+Ability requests start at the later of the cohort start and patch start.
+Development requests end at the development cutoff. Other requests end at the cohort cutoff.
+Variant requests require the key item.
+The analysis checks ability ownership against signature and ultimate assets for the selected client version.
+The installer checks these assets again.
 Insufficient ability evidence leaves the order unset.
 
 ## Test against the main build
@@ -176,7 +204,17 @@ Thus, each additional build also gets a contrast test against the main build of 
 At each test state, the items of the two latest phase sets are shared, main-only, or variant-only.
 The model uses the owned cost share of each part, with the covariates and the landmark terms of the build test.
 The contrast is the log-odds change when the player owns the variant-only items instead of the main-only items.
-The standard error treats each match as one cluster. A test with fewer than 200 states gives no contrast.
+The standard error treats each match as one cluster.
+A comparison requires at least 200 states and 20 distinct matches on each side.
+The sign of the mean ownership difference assigns each match to one side. Ties count for neither side.
+The contrast must vary independently of the other model inputs before regularization.
+The analysis centers the columns within each group and normalizes them before it checks independence.
+The catalog limits contrast observations to the available evaluation states in both builds.
+The coefficient and standard error must be finite. The standard error must be positive.
+
+When a comparison fails these checks, the guide shows `Comparison unavailable`.
+The variant remains eligible for installation. Its comparison cannot select or remove a build.
+An agreement estimate without independent variation has `limited` confidence.
 
 | Contrast z | Result |
 | --- | --- |
@@ -328,9 +366,12 @@ Shared match identifiers account for correlated estimates in the variance calcul
 The size of the move depends on the variance between builds beyond their noise. A build keeps more of its own result when that variance is large or its own error is small.
 The catalog keeps the result of the build alone, and the Markdown file shows both values. See [Research log](research-log.md), entry E17.
 
-The description states the label estimate as an approximate win rate difference in the line `WIN RATE VS NO CORE`: the coefficient multiplied by 25 gives percentage points.
-The slope of the logistic curve is at most one quarter, at a win probability of one half, and the mean win probability of all players is one half.
-The value compares full agreement with no agreement at equal net worth, team lead, and rank. It is an association, not a cause, and not the win rate of the players who follow the build.
+The model compares full agreement with no agreement at equal net worth, team lead and rank.
+The guide uses a 50% baseline to convert the coefficient `b` to a difference in percentage points.
+The conversion is `50 × tanh(b / 2)`. It ranges from −50 to +50 points.
+The model uses the same conversion for a variant comparison.
+The estimate describes an association. It cannot establish causation.
+The guide identifies an unavailable estimate separately from a fitted zero.
 
 The installed build uses all folds.
 
@@ -383,3 +424,11 @@ The selection thresholds are engineering rules. They do not prove an optimal num
 The BEST mark compares the builds of one hero on held-out matches. A build without a clear difference can be as good as the BEST build.
 A held-out test with hero and landmark indicators found that variant agreement adds a small positive signal beyond main build agreement on seven runs.
 The signal is weak on each run. See [Research log](research-log.md), entries E11 and E30.
+
+## Research samples
+
+Training fraction and stability comparisons order complete matches by start time and then by match ID.
+Each sample determines its purchase medians, imbue counts, item pairs, and progression inputs.
+The API cannot separate upgrade times by sample.
+Both sides omit these times and use the recorded hero assets for level and investment thresholds.
+The experiment reports this omission on standard error.

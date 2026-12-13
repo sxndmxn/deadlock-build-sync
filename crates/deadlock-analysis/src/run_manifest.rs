@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::refresh_configuration::{CohortRecord, RunPaths};
 
-pub const MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub const MANIFEST_SCHEMA_VERSION: u32 = 3;
 
 /// The fingerprint of the extraction SQL that this executable runs.
 ///
@@ -18,6 +18,16 @@ pub const EXTRACTION_SQL_SHA256: &str = env!("DEADLOCK_EXTRACTION_SQL_SHA256");
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunManifest {
     pub schema_version: u32,
+    pub run_id: String,
+    pub api_origin: String,
+    pub database_sha256: Option<String>,
+    pub api_sha256: BTreeMap<String, String>,
+    pub method: String,
+    pub rules: Option<deadlock_guides::BuildRules>,
+    pub completed: bool,
+    pub ability_start: i64,
+    pub development_end: Option<i64>,
+
     pub cohort: CohortRecord,
     pub sources: SourceRecord,
     /// The extraction counts. A run without them did not complete its extraction.
@@ -52,14 +62,93 @@ impl RunManifest {
     /// # Errors
     /// Returns an error when the manifest is missing or malformed.
     pub fn read(paths: &RunPaths) -> Result<Self> {
-        serde_json::from_value(read_json(&paths.manifest())?)
-            .map_err(|error| Error::new(format!("Malformed run manifest: {error}")))
+        let mut document = read_json(&paths.manifest())?;
+        let invalid = || Error::new("Cannot verify this analysis run. Use a new --run-id");
+        let binding = document
+            .as_object_mut()
+            .and_then(|object| object.remove("input_sha256"))
+            .ok_or_else(invalid)?;
+        if binding != deadlock_data::fingerprint(&document)? {
+            return Err(invalid());
+        }
+        let manifest: Self = serde_json::from_value(document).map_err(|_| invalid())?;
+        if manifest.schema_version != MANIFEST_SCHEMA_VERSION
+            || paths.run.file_name().and_then(|name| name.to_str()) != Some(&manifest.run_id)
+            || manifest.extraction_sql_sha256.as_deref() != Some(EXTRACTION_SQL_SHA256)
+            || manifest.method != deadlock_guides::HERO_BUILD_METHOD
+            || manifest.extraction.is_none()
+            || paths.database().with_extension("duckdb.wal").try_exists()?
+            || manifest.database_sha256.as_ref()
+                != Some(&deadlock_data::file_sha256(&paths.database())?)
+        {
+            return Err(invalid());
+        }
+        crate::sources::validate_source_fingerprints(paths, &manifest.sources)?;
+        manifest.verify_api(paths)?;
+        Ok(manifest)
+    }
+
+    fn verify_api(&self, paths: &RunPaths) -> Result<()> {
+        for name in [
+            crate::api_inputs::API_INPUTS_FILE,
+            crate::api_inputs::DEVELOPMENT_INPUTS_FILE,
+        ] {
+            let path = paths.raw.join(name);
+            match self.api_sha256.get(name) {
+                None if !self.completed && !path.try_exists()? => (),
+                Some(hash) if path.is_file() && *hash == deadlock_data::file_sha256(&path)? => (),
+                _ => {
+                    return Err(Error::new(format!(
+                        "Cannot verify {name}. Use a new --run-id"
+                    )));
+                }
+            }
+        }
+        if (!self.api_sha256.is_empty() && self.rules.is_none())
+            || (self
+                .api_sha256
+                .contains_key(crate::api_inputs::DEVELOPMENT_INPUTS_FILE)
+                && self.development_end.is_none())
+            || self.ability_start < deadlock_data::parse_timestamp(&self.cohort.since)?
+            || self.ability_start > deadlock_data::parse_timestamp(&self.cohort.as_of)?
+        {
+            return Err(Error::new(
+                "Incomplete request identity. Use a new --run-id",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_requests(
+        &mut self,
+        origin: &str,
+        rules: deadlock_guides::BuildRules,
+        since: i64,
+    ) -> Result<()> {
+        if self.api_origin != origin
+            || self.rules.is_some_and(|saved| saved != rules)
+            || self.ability_start != since
+        {
+            return Err(Error::new("Request settings changed. Use a new --run-id"));
+        }
+        self.rules = Some(rules);
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint(&mut self, paths: &RunPaths, name: &str) -> Result<()> {
+        self.api_sha256.insert(
+            name.into(),
+            deadlock_data::file_sha256(&paths.raw.join(name))?,
+        );
+        self.write(paths)
     }
 
     /// # Errors
     /// Returns an error when the write fails.
     pub fn write(&self, paths: &RunPaths) -> Result<()> {
-        atomic_write_json(&paths.manifest(), &serde_json::to_value(self)?)
+        let mut document = serde_json::to_value(self)?;
+        document["input_sha256"] = deadlock_data::fingerprint(&document)?.into();
+        atomic_write_json(&paths.manifest(), &document)
     }
 
     /// # Errors

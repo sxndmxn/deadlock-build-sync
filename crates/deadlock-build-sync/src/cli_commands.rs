@@ -3,10 +3,10 @@ use std::path::Path;
 use deadlock_analysis::{ExtractionResources, RefreshRequest};
 use deadlock_data::{RankRange, Result, parse_timestamp, state_directory};
 use deadlock_guides::{BuildRules, HeroBuildCatalog};
-use deadlock_steam::{InstallResult, LinuxProcesses, require_deadlock_stopped, restore_latest};
+use deadlock_steam::{InstallResult, LinuxProcesses, require_deadlock_stopped, restore_backup};
 use serde_json::json;
 
-use crate::artifact_transaction::{ArtifactTransaction, CATALOG_FILE};
+use crate::artifact_transaction::{ArtifactTransaction, read_catalog};
 use crate::build_workflow::{
     BuildRequest, GeneratedBuilds, generate_builds, install_catalog, resolve_persona,
 };
@@ -25,7 +25,13 @@ pub fn run_sync(arguments: &SyncArguments, base_url: &str) -> Result<u8> {
     let generated = generate_builds(&request)?;
     report_generation(&generated);
     require_deadlock_stopped()?;
-    let result = install_catalog(&location, &generated.catalog, &persona, base_url)?;
+    let result = install_catalog(
+        &request.artifacts,
+        &location,
+        &generated.catalog,
+        &persona,
+        base_url,
+    )?;
     print_installation(&result, &request.artifacts, &generated.catalog)
 }
 
@@ -89,9 +95,9 @@ pub fn run_install(arguments: &InstallArguments, base_url: &str) -> Result<u8> {
     require_deadlock_stopped()?;
     let directory = artifact_directory(arguments.artifacts.as_deref())?;
     ArtifactTransaction::recover(&directory)?;
-    let catalog = HeroBuildCatalog::read(&directory.join(CATALOG_FILE))?;
+    let catalog = read_catalog(&directory)?;
     let persona = resolve_persona(&location, arguments.persona.as_deref())?;
-    let result = install_catalog(&location, &catalog, &persona, base_url)?;
+    let result = install_catalog(&directory, &location, &catalog, &persona, base_url)?;
     print_installation(&result, &directory, &catalog)
 }
 
@@ -135,7 +141,12 @@ pub fn run_status(arguments: &StatusArguments, base_url: &str) -> Result<u8> {
 
 pub fn run_restore(arguments: &RestoreArguments) -> Result<u8> {
     let location = crate::cli_paths::restore_location(&arguments.location)?;
-    let result = restore_latest(&location, &state_directory()?, &LinuxProcesses)?;
+    let result = restore_backup(
+        &location,
+        &state_directory()?,
+        &LinuxProcesses,
+        arguments.backup_id.as_deref(),
+    )?;
     print_json(
         &json!({"cache_path":result.cache_path,"source_backup":result.source_directory,"recovery_backup":result.recovery_backup_directory}),
     )?;

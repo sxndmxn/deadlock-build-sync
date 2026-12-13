@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use deadlock_data::{Result, count_as_f64};
+use deadlock_data::{Error, Result, count_as_f64};
 use deadlock_guides::{BuildContrast, BuildEvaluation, Confidence};
 
 use crate::build_assembly::{ItemScoring, assemble_build, assemble_build_with_scoring};
 use crate::build_evaluation::{
-    ContrastSample, evaluate_agreements, evaluate_build, evaluate_pooled_builds, fit_contrast,
-    measure_agreement, measure_contrast_samples,
+    ContrastSample, MINIMUM_OBSERVATIONS, evaluate_agreements, evaluate_build,
+    evaluate_pooled_builds, fit_contrast, has_independent_variation, measure_agreement,
+    measure_contrast_samples,
 };
 use crate::build_variants::VariantSelection;
 use crate::item_effects::{EffectTable, LandmarkState, covariate_features, estimate_item_effects};
@@ -135,10 +136,10 @@ pub fn compare_variant_agreement(
     let catalog = study.catalog();
     let test = study.test();
     let context = crate::hero_assembly::AssemblyContext {
-        effects: study.all_effects()?,
+        effects: study.development_effects()?,
         development_effects: study.development_effects()?,
         catalog,
-        medians: study.medians(),
+        medians: study.development_medians(),
         development_medians: study.development_medians(),
         selection,
     };
@@ -154,8 +155,8 @@ pub fn compare_variant_agreement(
             .iter()
             .filter(|s| s.hero_id == hero_id)
             .collect::<Vec<_>>();
-        let assembly = crate::hero_assembly::HeroAssembly::assemble(hero_id, &states, &context)?;
-        let Some(main) = assembly.development_main else {
+        let assembly = crate::hero_assembly::DevelopmentBuilds::select(hero_id, &states, &context)?;
+        let Some(main) = assembly.main else {
             continue;
         };
         let variants = assembly.variants;
@@ -171,9 +172,7 @@ pub fn compare_variant_agreement(
             let base = measure_agreement(state, &main.phase_sets, catalog);
             let alternative = variants
                 .iter()
-                .filter_map(|variant| {
-                    measure_agreement(state, &variant.development_build.phase_sets, catalog)
-                })
+                .filter_map(|variant| measure_agreement(state, &variant.build.phase_sets, catalog))
                 .max_by(f64::total_cmp);
             if let (Some(base), Some(alternative)) = (base, alternative) {
                 samples.push((state, base, alternative));
@@ -196,6 +195,14 @@ pub fn compare_scoring_pair(
     base: ItemScoring,
     alternative: ItemScoring,
 ) -> Result<AgreementPair> {
+    if base.effect_scale.partial_cmp(&alternative.effect_scale) == Some(std::cmp::Ordering::Equal)
+        && base.adoption_floor.partial_cmp(&alternative.adoption_floor)
+            == Some(std::cmp::Ordering::Equal)
+    {
+        return Err(Error::new(
+            "The comparison requires two different scoring rules",
+        ));
+    }
     let study = RunStudy::load(paths, resources)?;
     let (samples, heroes) = build_scoring_samples(&study, base, alternative)?;
     fit_agreement_pair(&samples, heroes)
@@ -342,6 +349,13 @@ fn fit_agreement_pair(samples: &[AgreementSample<'_>], heroes: usize) -> Result<
     let width =
         crate::item_effects::COVARIATES + 1 + EVALUATION_LANDMARKS.len() + hero_columns.len();
     let references = rows.iter().collect::<Vec<_>>();
+    if rows.len() < MINIMUM_OBSERVATIONS
+        || !has_independent_variation(&references, width, crate::item_effects::COVARIATES + 1)
+    {
+        return Err(Error::new(
+            "Comparison unavailable. The model requires 200 states and independent variation in the alternative agreement",
+        ));
+    }
     let fit = fit_ridge_logistic(&references, &vec![0.0; width], &vec![1.0; width])?;
     let interaction = |index| -> Result<CoefficientEstimate> {
         Ok(CoefficientEstimate {
@@ -489,12 +503,8 @@ pub fn compare_training_fractions(
     let study = RunStudy::load(paths, resources)?;
     let catalog = study.catalog();
     let (test, development) = study.folds();
-    let matches = development
-        .iter()
-        .map(|state| state.match_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let sample = crate::run_inputs::ResearchSample::open(paths, resources, &development)?;
+    let matches = &sample.matches;
     let mut test_by_hero = BTreeMap::<u64, Vec<&LandmarkState>>::new();
     for state in &test {
         test_by_hero.entry(state.hero_id).or_default().push(state);
@@ -512,21 +522,20 @@ pub fn compare_training_fractions(
                 break;
             }
         }
-        let last = matches
-            .get(kept.saturating_sub(1))
-            .copied()
-            .unwrap_or_default();
+        let ids = matches.iter().take(kept).copied().collect::<BTreeSet<_>>();
         let subset = development
             .iter()
             .copied()
-            .filter(|state| state.match_id <= last)
+            .filter(|state| ids.contains(&state.match_id))
             .collect::<Vec<_>>();
+        let (sample_catalog, medians) = sample.inputs(&subset, catalog)?;
+        let catalog = &sample_catalog;
         eprintln!("Testing fraction {fraction} with {kept} matches");
         let effects = estimate_item_effects(&subset, catalog, &PHASES)?;
         let builds = test_by_hero
             .iter()
             .filter_map(|(hero_id, states)| {
-                assemble_build(*hero_id, &effects, catalog, study.development_medians())
+                assemble_build(*hero_id, &effects, catalog, &medians)
                     .map(|build| (states.clone(), build.phase_sets))
             })
             .collect::<Vec<_>>();
@@ -605,7 +614,7 @@ pub struct BuildStability {
 
 /// Compares builds from the earlier and the later half of the development matches.
 ///
-/// The halves split the development matches at their median identifier. The overlap is the
+/// The halves split the development matches in chronological order. The overlap is the
 /// Jaccard index of the two CORE item sets. In cumulative mode, the second build uses all
 /// development matches, as a later sync of the same patch does.
 ///
@@ -620,23 +629,22 @@ pub fn measure_build_stability(
     let study = RunStudy::load(paths, resources)?;
     let catalog = study.catalog();
     let development = study.development();
-    let matches = development
+    let sample = crate::run_inputs::ResearchSample::open(paths, resources, &development)?;
+    let matches = &sample.matches;
+    let ids = matches
         .iter()
-        .map(|state| state.match_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let middle = matches.get(matches.len() / 2).copied().unwrap_or_default();
+        .take(matches.len() / 2)
+        .copied()
+        .collect::<BTreeSet<_>>();
     let (earlier, later): (Vec<_>, Vec<_>) = development
         .iter()
         .copied()
-        .partition(|state| state.match_id < middle);
-    let earlier_effects = estimate_item_effects(&earlier, catalog, &PHASES)?;
-    let later_effects = if cumulative {
-        estimate_item_effects(&development, catalog, &PHASES)?
-    } else {
-        estimate_item_effects(&later, catalog, &PHASES)?
-    };
+        .partition(|state| ids.contains(&state.match_id));
+    let later = if cumulative { &development } else { &later };
+    let (first_catalog, first_medians) = sample.inputs(&earlier, catalog)?;
+    let (second_catalog, second_medians) = sample.inputs(later, catalog)?;
+    let earlier_effects = estimate_item_effects(&earlier, &first_catalog, &PHASES)?;
+    let later_effects = estimate_item_effects(later, &second_catalog, &PHASES)?;
     let hero_ids = development
         .iter()
         .map(|state| state.hero_id)
@@ -647,15 +655,15 @@ pub fn measure_build_stability(
             assemble_build_with_scoring(
                 hero_id,
                 &earlier_effects,
-                catalog,
-                study.development_medians(),
+                &first_catalog,
+                &first_medians,
                 scoring,
             ),
             assemble_build_with_scoring(
                 hero_id,
                 &later_effects,
-                catalog,
-                study.development_medians(),
+                &second_catalog,
+                &second_medians,
                 scoring,
             ),
         ) else {
@@ -821,10 +829,10 @@ pub fn compare_variant_contrasts(
     let catalog = study.catalog();
     let test = study.test();
     let context = crate::hero_assembly::AssemblyContext {
-        effects: study.all_effects()?,
+        effects: study.development_effects()?,
         development_effects: study.development_effects()?,
         catalog,
-        medians: study.medians(),
+        medians: study.development_medians(),
         development_medians: study.development_medians(),
         selection,
     };
@@ -835,8 +843,8 @@ pub fn compare_variant_contrasts(
             .iter()
             .filter(|s| s.hero_id == hero_id)
             .collect::<Vec<_>>();
-        let assembly = crate::hero_assembly::HeroAssembly::assemble(hero_id, &states, &context)?;
-        let Some(main) = assembly.development_main else {
+        let assembly = crate::hero_assembly::DevelopmentBuilds::select(hero_id, &states, &context)?;
+        let Some(main) = assembly.main else {
             continue;
         };
         let variants = assembly.variants;
@@ -849,7 +857,7 @@ pub fn compare_variant_contrasts(
             let samples = measure_contrast_samples(
                 &hero_test,
                 &main.phase_sets,
-                &variant.development_build.phase_sets,
+                &variant.build.phase_sets,
                 catalog,
             );
             let half = |parity: u64| {
@@ -905,4 +913,57 @@ fn move_contrasts<'a>(samples: &[ContrastSample<'a>], seed: u64) -> Vec<Contrast
         }
     }
     moved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_evaluation::create_test_state;
+    use std::path::PathBuf;
+
+    #[test]
+    fn reject_equivalent_scoring_rules_before_loading_the_run() -> Result<()> {
+        let paths = RunPaths {
+            run: PathBuf::new(),
+            raw: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        let result = compare_scoring_pair(
+            &paths,
+            ExtractionResources::default(),
+            "1".parse()?,
+            "1.0:0".parse()?,
+        );
+        assert!(result.is_err_and(|error| error.to_string().contains("different scoring rules")));
+        Ok(())
+    }
+
+    #[test]
+    fn require_alternative_variation_beyond_the_base_and_controls() -> Result<()> {
+        let mut states = (0..200).map(create_test_state).collect::<Vec<_>>();
+        for state in &mut states {
+            state.hero_id = 1 + state.match_id % 2;
+            state.team_lead = f64::from(state.match_id % 4 < 2) / 600_001.0;
+        }
+        let samples = |alternative: fn(&LandmarkState, f64) -> f64| {
+            states
+                .iter()
+                .map(|state| {
+                    let base = f64::from(state.match_id < 100);
+                    (state, base, alternative(state, base))
+                })
+                .collect::<Vec<_>>()
+        };
+        let identical = samples(|_, base| base);
+        assert!(fit_agreement_pair(&identical, 2).is_err());
+        let dependent = samples(|state, base| {
+            let by_hero = 0.5_f64.mul_add(base, 0.25 * f64::from(state.hero_id == 2));
+            state.team_lead.mul_add(100_000.0, by_hero)
+        });
+        assert!(fit_agreement_pair(&dependent, 2).is_err());
+        let independent = samples(|state, _| f64::from(state.match_id % 8 < 4));
+        assert!(fit_agreement_pair(&independent[..199], 2).is_err());
+        assert_eq!(fit_agreement_pair(&independent, 2)?.observations, 200);
+        Ok(())
+    }
 }

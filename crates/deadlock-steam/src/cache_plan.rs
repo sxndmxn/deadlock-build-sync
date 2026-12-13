@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use deadlock_data::{Error, Result};
 use serde_json::{Value, json};
 
-use crate::build_metadata::parse_hero_build_metadata;
 use crate::cache_read::{
     FAVORITES, LAST_USED_BUILDS, SAVED_LAST_USED, SteamCache, UNPUBLISHED, validate_sections,
 };
@@ -86,7 +85,6 @@ pub fn prepare_cache_update(
         );
     }
     let targets = select_target_builds(unpublished, &scan, &desired)?;
-    validate_local_identifiers(unpublished, &targets, account_id)?;
     let used = used_local_ids(original, &targets, account_id)?;
     let mut available = (1..=LOCAL_ID_LIMIT).filter(|id| !used.contains(id));
     let mut build_ids = BTreeMap::new();
@@ -226,34 +224,9 @@ fn select_target_builds(
     Ok(targets)
 }
 
-/// A managed build must not share its local ID with another private build of the account.
-fn validate_local_identifiers(
-    values: &[Kv3Value],
-    targets: &TargetBuilds,
-    account_id: u32,
-) -> Result<()> {
-    let mut counts = BTreeMap::<u64, usize>::new();
-    for identifier in values
-        .iter()
-        .filter_map(|value| private_build_id(value, account_id))
-    {
-        *counts.entry(identifier).or_default() += 1;
-    }
-    if targets
-        .existing
-        .values()
-        .any(|(identifier, _)| counts.get(identifier).is_some_and(|count| *count > 1))
-    {
-        return Err(Error::new(
-            "A managed build shares its local build ID with another private build",
-        ));
-    }
-    Ok(())
-}
-
 /// Returns the local build ID of a private build value of the account.
 fn private_build_id(value: &Kv3Value, account_id: u32) -> Option<u64> {
-    parse_hero_build_metadata(value.blob().ok()?)
+    crate::build_metadata::parse_identity(value.blob().ok()?)
         .ok()?
         .private_build_id(account_id)
 }

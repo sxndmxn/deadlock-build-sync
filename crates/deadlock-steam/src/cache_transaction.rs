@@ -3,10 +3,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use deadlock_data::{Error, Result, sha256};
-use serde_json::json;
+use tempfile::NamedTempFile;
 
 use crate::binary_reader::MAX_BINARY_BYTES;
-use crate::cache_backup::create_backup;
+use crate::cache_backup::{
+    EXCHANGE_PREFIX, complete_exchange, create_backup, reconcile_backups, record_exchange,
+    record_outcome, require_utf8_path, verify_cache_digest,
+};
 use crate::cache_files::{read_limited, sync_directory};
 use crate::cache_location::CacheLocation;
 use crate::cache_plan::CacheUpdate;
@@ -40,31 +43,19 @@ pub fn install_cache_update(
         ));
     }
     let _lock = lock_cache(location, state_directory)?;
-    require_unchanged(&location.cache_path, &update.original_fingerprint)?;
+    verify_cache_digest(&location.cache_path, &update.original_fingerprint)?;
     let changed = update.original_bytes != update.replacement.bytes();
     let backup_directory = if changed {
-        let backup = create_backup(
+        let mut details = update.manifest.clone();
+        details["operation"] = "install".into();
+        details["replacement_sha256"] = sha256(update.replacement.bytes()).into();
+        let backup = create_backup(location, &update.original_bytes, state_directory, &details)?;
+        replace_cache(
             location,
-            &update.original_bytes,
-            state_directory,
-            &update.manifest,
-        )?;
-        let result = replace_cache(
-            location,
-            Some(&update.original_fingerprint),
+            Some((&update.original_fingerprint, &backup)),
             update.replacement.bytes(),
             processes,
-        );
-        if let Err(error) = result {
-            return Err(recover_installation(
-                location,
-                update,
-                state_directory,
-                processes,
-                &error,
-                &backup,
-            ));
-        }
+        )?;
         Some(backup)
     } else {
         None
@@ -79,51 +70,9 @@ pub fn install_cache_update(
     })
 }
 
-fn recover_installation(
-    location: &CacheLocation,
-    update: &CacheUpdate,
-    state_directory: &Path,
-    processes: &impl ProcessInspection,
-    failure: &Error,
-    backup: &Path,
-) -> Error {
-    let attempt = || -> Result<()> {
-        let current = read_limited(&location.cache_path, MAX_BINARY_BYTES)?;
-        if current == update.original_bytes {
-            return Ok(());
-        }
-        if current != update.replacement.bytes() {
-            return Err(Error::new(
-                "Steam cache changed after the failed installation",
-            ));
-        }
-        processes.require_stopped()?;
-        create_backup(
-            location,
-            &current,
-            state_directory,
-            &json!({"operation": "automatic_recovery"}),
-        )?;
-        replace_cache(
-            location,
-            Some(&sha256(&current)),
-            &update.original_bytes,
-            processes,
-        )
-    };
-    match attempt() {
-        Ok(()) => Error::new(format!(
-            "Cache installation failed. The original cache is intact. Cause: {failure}. Backup: {}",
-            backup.display()
-        )),
-        Err(recovery) => Error::new(format!(
-            "Cache installation failed: {failure}. Recovery failed: {recovery}. Backup: {}",
-            backup.display()
-        )),
-    }
-}
-
 pub fn lock_cache(location: &CacheLocation, state_directory: &Path) -> Result<File> {
+    require_utf8_path(&location.cache_path)?;
+    require_utf8_path(state_directory)?;
     let parent = state_directory.join("locks");
     fs::create_dir_all(&parent)?;
     let file = File::options()
@@ -134,54 +83,118 @@ pub fn lock_cache(location: &CacheLocation, state_directory: &Path) -> Result<Fi
         .open(parent.join(format!("{}.lock", location.account_id)))?;
     file.try_lock()
         .map_err(|error| Error::new(format!("Cannot lock the Steam cache: {error}")))?;
+    reconcile_backups(location, state_directory)?;
     Ok(file)
 }
 
-pub fn require_unchanged(path: &Path, fingerprint: &str) -> Result<()> {
-    if sha256(&read_limited(path, MAX_BINARY_BYTES)?) != fingerprint {
-        return Err(Error::new(
-            "Steam cache changed after preparation. The replacement was cancelled",
-        ));
-    }
-    Ok(())
-}
-
+/// An existing cache always has a backup and a digest. A missing cache permits creation only.
 pub fn replace_cache(
     location: &CacheLocation,
-    expected_fingerprint: Option<&str>,
+    original: Option<(&str, &Path)>,
     bytes: &[u8],
     processes: &impl ProcessInspection,
 ) -> Result<()> {
-    let parent = cache_parent(location)?;
+    let cache = &location.cache_path;
+    let Some((expected, backup)) = original else {
+        let temporary = stage_cache(cache, bytes, false)?;
+        processes.require_stopped()?;
+        temporary
+            .persist_noclobber(cache)
+            .map_err(|error| Error::from(error.error))?;
+        return verify_installation(cache, bytes);
+    };
+
+    // Only a successful exchange can put user data at the temporary path.
+    let displaced = exchange_cache(cache, expected, backup, bytes, processes).map_err(|error| {
+        let failure = error.context(format!(
+            "Cache replacement cancelled. Backup in {}",
+            backup.display()
+        ));
+        match record_outcome(backup, "aborted") {
+            Ok(()) => failure,
+            Err(record) => failure.context(format!("Cannot record cancellation. {record}")),
+        }
+    })?;
+    let finish = || -> Result<()> {
+        verify_installation(cache, bytes)?;
+        complete_exchange(backup, expected, &displaced, expected, "committed")
+    };
+    finish().map_err(|error| {
+        error.context(format!(
+            "Check the cache {}, the exchange file {} and the backup {}",
+            cache.display(),
+            displaced.display(),
+            backup.display()
+        ))
+    })
+}
+
+fn stage_cache(cache: &Path, bytes: &[u8], existing: bool) -> Result<NamedTempFile> {
     let mut temporary = tempfile::Builder::new()
-        .prefix(".cached_hero_builds.")
+        .prefix(EXCHANGE_PREFIX)
         .suffix(".tmp")
-        .tempfile_in(parent)?;
-    if expected_fingerprint.is_some() {
+        .tempfile_in(cache_parent(cache)?)?;
+    if existing {
         temporary
             .as_file()
-            .set_permissions(fs::metadata(&location.cache_path)?.permissions())?;
+            .set_permissions(fs::metadata(cache)?.permissions())?;
     }
     temporary.write_all(bytes)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
-    let candidate = read_cache(temporary.path())?;
-    if candidate.bytes() != bytes {
+    if read_cache(temporary.path())?.bytes() != bytes {
         return Err(Error::new(
             "Temporary Steam cache differs from the prepared replacement",
         ));
     }
+    Ok(temporary)
+}
+
+fn exchange_cache(
+    cache: &Path,
+    expected: &str,
+    backup: &Path,
+    bytes: &[u8],
+    processes: &impl ProcessInspection,
+) -> Result<PathBuf> {
+    let temporary = stage_cache(cache, bytes, true)?;
+    sync_directory(cache_parent(cache)?)?;
     processes.require_stopped()?;
-    if let Some(expected) = expected_fingerprint {
-        require_unchanged(&location.cache_path, expected)?;
-        temporary.persist(&location.cache_path)
-    } else {
-        temporary.persist_noclobber(&location.cache_path)
+    verify_cache_digest(cache, expected)?;
+    // The cache can be large. Check the game again after the file read.
+    processes.require_stopped()?;
+    record_exchange(backup, temporary.path())?;
+    // Disable automatic removal before the exchange can put the old cache at this path.
+    let (_, path) = temporary.keep().map_err(|error| Error::from(error.error))?;
+    if let Err(error) = exchange_files(&path, cache) {
+        if read_limited(&path, MAX_BINARY_BYTES).is_ok_and(|staged| staged == bytes) {
+            let _ = fs::remove_file(&path);
+        }
+        return Err(error);
     }
-    .map_err(|error| Error::from(error.error))?;
-    sync_directory(parent)?;
-    let installed = read_cache(&location.cache_path)?;
-    if installed.bytes() != bytes {
+    Ok(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exchange_files(staged: &Path, cache: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, staged, CWD, cache, RenameFlags::EXCHANGE).map_err(|error| {
+        Error::new(format!(
+            "Cannot exchange Steam cache files atomically. {error}"
+        ))
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange_files(_staged: &Path, _cache: &Path) -> Result<()> {
+    Err(Error::new(
+        "This system does not support atomic Steam cache exchange",
+    ))
+}
+
+fn verify_installation(cache: &Path, bytes: &[u8]) -> Result<()> {
+    sync_directory(cache_parent(cache)?)?;
+    if read_cache(cache)?.bytes() != bytes {
         return Err(Error::new(
             "Installed Steam cache differs from the validated replacement",
         ));
@@ -189,9 +202,8 @@ pub fn replace_cache(
     Ok(())
 }
 
-fn cache_parent(location: &CacheLocation) -> Result<&Path> {
-    location
-        .cache_path
+fn cache_parent(cache: &Path) -> Result<&Path> {
+    cache
         .parent()
         .ok_or_else(|| Error::new("Steam cache path has no parent directory"))
 }

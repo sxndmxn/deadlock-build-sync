@@ -46,12 +46,16 @@ pub fn first_fully_upgraded_ability(path: &[u64]) -> Result<u64> {
 pub struct AbilityPath {
     pub ability_ids: Vec<u64>,
     pub matches: u64,
+    /// The mean time of each upgrade, or an empty list if no valid times exist.
+    pub average_upgrade_times_s: Vec<f64>,
 }
 
 #[derive(Default)]
 struct AbilityPrefix {
     complete_matches: u64,
     children: BTreeMap<u64, Self>,
+    timed_matches: f64,
+    mean_times: Vec<f64>,
 }
 
 #[derive(Debug)]
@@ -63,10 +67,13 @@ struct Observation {
 /// Selects the complete order with the most observed matches.
 ///
 /// # Errors
-/// Returns an error when the total match count exceeds 64 bits.
+/// Returns an error if a count exceeds the range for summation or weighting.
 pub fn select_ability_path(rows: &[Value]) -> Result<Option<AbilityPath>> {
     let mut root = AbilityPrefix::default();
-    for observation in rows.iter().filter_map(parse_observation) {
+    for row in rows {
+        let Some(observation) = parse_observation(row) else {
+            continue;
+        };
         if !is_complete_ability_order(&observation.path) {
             continue;
         }
@@ -78,8 +85,32 @@ pub fn select_ability_path(rows: &[Value]) -> Result<Option<AbilityPath>> {
             .complete_matches
             .checked_add(observation.counts.matches)
             .ok_or_else(|| deadlock_data::Error::new("Ability path count exceeds 64 bits"))?;
+        node.record_upgrade_times(row, observation.counts.matches)?;
     }
     Ok(best_continuation(&root))
+}
+
+impl AbilityPrefix {
+    fn record_upgrade_times(&mut self, row: &Value, matches: u64) -> Result<()> {
+        let Some(times) = row["avg_upgrade_times_s"]
+            .as_array()
+            .and_then(|values| values.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
+        else {
+            return Ok(());
+        };
+        if times.len() != usize::from(ABILITY_ORDER_LENGTH)
+            || times.iter().any(|time| !time.is_finite() || *time < 0.0)
+        {
+            return Ok(());
+        }
+        let weight = deadlock_data::count_as_f64(matches)?;
+        self.timed_matches += weight;
+        self.mean_times.resize(times.len(), 0.0);
+        for (mean, time) in self.mean_times.iter_mut().zip(times) {
+            *mean += (time - *mean) * (weight / self.timed_matches);
+        }
+        Ok(())
+    }
 }
 
 /// Computes the best complete continuation once for each distinct ability prefix.
@@ -88,6 +119,7 @@ fn best_continuation(prefix: &AbilityPrefix) -> Option<AbilityPath> {
         return Some(AbilityPath {
             ability_ids: Vec::new(),
             matches: prefix.complete_matches,
+            average_upgrade_times_s: prefix.mean_times.clone(),
         });
     }
     let mut best: Option<AbilityPath> = None;
@@ -148,4 +180,45 @@ fn parse_observation(row: &Value) -> Option<Observation> {
     .validate()
     .ok()?;
     (counts.matches > 0).then_some(Observation { path, counts })
+}
+
+/// Return the signature and ultimate abilities for one hero.
+#[must_use]
+pub fn hero_ability_ids(hero_id: u64, assets: &[Value]) -> std::collections::BTreeSet<u64> {
+    assets
+        .iter()
+        .filter(|asset| {
+            asset["type"] == "ability"
+                && matches!(
+                    asset["ability_type"].as_str(),
+                    Some("signature" | "ultimate")
+                )
+                && (asset["hero"].as_u64() == Some(hero_id)
+                    || asset["heroes"]
+                        .as_array()
+                        .is_some_and(|heroes| heroes.iter().any(|id| id.as_u64() == Some(hero_id))))
+        })
+        .filter_map(|asset| asset["id"].as_u64().filter(|id| *id > 0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reject_invalid_counts_for_selection_and_upgrade_times() -> Result<()> {
+        let path = [1, 2, 3, 4].repeat(4);
+        let valid = json!({"abilities": path, "wins": 5, "losses": 5, "matches": 10,
+            "avg_upgrade_times_s": vec![400; 16]});
+        let invalid = json!({"abilities": path, "wins": 0, "losses": 0, "matches": 90,
+            "avg_upgrade_times_s": vec![800; 16]});
+        let selected =
+            select_ability_path(&[valid, invalid])?.ok_or_else(|| Error::new("Missing order"))?;
+        assert_eq!(selected.ability_ids, path);
+        assert_eq!(selected.matches, 10);
+        assert_eq!(selected.average_upgrade_times_s, vec![400.0; 16]);
+        Ok(())
+    }
 }

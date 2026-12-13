@@ -54,8 +54,8 @@ impl VariantSelection {
         second: &AssembledBuild,
         catalog: &ItemCatalog,
     ) -> bool {
-        build_separation(first, second, catalog, self.minimum_distinct_items)
-            >= self.minimum_separation
+        eligible_separation(first, second, catalog, self.minimum_distinct_items)
+            .is_some_and(|share| share >= self.minimum_separation)
     }
 }
 
@@ -224,14 +224,17 @@ fn select_distinct_variants(
             let separation = std::iter::once(main)
                 .chain(selected.iter().map(|variant| &variant.build))
                 .map(|build| {
-                    build_separation(build, &variant.build, catalog, rule.minimum_distinct_items)
+                    eligible_separation(build, &variant.build, catalog, rule.minimum_distinct_items)
                 })
-                .fold(1.0_f64, f64::min);
-            candidate.separation_minimum = Some(separation);
-            if separation < rule.minimum_separation {
+                .try_fold(1.0_f64, |minimum, value| {
+                    value.map(|share| share.min(minimum))
+                });
+            candidate.separation_minimum = Some(separation.unwrap_or_default());
+            let Some(separation) = separation.filter(|share| *share >= rule.minimum_separation)
+            else {
                 candidate.gate = VariantGate::Similar;
                 continue;
-            }
+            };
             candidate.gate = VariantGate::BuildLimit;
             let score = separation * owner_weight(variant.owners);
             if best.is_none_or(|(_, previous)| score > previous) {
@@ -416,6 +419,15 @@ pub fn build_separation(
     catalog: &ItemCatalog,
     minimum_distinct_items: usize,
 ) -> f64 {
+    eligible_separation(first, second, catalog, minimum_distinct_items).unwrap_or_default()
+}
+
+fn eligible_separation(
+    first: &AssembledBuild,
+    second: &AssembledBuild,
+    catalog: &ItemCatalog,
+    minimum_distinct_items: usize,
+) -> Option<f64> {
     let expensive = |build: &AssembledBuild| {
         build
             .core
@@ -429,9 +441,9 @@ pub fn build_separation(
     if first.difference(&second).count() < minimum_distinct_items
         || second.difference(&first).count() < minimum_distinct_items
     {
-        return 0.0;
+        return None;
     }
     let union = first.union(&second).copied().collect();
     let difference = first.symmetric_difference(&second).copied().collect();
-    f64::from(catalog.cost(&difference)) / f64::from(catalog.cost(&union).max(1))
+    Some(f64::from(catalog.cost(&difference)) / f64::from(catalog.cost(&union).max(1)))
 }

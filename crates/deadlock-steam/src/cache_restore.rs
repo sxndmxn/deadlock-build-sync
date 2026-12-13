@@ -29,9 +29,22 @@ pub fn restore_latest(
     state_directory: &Path,
     processes: &impl ProcessInspection,
 ) -> Result<RestoreResult> {
+    restore_backup(location, state_directory, processes, None)
+}
+
+/// Restore a specified backup or the latest committed installation.
+///
+/// # Errors
+/// Returns an error when the backup or the replacement fails validation.
+pub fn restore_backup(
+    location: &CacheLocation,
+    state_directory: &Path,
+    processes: &impl ProcessInspection,
+    backup_id: Option<&str>,
+) -> Result<RestoreResult> {
     processes.require_stopped()?;
     let _lock = lock_cache(location, state_directory)?;
-    let (source_directory, source) = latest_backup(location, state_directory)?;
+    let (source_directory, source) = latest_backup(location, state_directory, backup_id)?;
     let original = if location.cache_path.try_exists()? {
         Some(read_limited(&location.cache_path, MAX_BINARY_BYTES)?)
     } else {
@@ -44,23 +57,23 @@ pub fn restore_latest(
             recovery_backup_directory: None,
         });
     }
-    let details = json!({ "operation": "restore", "source_directory": source_directory });
+    let details = json!({
+        "operation": "restore",
+        "replacement_sha256": source.fingerprint(),
+        "source_directory": source_directory,
+    });
     let recovery_backup_directory = original
         .as_deref()
         .map(|bytes| create_backup(location, bytes, state_directory, &details))
         .transpose()?;
     let fingerprint = original.as_deref().map(sha256);
-    replace_cache(location, fingerprint.as_deref(), source.bytes(), processes).map_err(
-        |error| {
-            if let Some(path) = &recovery_backup_directory {
-                error.context(format!(
-                    "Restore failed. Recovery backup: {}",
-                    path.display()
-                ))
-            } else {
-                error
-            }
-        },
+    replace_cache(
+        location,
+        fingerprint
+            .as_deref()
+            .zip(recovery_backup_directory.as_deref()),
+        source.bytes(),
+        processes,
     )?;
     Ok(RestoreResult {
         cache_path: location.cache_path.clone(),
@@ -73,25 +86,43 @@ pub fn restore_latest(
 fn latest_backup(
     location: &CacheLocation,
     state_directory: &Path,
+    backup_id: Option<&str>,
 ) -> Result<(PathBuf, crate::SteamCache)> {
+    if let Some(id) = backup_id
+        && Path::new(id).file_name().and_then(|n| n.to_str()) != Some(id)
+    {
+        return Err(Error::new("Specify one backup directory name"));
+    }
     let parent = backup_directory(state_directory, location);
     let mut candidates = Vec::new();
     for entry in fs::read_dir(parent)? {
         let path = entry?.path();
+        if backup_id.is_some_and(|id| path.file_name() != Some(id.as_ref())) {
+            continue;
+        }
         if !is_complete_backup(&path) {
             eprintln!("Skipping incomplete backup {}", path.display());
             continue;
         }
         let candidate = || -> Result<_> {
             let manifest = BackupManifest::read(&path)?;
-            if matches!(
-                manifest
-                    .details
-                    .get("operation")
-                    .and_then(serde_json::Value::as_str),
-                Some("restore" | "automatic_recovery")
-            ) || !manifest.matches(location)?
-            {
+            let operation = manifest
+                .details
+                .get("operation")
+                .and_then(serde_json::Value::as_str);
+            let state = manifest
+                .details
+                .get("state")
+                .and_then(serde_json::Value::as_str);
+            let eligible = if backup_id.is_some() {
+                matches!(
+                    operation,
+                    None | Some("install" | "restore" | "automatic_recovery")
+                ) && matches!(state, None | Some("aborted" | "committed"))
+            } else {
+                operation == Some("install") && state == Some("committed")
+            };
+            if !eligible || !manifest.matches(location)? {
                 return Ok(None);
             }
             let created = DateTime::parse_from_rfc3339(&manifest.created_at)

@@ -5,7 +5,9 @@
 use deadlock_data::{Error, Rank, RankRange, Result};
 
 use crate::build_title::MAX_BUILD_NAME_CHARACTERS;
-use crate::hero_build::{HeroBuild, HeroBuildCatalog, log_odds_to_win_points};
+use crate::hero_build::{
+    BuildContrast, CONTRAST_BETTER_Z, HeroBuild, HeroBuildCatalog, log_odds_to_win_points,
+};
 
 /// The sentence that names the ability focus, the key item, and the power spike.
 ///
@@ -61,6 +63,40 @@ pub fn variant_note(build: &HeroBuild) -> Result<Option<String>> {
     )))
 }
 
+/// Only the ownership check needs the earlier evidence text and BEST rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GuideFormat {
+    Current,
+    Legacy,
+}
+
+impl GuideFormat {
+    pub fn win_points(self, coefficient: f64) -> f64 {
+        match self {
+            Self::Current => log_odds_to_win_points(coefficient),
+            Self::Legacy => 25.0 * coefficient,
+        }
+    }
+
+    pub fn contrast(self, build: &HeroBuild) -> Option<&BuildContrast> {
+        match self {
+            Self::Current => build.supported_contrast(),
+            Self::Legacy => build.main_contrast.as_ref(),
+        }
+    }
+
+    pub fn is_better(self, contrast: &BuildContrast) -> bool {
+        match self {
+            Self::Current => contrast.is_better(),
+            Self::Legacy => contrast.z() >= CONTRAST_BETTER_Z,
+        }
+    }
+
+    fn is_best(self, build: &HeroBuild, catalog: &HeroBuildCatalog) -> bool {
+        build.is_best_with_rule(catalog, |contrast| self.is_better(contrast))
+    }
+}
+
 /// The start of the title of the BEST build of a hero with several builds.
 const BEST_TITLE_PREFIX: &str = "BEST ";
 
@@ -69,7 +105,11 @@ const BEST_TITLE_PREFIX: &str = "BEST ";
 /// When the mark and the title exceed the title limit, the marked title names the key item only.
 #[must_use]
 pub fn display_title(build: &HeroBuild, catalog: &HeroBuildCatalog) -> String {
-    if !build.is_best(catalog) {
+    format_title(build, catalog, GuideFormat::Current)
+}
+
+pub fn format_title(build: &HeroBuild, catalog: &HeroBuildCatalog, format: GuideFormat) -> String {
+    if !format.is_best(build, catalog) {
         return build.title.clone();
     }
     std::iter::once(build.title.as_str())
@@ -84,7 +124,11 @@ pub fn display_title(build: &HeroBuild, catalog: &HeroBuildCatalog) -> String {
 /// The Markdown export states this sentence before the numbers. A hero with one build has no
 /// sentence.
 #[must_use]
-pub fn main_comparison(build: &HeroBuild, catalog: &HeroBuildCatalog) -> Option<String> {
+pub fn main_comparison(
+    build: &HeroBuild,
+    catalog: &HeroBuildCatalog,
+    format: GuideFormat,
+) -> Option<String> {
     let several = catalog
         .heroes
         .iter()
@@ -93,19 +137,22 @@ pub fn main_comparison(build: &HeroBuild, catalog: &HeroBuildCatalog) -> Option<
         .is_some();
     if build.variant_id.is_none() {
         return several.then(|| {
-            if build.is_best(catalog) {
+            if format.is_best(build, catalog) {
                 "BEST: no additional build of this hero tested better than this main build.".into()
             } else {
                 "An additional build of this hero tested better than this main build.".into()
             }
         });
     }
-    let Some(contrast) = &build.main_contrast else {
-        return Some("Not tested against the main build: too few test matches.".into());
+    let Some(contrast) = format.contrast(build) else {
+        if format == GuideFormat::Legacy && catalog.schema_version < 13 {
+            return Some("Not tested against the main build: too few test matches.".into());
+        }
+        return Some("Comparison unavailable.".into());
     };
-    Some(if !contrast.is_better() {
+    Some(if !format.is_better(contrast) {
         "Tested against the main build: no clear difference.".into()
-    } else if build.is_best(catalog) {
+    } else if format.is_best(build, catalog) {
         "BEST: tested better than the main build.".into()
     } else {
         "Tested better than the main build.".into()
@@ -118,11 +165,11 @@ pub fn main_comparison(build: &HeroBuild, catalog: &HeroBuildCatalog) -> Option<
 /// The value uses the label estimate of the held-out test. It is an association, not a cause.
 /// An untested build has no sentence.
 #[must_use]
-pub fn win_rate(build: &HeroBuild) -> Option<String> {
+pub fn win_rate(build: &HeroBuild, format: GuideFormat) -> Option<String> {
     (build.evaluation.standard_error > 0.0).then(|| {
         format!(
             "Win rate difference at equal net worth: about {:+.1} points.",
-            log_odds_to_win_points(build.evaluation.agreement_coefficient)
+            format.win_points(build.evaluation.agreement_coefficient)
         )
     })
 }
@@ -148,8 +195,8 @@ pub fn build_stats(build: &HeroBuild, catalog: &HeroBuildCatalog) -> Result<Vec<
         ));
     }
     if build.variant_id.is_some() {
-        lines.push(build.main_contrast.as_ref().map_or_else(
-            || "WIN RATE VS MAIN BUILD: too few matches".into(),
+        lines.push(build.supported_contrast().map_or_else(
+            || "WIN RATE VS MAIN BUILD: Comparison unavailable".into(),
             |contrast| {
                 format!(
                     "WIN RATE VS MAIN BUILD: {:+.1} pts, z={:.1}",

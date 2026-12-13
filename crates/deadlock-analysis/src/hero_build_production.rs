@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use deadlock_data::{Error, RankRange, Result, integer, parse_timestamp, read_json, text};
@@ -15,7 +15,7 @@ use crate::build_evaluation::{
 };
 use crate::build_variants::VariantSelection;
 use crate::counter_items::{CounterGroups, estimate_counter_evidence, select_counter_panels};
-use crate::hero_assembly::{AssemblyContext, HeroAssembly};
+use crate::hero_assembly::{AssemblyContext, DevelopmentBuilds, HeroAssembly};
 use crate::item_effects::LandmarkState;
 use crate::item_imbues::{ItemImbues, attach_item_imbues, load_item_imbues};
 use crate::item_statistics::{HeroItemStatistics, attach_item_statistics, load_item_statistics};
@@ -41,10 +41,12 @@ pub fn produce_hero_builds(
 ) -> Result<HeroBuildCatalog> {
     rules.validate()?;
     let selection = VariantSelection::from_rules(rules);
-    let manifest = RunManifest::read(paths)?;
+    let mut manifest = RunManifest::read(paths)?;
     let ranks = manifest.cohort.ranks()?;
     let as_of = parse_timestamp(&manifest.cohort.as_of)?;
     let patch = read_snapshot_patch(paths, as_of)?;
+    let since = parse_timestamp(&manifest.cohort.since)?.max(patch.start_timestamp);
+    manifest.bind_requests(api_base_url, *rules, since)?;
     let client_version = manifest.sources.client_version;
     let hero_assets = read_json(&paths.raw.join(HEROES_FILE))?;
     let heroes = read_hero_names(&hero_assets)?;
@@ -54,22 +56,21 @@ pub fn produce_hero_builds(
         .keys()
         .map(|hero_id| (*hero_id, Vec::new()))
         .collect::<Vec<_>>();
-    let missing = api_inputs.missing_requests(&main_requests);
-    let needs_tags = !api_inputs.has_build_tags();
-    api_inputs.record(request_inputs(
+    record_orders(
+        paths,
+        &mut manifest,
         &mut api,
-        needs_tags,
-        &missing,
-        patch.start_timestamp,
-    )?);
-    api_inputs.save(paths)?;
+        &mut api_inputs,
+        &main_requests,
+    )?;
     let (database, parameters) = open_run_database(paths, resources, ranks)?;
-    record_development_orders(
+    let failed_development = record_development_orders(
+        &mut manifest,
         paths,
         &database,
         &main_requests,
         (api_base_url, ranks, client_version),
-        parse_timestamp(&manifest.cohort.since)?.max(patch.start_timestamp),
+        since,
     )?;
     let local = assemble_from_database(paths, database, &parameters, &heroes, selection)?;
     // A variant build needs the ability orders of the players who own its key item.
@@ -79,20 +80,18 @@ pub fn produce_hero_builds(
         .map(ability_request)
         .filter(|(_, items)| !items.is_empty())
         .collect::<Vec<_>>();
-    let missing = api_inputs.missing_requests(&variant_requests);
-    if !missing.is_empty() {
-        api_inputs.record(request_inputs(
-            &mut api,
-            false,
-            &missing,
-            patch.start_timestamp,
-        )?);
-    }
-    api_inputs.save(paths)?;
+    record_orders(
+        paths,
+        &mut manifest,
+        &mut api,
+        &mut api_inputs,
+        &variant_requests,
+    )?;
     let assets = read_json(&paths.raw.join(ITEM_ASSETS_FILE))?;
     let assets = assets
         .as_array()
         .ok_or_else(|| Error::new("Item assets must be an array"))?;
+    api_inputs.validate_orders(assets);
     let tags = BuildTagCatalog::from_assets(api_inputs.build_tags()?)?;
     let builds = local
         .builds
@@ -129,7 +128,54 @@ pub fn produce_hero_builds(
         heroes: builds,
     };
     catalog.validate()?;
+    if !manifest.completed {
+        manifest.completed = true;
+        manifest.write(paths)?;
+    }
+    report_failed_orders(&heroes, "main", &api_inputs.failed_heroes(&main_requests));
+    report_failed_orders(
+        &heroes,
+        "variant",
+        &api_inputs.failed_heroes(&variant_requests),
+    );
+    report_failed_orders(&heroes, "development", &failed_development);
     Ok(catalog)
+}
+
+fn record_orders(
+    paths: &RunPaths,
+    manifest: &mut RunManifest,
+    api: &mut DeadlockApi,
+    inputs: &mut ApiInputs,
+    requests: &[AbilityRequest],
+) -> Result<()> {
+    let missing = inputs.missing_requests(requests, manifest.completed);
+    let needs_tags = !inputs.has_build_tags();
+    if needs_tags || !missing.is_empty() {
+        require_incomplete(manifest)?;
+        inputs.record(request_inputs(
+            api,
+            needs_tags,
+            &missing,
+            manifest.ability_start,
+        )?);
+        inputs.save(paths)?;
+        manifest.checkpoint(paths, crate::api_inputs::API_INPUTS_FILE)?;
+    }
+    Ok(())
+}
+
+fn report_failed_orders(heroes: &BTreeMap<u64, String>, group: &str, failures: &BTreeSet<u64>) {
+    if !failures.is_empty() {
+        let names = failures
+            .iter()
+            .filter_map(|id| heroes.get(id).map(String::as_str))
+            .collect::<Vec<_>>();
+        eprintln!(
+            "The analysis omitted {group} ability data for {} because requests failed.",
+            names.join(", ")
+        );
+    }
 }
 
 fn require_main_builds(heroes: &BTreeMap<u64, String>, builds: &[HeroBuild]) -> Result<()> {
@@ -151,27 +197,53 @@ fn require_main_builds(heroes: &BTreeMap<u64, String>, builds: &[HeroBuild]) -> 
     Ok(())
 }
 
+fn require_incomplete(manifest: &RunManifest) -> Result<()> {
+    if manifest.completed {
+        return Err(Error::new(
+            "The completed run lacks a request. Use a new --run-id",
+        ));
+    }
+    Ok(())
+}
+
 fn record_development_orders(
+    manifest: &mut RunManifest,
     paths: &RunPaths,
     database: &crate::database::AnalysisDatabase,
     main_requests: &[AbilityRequest],
     api_options: (&str, RankRange, u64),
     since: i64,
-) -> Result<()> {
+) -> Result<BTreeSet<u64>> {
     let end = database.count(
         "SELECT floor(development_end)::BIGINT FROM split_boundaries",
         &crate::database::Parameters::new(),
     )?;
+    let cutoff = i64::try_from(end)?;
+    if manifest
+        .development_end
+        .is_some_and(|saved| saved != cutoff)
+    {
+        return Err(Error::new(
+            "The development cutoff changed. Use a new --run-id",
+        ));
+    }
+    manifest.development_end = Some(cutoff);
     let input_file = paths.raw.join(crate::api_inputs::DEVELOPMENT_INPUTS_FILE);
     let mut development = ApiInputs::read(&input_file)?;
-    let missing = development.missing_requests(main_requests);
-    if !missing.is_empty() && i64::try_from(end)? >= since {
+    let missing = development.missing_requests(main_requests, manifest.completed);
+    if !missing.is_empty() && cutoff >= since {
+        require_incomplete(manifest)?;
         let (url, ranks, version) = api_options;
         let mut api = build_api(url, ranks, version, i64::try_from(end)?)?;
         development.record(request_inputs(&mut api, false, &missing, since)?);
         development.write(&input_file)?;
+        manifest.checkpoint(paths, crate::api_inputs::DEVELOPMENT_INPUTS_FILE)?;
+    } else if !input_file.is_file() {
+        require_incomplete(manifest)?;
+        development.write(&input_file)?;
+        manifest.checkpoint(paths, crate::api_inputs::DEVELOPMENT_INPUTS_FILE)?;
     }
-    Ok(())
+    Ok(development.failed_heroes(main_requests))
 }
 
 /// Returns the ability order request of a build. Only a variant build filters by its key item.
@@ -223,30 +295,37 @@ fn assemble_hero_builds(
     let catalog = study.catalog();
     let medians = study.medians();
     let development_effects = study.development_effects()?;
-    let effects = study.all_effects()?;
     let context = AssemblyContext {
-        effects,
+        effects: development_effects,
         development_effects,
         catalog,
-        medians,
+        medians: study.development_medians(),
         development_medians: study.development_medians(),
         selection,
     };
-    let mut builds = assemble_all_heroes(heroes, states, &context)?;
+    let mut tested = assemble_all_heroes(heroes, states, &context)?;
     for variants in [false, true] {
-        let mut pool = builds
+        let mut pool = tested
             .iter_mut()
-            .filter(|build| build.build.variant_id.is_some() == variants)
-            .map(|tested| (&mut tested.build.evaluation, &tested.influences))
+            .flat_map(|hero| hero.estimates.iter_mut())
+            .filter(|(item, _)| item.is_some() == variants)
+            .map(|(_, estimate)| (&mut estimate.evaluation, &estimate.influences))
             .collect::<Vec<_>>();
         shrink_evaluations(&mut pool);
     }
-    // The pool includes the builds that test worse, so their removal cannot raise the pooled
-    // estimate of the other additional builds.
-    let mut builds = builds
-        .into_iter()
-        .map(|tested| tested.build)
-        .collect::<Vec<_>>();
+    let effects = study.all_effects()?;
+    let production = AssemblyContext {
+        effects,
+        medians,
+        ..context
+    };
+    let mut builds = Vec::new();
+    for hero in tested {
+        let name = heroes
+            .get(&hero.hero_id)
+            .ok_or_else(|| Error::new("Missing hero name"))?;
+        builds.extend(refit_hero(hero, name, states, &production)?);
+    }
     builds.retain(|build| {
         let Some(contrast) = build.main_contrast.as_ref().filter(|contrast| contrast.is_worse())
         else {
@@ -271,20 +350,23 @@ fn assemble_hero_builds(
     Ok((builds, evidence))
 }
 
-/// Assembles the builds of every hero on several threads, and returns them in hero order.
-///
-/// The heroes are independent, so each worker thread takes the next hero. The messages of each
-/// hero print after all heroes, in hero order.
 struct TestedBuild {
-    build: HeroBuild,
+    evaluation: BuildEvaluation,
+    contrast: Option<deadlock_guides::BuildContrast>,
     influences: MatchInfluences,
+}
+
+struct TestedHero {
+    hero_id: u64,
+    selected: DevelopmentBuilds,
+    estimates: BTreeMap<Option<u64>, TestedBuild>,
 }
 
 fn assemble_all_heroes(
     heroes: &BTreeMap<u64, String>,
     states: &[LandmarkState],
     context: &AssemblyContext<'_>,
-) -> Result<Vec<TestedBuild>> {
+) -> Result<Vec<TestedHero>> {
     let heroes = heroes.iter().collect::<Vec<_>>();
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -320,27 +402,15 @@ fn assemble_all_heroes(
     .flatten()
     .collect::<Vec<_>>();
     results.sort_by_key(|(index, _)| *index);
-    let mut builds = Vec::new();
-    for (_, result) in results {
-        let (hero_builds, messages) = result?;
-        for message in messages {
-            eprintln!("{message}");
-        }
-        builds.extend(hero_builds);
-    }
-    Ok(builds)
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Assembles the builds of one hero and tests each one on the held-out fold.
-///
-/// Returns the builds and the messages to print.
 fn assemble_hero(
     hero_id: u64,
     hero_name: &str,
     states: &[LandmarkState],
     context: &AssemblyContext<'_>,
-) -> Result<(Vec<TestedBuild>, Vec<String>)> {
-    let mut messages = Vec::new();
+) -> Result<TestedHero> {
     let all = states
         .iter()
         .filter(|state| state.hero_id == hero_id)
@@ -350,71 +420,99 @@ fn assemble_hero(
         .copied()
         .filter(|state| state.is_test())
         .collect::<Vec<_>>();
-    let assembly = HeroAssembly::assemble(hero_id, &all, context)
+    let selected = DevelopmentBuilds::select(hero_id, &all, context)
         .map_err(|error| error.context(format!("Cannot build {hero_name}")))?;
-    if assembly.generic {
-        messages.push(format!(
-            "Warning: {hero_name} has too few matches in the run. Its build uses the item effects of all heroes"
-        ));
-    }
-    for (item_id, gate) in &assembly.dropped {
-        messages.push(format!(
-            "Dropped an additional build for {hero_name}: item {item_id} ({})",
-            gate.name()
-        ));
-    }
     let catalog = context.catalog;
-    // The held-out test uses the development build, because the installed build saw the test fold.
-    let (evaluation, influences) = match &assembly.development_main {
-        Some(build) => evaluate_build_with_matches(&test, &build.phase_sets, catalog)?,
-        None => evaluate_build_with_matches(&[], &assembly.main.phase_sets, catalog)?,
-    };
+    let mut estimates = BTreeMap::new();
+    let empty = BTreeMap::new();
+    let main = selected
+        .main
+        .as_ref()
+        .map_or(&empty, |build| &build.phase_sets);
+    let (evaluation, influences) = evaluate_build_with_matches(&test, main, catalog)?;
+    estimates.insert(
+        None,
+        TestedBuild {
+            evaluation,
+            influences,
+            contrast: None,
+        },
+    );
+    for variant in &selected.variants {
+        let (evaluation, influences) =
+            evaluate_build_with_matches(&test, &variant.build.phase_sets, catalog)?;
+        let contrast = evaluate_contrast(&test, main, &variant.build.phase_sets, catalog)?;
+        estimates.insert(
+            Some(variant.build.key_item_id),
+            TestedBuild {
+                evaluation,
+                contrast,
+                influences,
+            },
+        );
+    }
+    Ok(TestedHero {
+        hero_id,
+        selected,
+        estimates,
+    })
+}
+
+fn refit_hero(
+    tested: TestedHero,
+    name: &str,
+    states: &[LandmarkState],
+    context: &AssemblyContext<'_>,
+) -> Result<Vec<HeroBuild>> {
+    let TestedHero {
+        hero_id,
+        selected,
+        mut estimates,
+    } = tested;
+    let all = states
+        .iter()
+        .filter(|state| state.hero_id == hero_id)
+        .collect::<Vec<_>>();
+    let assembly = HeroAssembly::refit(hero_id, &all, context, selected)?;
+    for (item, gate) in &assembly.dropped {
+        eprintln!(
+            "Removed an additional build for {name}. Item {item} failed the {} check.",
+            gate.name()
+        );
+    }
     let observations = PHASES
         .iter()
         .filter_map(|phase| context.effects.get(&(hero_id, *phase)))
         .map(|phase| phase.observations)
         .max()
         .unwrap_or(0);
+    let missing = || Error::new("Missing development evaluation");
     let mut main = create_hero_build(
         hero_id,
-        hero_name,
+        name,
         assembly.main,
-        evaluation,
+        estimates.remove(&None).ok_or_else(missing)?.evaluation,
         observations,
         None,
     )?;
     main.generic = assembly.generic;
-    let mut builds = vec![TestedBuild {
-        build: main,
-        influences,
-    }];
+    let mut builds = vec![main];
     for variant in assembly.variants {
-        let item_id = variant.build.key_item_id;
-        // The development main build exists, because the selector needs it.
-        let contrast = match &assembly.development_main {
-            Some(main) => evaluate_contrast(
-                &test,
-                &main.phase_sets,
-                &variant.development_build.phase_sets,
-                catalog,
-            )?,
-            None => None,
-        };
-        let (evaluation, influences) =
-            evaluate_build_with_matches(&test, &variant.development_build.phase_sets, catalog)?;
+        let item = variant.build.key_item_id;
+        let result = estimates.remove(&Some(item)).ok_or_else(missing)?;
         let mut build = create_hero_build(
             hero_id,
-            hero_name,
+            name,
             variant.build,
-            evaluation,
+            result.evaluation,
             variant.owners,
-            Some(format!("item-{item_id}")),
+            Some(format!("item-{item}")),
         )?;
-        build.main_contrast = contrast;
-        builds.push(TestedBuild { build, influences });
+        build.main_contrast = result.contrast;
+        builds.push(build);
     }
-    messages.push(format!("Selected {} builds for {hero_name}", builds.len()));
-    Ok((builds, messages))
+    eprintln!("Selected {} builds for {name}", builds.len());
+    Ok(builds)
 }
 
 fn create_hero_build(

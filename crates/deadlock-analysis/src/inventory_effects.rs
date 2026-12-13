@@ -53,7 +53,14 @@ pub fn read_progressions(
         }
         let rows = inputs.ability_rows(&(id, Vec::new()));
         if let Some(path) = select_ability_path(rows)? {
-            let times = upgrade_times(rows, &path.ability_ids);
+            let mut times = BTreeMap::<_, Vec<_>>::new();
+            for (ability, time) in path
+                .ability_ids
+                .into_iter()
+                .zip(path.average_upgrade_times_s)
+            {
+                times.entry(ability).or_default().push(time);
+            }
             for ((_, item), target) in imbues.range((id, 0)..=(id, u64::MAX)) {
                 if target.validate().is_ok()
                     && let Some(times) = times.get(&target.ability_id)
@@ -65,44 +72,6 @@ pub fn read_progressions(
         result.insert(id, progression);
     }
     Ok(result)
-}
-
-fn upgrade_times(rows: &[Value], path: &[u64]) -> BTreeMap<u64, Vec<f64>> {
-    let mut totals = vec![0.0; path.len()];
-    let mut weight = 0.0;
-    for row in rows {
-        let Some(order) = row["abilities"].as_array() else {
-            continue;
-        };
-        if !order
-            .iter()
-            .map(Value::as_u64)
-            .eq(path.iter().copied().map(Some))
-        {
-            continue;
-        }
-        let Some(times) = row["avg_upgrade_times_s"]
-            .as_array()
-            .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>())
-        else {
-            continue;
-        };
-        if times.len() != path.len() || times.iter().any(|t| !t.is_finite() || *t < 0.0) {
-            continue;
-        }
-        let matches = row["matches"].as_f64().unwrap_or_default();
-        for (total, time) in totals.iter_mut().zip(times) {
-            *total += matches * time;
-        }
-        weight += matches;
-    }
-    let mut upgrades = BTreeMap::<_, Vec<_>>::new();
-    if weight > 0.0 {
-        for (ability, total) in path.iter().zip(totals) {
-            upgrades.entry(*ability).or_default().push(total / weight);
-        }
-    }
-    upgrades
 }
 
 #[derive(Clone, Debug, Default)]

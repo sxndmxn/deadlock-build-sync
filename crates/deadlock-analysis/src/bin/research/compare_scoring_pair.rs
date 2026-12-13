@@ -3,7 +3,7 @@
 //! Usage: `cargo run --release --bin research -- compare_scoring_pair RUN_DIRECTORY BASE_RULE ALTERNATIVE_RULE`
 //!
 //! The output is tab-separated text with one line for each agreement coefficient.
-//! A positive alternative coefficient means that the alternative builds add signal.
+//! The comparison requires independent variation in the alternative agreement.
 
 use deadlock_analysis::{ExtractionResources, ItemScoring, RunPaths, compare_scoring_pair};
 use deadlock_data::{Error, Result};

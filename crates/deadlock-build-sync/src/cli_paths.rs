@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use deadlock_data::{Result, home_directory, state_directory};
+use deadlock_data::{Error, Result, home_directory, state_directory};
 use deadlock_steam::{CacheLocation, CacheSearch, discover_cache, discover_restore_location};
 
 use crate::cli_arguments::LocationArguments;
 
-pub fn absolute_path(path: &Path) -> Result<PathBuf> {
+fn expand_path(path: &Path) -> Result<PathBuf> {
     let expanded = if path == Path::new("~") {
         home_directory()?
     } else if let Ok(relative) = path.strip_prefix("~/") {
@@ -13,18 +13,29 @@ pub fn absolute_path(path: &Path) -> Result<PathBuf> {
     } else {
         path.to_path_buf()
     };
+    Ok(std::path::absolute(expanded)?)
+}
+
+pub fn absolute_path(path: &Path) -> Result<PathBuf> {
+    let expanded = expand_path(path)?;
     if expanded.try_exists()? {
         Ok(expanded.canonicalize()?)
     } else {
-        Ok(std::path::absolute(expanded)?)
+        Ok(expanded)
     }
 }
 
 pub fn artifact_directory(configured: Option<&Path>) -> Result<PathBuf> {
-    match configured {
-        Some(path) => absolute_path(path),
-        None => absolute_path(&state_directory()?.join("artifacts")),
+    let directory = match configured {
+        Some(path) => expand_path(path)?,
+        None => state_directory()?.join("artifacts"),
+    };
+    if directory.to_str().is_none() {
+        return Err(Error::new("The artifact directory requires a UTF-8 path"));
     }
+    // Preserve the final component so the transaction can reject links, including broken links.
+    crate::artifact_transaction::check_destination(&directory)?;
+    Ok(directory)
 }
 
 pub fn cache_location(arguments: &LocationArguments) -> Result<CacheLocation> {

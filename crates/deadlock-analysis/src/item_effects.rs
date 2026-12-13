@@ -34,7 +34,9 @@ pub struct LandmarkState {
     pub owned_cost: u32,
     pub team_lead: f64,
     pub item_ids: Vec<u64>,
-    /// The mean share of item spend on spirit items for the enemy heroes in all matches of the run.
+    /// Each subject on a team shares the inventory of the opposing team.
+    pub enemy_item_ids: std::sync::Arc<[u64]>,
+    /// The mean share of item spend on spirit items for the enemy heroes in development matches.
     pub enemy_spirit_share: f64,
 }
 
@@ -60,6 +62,31 @@ pub struct ItemAsset {
     pub slot: String,
     #[serde(default)]
     pub is_active: bool,
+}
+
+impl ItemAsset {
+    pub(crate) fn from_shop_row(item: &serde_json::Value) -> Result<Self> {
+        let item_id = deadlock_data::integer(item, "id")?;
+        let components = match item.get("component_items") {
+            None | Some(serde_json::Value::Null) => "[]".to_owned(),
+            Some(value) => serde_json::to_string(deadlock_data::array(value)?)?,
+        };
+        Ok(Self {
+            item_id,
+            item_name: item["name"]
+                .as_str()
+                .map_or_else(|| format!("Item {item_id}"), str::to_owned),
+            class_name: item["class_name"].as_str().unwrap_or_default().into(),
+            tier: u8::try_from(deadlock_data::integer(item, "item_tier")?)?,
+            cost: u32::try_from(deadlock_data::integer(item, "cost")?)?,
+            slot: item["item_slot_type"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_lowercase(),
+            component_items_json: components,
+            is_active: item["is_active_item"] == true || item["activation"] == "active",
+        })
+    }
 }
 
 /// Shop items in a fixed column order, with the components of each upgrade.

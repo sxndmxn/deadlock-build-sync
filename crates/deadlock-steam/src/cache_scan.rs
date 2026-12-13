@@ -54,6 +54,24 @@ impl ManagedScan {
     /// Returns an error when the section is missing or is not an array.
     pub fn scan(cache: &SteamCache, account_id: u32) -> Result<Self> {
         let values = cache.document().root.field(UNPUBLISHED)?.array()?;
+        let mut reserved = std::collections::BTreeSet::new();
+        for value in values {
+            if let Ok(bytes) = value.blob() {
+                let metadata = crate::build_metadata::parse_identity(bytes)?;
+                if metadata
+                    .author_account_id
+                    .is_none_or(|id| id == u64::from(account_id))
+                    && metadata.publish_timestamp.unwrap_or_default() == 0
+                {
+                    let id = metadata
+                        .private_build_id(account_id)
+                        .ok_or_else(|| Error::new("Invalid private build ID"))?;
+                    if !reserved.insert(id) {
+                        return Err(Error::new("Private builds share one local build ID"));
+                    }
+                }
+            }
+        }
         Ok(Self {
             entries: values
                 .iter()

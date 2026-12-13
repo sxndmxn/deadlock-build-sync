@@ -44,23 +44,17 @@ impl DeadlockApi {
     pub fn active_hero_ids(&mut self) -> Result<std::collections::BTreeSet<u64>> {
         let mut parameters = self.session.asset_parameters()?;
         parameters.insert("only_active".into(), true.into());
-        let rows = crate::api_session::object_rows(
-            self.session.get("/v1/assets/heroes", parameters)?,
-            "Hero",
-        )?;
-        let mut ids = std::collections::BTreeSet::new();
-        for row in rows.iter().filter(|row| api_assets::is_active_hero(row)) {
-            let id = deadlock_data::integer(row, "id")?;
-            if id == 0 || !ids.insert(id) {
-                return Err(deadlock_data::Error::new(
-                    "Active hero IDs must be positive and unique",
-                ));
-            }
-        }
-        if ids.is_empty() {
-            return Err(deadlock_data::Error::new("Active hero list is empty"));
-        }
-        Ok(ids)
+        let rows = self.session.get("/v1/assets/heroes", parameters)?;
+        Ok(api_assets::select_active_heroes(&rows)?
+            .into_keys()
+            .collect())
+    }
+
+    /// # Errors
+    /// Returns an error when the versioned item assets are unavailable.
+    pub fn item_assets(&mut self) -> Result<Vec<Value>> {
+        let parameters = self.session.asset_parameters()?;
+        crate::api_session::object_rows(self.session.get("/v1/assets/items", parameters)?, "Item")
     }
 
     /// Returns ability order statistics. A non-empty `item_ids` limits them to players who own

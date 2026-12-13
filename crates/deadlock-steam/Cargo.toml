@@ -19,6 +19,7 @@ serde_json.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
 lz4_flex.workspace = true
+rustix.workspace = true
 ruzstd.workspace = true
 prost.workspace = true
 regex-lite.workspace = true

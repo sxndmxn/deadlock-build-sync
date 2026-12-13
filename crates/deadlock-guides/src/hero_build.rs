@@ -4,10 +4,13 @@ use std::path::Path;
 use deadlock_data::{Error, Patch, Result, atomic_write_json, count_as_f64, date_text, read_json};
 use serde::{Deserialize, Serialize};
 
-use crate::ability_order::first_fully_upgraded_ability;
+use crate::ability_order::{first_fully_upgraded_ability, is_complete_ability_order};
 
-pub const HERO_BUILD_SCHEMA_VERSION: u32 = 12;
-pub const HERO_BUILD_METHOD: &str = "purchase-windows-v1";
+pub const HERO_BUILD_SCHEMA_VERSION: u32 = 13;
+pub const HERO_BUILD_METHOD: &str = "purchase-windows-v2";
+/// Schema 13 uses 12 distinct heroes per match and at most five landmarks per hero.
+const PLAYERS_PER_MATCH: u64 = 12;
+const LANDMARKS_PER_HERO_MATCH: u64 = 5;
 /// The largest number of items in one counter panel.
 pub const MAXIMUM_COUNTER_ITEMS: usize = 4;
 /// A counter phase with a z value below this limit contradicts the counter effect.
@@ -274,6 +277,34 @@ pub struct BuildContrast {
     pub coefficient: f64,
     pub standard_error: f64,
     pub observations: u64,
+    /// Catalogs before schema 13 did not record the match counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<ContrastSupport>,
+}
+
+/// Each match can support only one side of a comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContrastSupport {
+    pub main_matches: u64,
+    pub variant_matches: u64,
+}
+
+impl ContrastSupport {
+    #[must_use]
+    pub fn is_sufficient(self, observations: u64) -> bool {
+        self.has_required_counts(observations, observations)
+    }
+
+    fn has_required_counts(self, observations: u64, hero_matches: u64) -> bool {
+        observations >= 200
+            && self.main_matches >= 20
+            && self.variant_matches >= 20
+            && self
+                .main_matches
+                .checked_add(self.variant_matches)
+                .is_some_and(|total| total <= observations && total <= hero_matches)
+    }
 }
 
 impl BuildContrast {
@@ -286,13 +317,18 @@ impl BuildContrast {
     /// Returns true when the additional build tests better than the main build.
     #[must_use]
     pub fn is_better(&self) -> bool {
-        self.z() >= CONTRAST_BETTER_Z
+        self.has_support() && self.z() >= CONTRAST_BETTER_Z
     }
 
     /// Returns true when the additional build tests worse than the main build.
     #[must_use]
     pub fn is_worse(&self) -> bool {
-        self.z() <= CONTRAST_REMOVAL_Z
+        self.has_support() && self.z() <= CONTRAST_REMOVAL_Z
+    }
+
+    fn has_support(&self) -> bool {
+        self.support
+            .is_some_and(|support| support.is_sufficient(self.observations))
     }
 
     fn validate(&self) -> Result<()> {
@@ -300,7 +336,8 @@ impl BuildContrast {
             || !self.standard_error.is_finite()
             || self.standard_error <= 0.0
             || self.observations == 0
-            || self.is_worse()
+            || !self.z().is_finite()
+            || self.z() <= CONTRAST_REMOVAL_Z
         {
             return Err(Error::new(
                 "Build contrast requires valid values and no worse result than the main build",
@@ -310,13 +347,11 @@ impl BuildContrast {
     }
 }
 
-/// Converts a log-odds change to an approximate win rate change in percentage points.
-///
-/// The slope of the logistic curve is at most one quarter, at a win probability of one half.
-/// Each match has six winners and six losers, so the mean win probability is one half.
+/// Returns the change in percentage points from a 50% baseline.
+/// This equals 100 times the difference between the logistic probability and 0.5.
 #[must_use]
 pub fn log_odds_to_win_points(log_odds: f64) -> f64 {
-    25.0 * log_odds
+    50.0 * (log_odds / 2.0).tanh()
 }
 
 /// One item with the values that place it in the build.
@@ -552,12 +587,26 @@ impl HeroBuild {
             .chain(self.counters.iter_mut().flat_map(|panel| &mut panel.items))
     }
 
+    pub(crate) fn supported_contrast(&self) -> Option<&BuildContrast> {
+        self.main_contrast
+            .as_ref()
+            .filter(|contrast| contrast.has_support())
+    }
+
     /// Returns true when this build is the BEST build of a hero with several builds.
     ///
     /// The BEST build is the additional build with the largest contrast z value of 2 or more.
     /// Without such a build, the main build is the BEST build. A hero with one build has none.
     #[must_use]
     pub fn is_best(&self, catalog: &HeroBuildCatalog) -> bool {
+        self.is_best_with_rule(catalog, BuildContrast::is_better)
+    }
+
+    pub(crate) fn is_best_with_rule(
+        &self,
+        catalog: &HeroBuildCatalog,
+        is_better: impl Fn(&BuildContrast) -> bool,
+    ) -> bool {
         let builds = catalog
             .heroes
             .iter()
@@ -572,7 +621,7 @@ impl HeroBuild {
                 build
                     .main_contrast
                     .as_ref()
-                    .filter(|contrast| contrast.is_better())
+                    .filter(|contrast| is_better(contrast))
                     .map(|contrast| (*build, contrast.z()))
             })
             .max_by(|first, second| first.1.total_cmp(&second.1))
@@ -623,7 +672,8 @@ impl HeroBuildCatalog {
             | (7, "item-effect-variants-v2")
             | (8 | 9, "item-effect-counters-v1")
             | (10, "item-effect-contrasts-v1")
-            | (11, "inventory-effects-v1") => true,
+            | (11, "inventory-effects-v1")
+            | (12, "purchase-windows-v1") => true,
             _ => false,
         };
         self.rules().validate()?;
@@ -672,12 +722,69 @@ impl HeroBuildCatalog {
                 return Err(Error::new("Current builds require a key ability name"));
             }
             validate_hero(hero)?;
-            if current {
+            if self.schema_version >= 12 {
                 validate_purchase_targets(hero)?;
             }
             validate_counters(hero, &targets)?;
         }
-        validate_purchase_statistics(self, self.schema_version >= 10)
+        if self
+            .heroes
+            .iter()
+            .filter(|hero| hero.variant_id.is_none())
+            .count()
+            != names.len()
+        {
+            return Err(Error::new("Each hero requires exactly one main build"));
+        }
+        let hero_matches = validate_purchase_statistics(self, self.schema_version >= 10)?;
+        self.validate_comparison_counts(current, &hero_matches)
+    }
+
+    fn validate_comparison_counts(
+        &self,
+        current: bool,
+        hero_matches: &BTreeMap<u64, u64>,
+    ) -> Result<()> {
+        let main_counts = self
+            .heroes
+            .iter()
+            .filter(|hero| hero.variant_id.is_none())
+            .map(|hero| (hero.hero_id, hero.evaluation.observations))
+            .collect::<BTreeMap<_, _>>();
+        for hero in &self.heroes {
+            if current {
+                let matches = hero_matches[&hero.hero_id];
+                if matches > self.cohort.player_matches / PLAYERS_PER_MATCH
+                    || hero.evaluation.observations
+                        > matches.saturating_mul(LANDMARKS_PER_HERO_MATCH)
+                {
+                    return Err(Error::new(format!(
+                        "Build {} exceeds the available hero matches or evaluation states",
+                        hero.path_id()
+                    )));
+                }
+            }
+            // Both evaluation counts bound the comparison. Tied matches can add states without support.
+            let Some(contrast) = &hero.main_contrast else {
+                continue;
+            };
+            match (current, contrast.support) {
+                (false, None) => {}
+                (true, Some(support))
+                    if support.has_required_counts(
+                        contrast.observations,
+                        hero_matches[&hero.hero_id],
+                    ) && contrast.observations <= hero.evaluation.observations
+                        && contrast.observations <= main_counts[&hero.hero_id] => {}
+                _ => {
+                    return Err(Error::new(format!(
+                        "Build {} has inconsistent comparison counts",
+                        hero.path_id()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -715,7 +822,10 @@ fn validate_purchase_targets(hero: &HeroBuild) -> Result<()> {
     Ok(())
 }
 
-fn validate_purchase_statistics(catalog: &HeroBuildCatalog, required: bool) -> Result<()> {
+fn validate_purchase_statistics(
+    catalog: &HeroBuildCatalog,
+    required: bool,
+) -> Result<BTreeMap<u64, u64>> {
     let mut hero_counts = BTreeMap::new();
     let mut item_counts = BTreeMap::new();
     for hero in &catalog.heroes {
@@ -744,11 +854,16 @@ fn validate_purchase_statistics(catalog: &HeroBuildCatalog, required: bool) -> R
             }
         }
     }
-    Ok(())
+    Ok(hero_counts)
 }
 
 fn validate_hero(hero: &HeroBuild) -> Result<()> {
     validate_variant_id(hero.variant_id.as_deref())?;
+    if !hero.ability_ids.is_empty() && !is_complete_ability_order(&hero.ability_ids) {
+        return Err(Error::new(
+            "A complete ability order requires four upgrades for each of four abilities",
+        ));
+    }
     if hero.generic
         && (hero.variant_id.is_some() || hero.evaluation.confidence != Confidence::Limited)
     {
@@ -781,8 +896,7 @@ fn validate_hero(hero: &HeroBuild) -> Result<()> {
             context()
         )));
     }
-    let mut items = BTreeSet::new();
-    for item in hero.core.iter().chain(&hero.situational) {
+    for item in hero.items() {
         if let Some(target) = &item.imbue_target {
             target.validate()?;
             if !hero.ability_ids.contains(&target.ability_id) {
@@ -791,6 +905,9 @@ fn validate_hero(hero: &HeroBuild) -> Result<()> {
                 ));
             }
         }
+    }
+    let mut items = BTreeSet::new();
+    for item in hero.core.iter().chain(&hero.situational) {
         if !items.insert(item.item_id)
             || !(1..=4).contains(&item.tier)
             || !(0.0..=1.0).contains(&item.adoption)
@@ -855,7 +972,7 @@ pub fn is_build_path(path: &str) -> bool {
 
 fn validate_variant_id(variant: Option<&str>) -> Result<()> {
     if let Some(variant) = variant
-        && (variant.len() > 80 || !is_build_path(variant))
+        && (variant == "main" || variant.len() > 80 || !is_build_path(variant))
     {
         return Err(Error::new(
             "Build variant requires 1 to 80 lowercase letters, digits, or hyphens",

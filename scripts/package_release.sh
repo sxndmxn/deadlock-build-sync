@@ -30,6 +30,7 @@ mkdir "$package_directory"
 cp "$binary_path" "$package_directory/deadlock-build-sync"
 cp "$repository_directory/LICENSE" "$repository_directory/README.md" "$package_directory/"
 cp "$repository_directory/crates/deadlock-steam/THIRD_PARTY_NOTICES.md" "$package_directory/"
+cp "$repository_directory/crates/deadlock-analysis/DUCKDB_NOTICES.txt" "$package_directory/"
 mkdir -p "$repository_directory/dist"
 archive_path="$repository_directory/dist/$package_name.tar.gz"
 tar -C "$temporary_directory" -czf "$archive_path" "$package_name"
@@ -41,6 +42,8 @@ cd "$inspection_directory/$package_name"
 test -s LICENSE
 test -s README.md
 test -s THIRD_PARTY_NOTICES.md
+test -s DUCKDB_NOTICES.txt
+cmp "$repository_directory/crates/deadlock-analysis/DUCKDB_NOTICES.txt" DUCKDB_NOTICES.txt
 cmp "$repository_directory/crates/deadlock-steam/THIRD_PARTY_NOTICES.md" THIRD_PARTY_NOTICES.md
 test "$(./deadlock-build-sync --version)" = "$version_output"
 ./deadlock-build-sync --help >/dev/null

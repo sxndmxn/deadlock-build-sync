@@ -91,5 +91,13 @@ fn main() -> Result<()> {
         .iter()
         .find(|(command, _)| *command == name)
         .ok_or_else(|| Error::new(usage()))?;
-    experiment(&RunPaths::open(Path::new(directory))?, options)
+    let path = Path::new(directory);
+    let lock = std::fs::File::open(path.join(".refresh.lock"))?;
+    lock.try_lock_shared()
+        .map_err(|error| Error::new(format!("Cannot lock this run for research. {error}")))?;
+    let paths = RunPaths::open(path)?;
+    if !deadlock_analysis::RunManifest::read(&paths)?.completed {
+        return Err(Error::new("Research requires a complete analysis run"));
+    }
+    experiment(&paths, options)
 }

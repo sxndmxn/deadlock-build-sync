@@ -8,7 +8,7 @@ use deadlock_steam::{
 };
 use serde_json::{Value, json};
 
-use crate::artifact_transaction::{ArtifactTransaction, CATALOG_FILE};
+use crate::artifact_transaction::{ArtifactTransaction, CATALOG_FILE, read_catalog};
 use crate::build_workflow::{catalog_snapshot, describe_staleness};
 
 /// Reports whether the generated builds match the current game and whether Steam has them.
@@ -29,33 +29,48 @@ pub fn build_freshness_report(
             build_stage("hero_builds", "unavailable", &error.to_string()),
             None,
         )
-    } else if path.is_file() {
-        match HeroBuildCatalog::read(&path) {
-            Ok(catalog) => match describe_staleness(&catalog, base_url) {
-                Err(error) => (
-                    build_stage("hero_builds", "unavailable", &error.to_string()),
-                    Some(catalog),
-                ),
-                Ok(Some(reason)) => (build_stage("hero_builds", "stale", &reason), Some(catalog)),
-                Ok(None) => (
-                    build_stage(
-                        "hero_builds",
-                        "current",
-                        &format!("Validated {} hero builds", catalog.heroes.len()),
-                    ),
-                    Some(catalog),
-                ),
-            },
-            Err(error) => (
-                build_stage("hero_builds", "malformed", &error.to_string()),
+    } else {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                build_stage("hero_builds", "missing", &path.display().to_string()),
                 None,
             ),
+            Err(error) => (
+                build_stage("hero_builds", "unavailable", &error.to_string()),
+                None,
+            ),
+            Ok(metadata) if !metadata.is_file() => (
+                build_stage(
+                    "hero_builds",
+                    "malformed",
+                    &format!("Expected a regular catalog file at {}", path.display()),
+                ),
+                None,
+            ),
+            Ok(_) => match read_catalog(directory) {
+                Ok(catalog) => match describe_staleness(&catalog, base_url) {
+                    Err(error) => (
+                        build_stage("hero_builds", "unavailable", &error.to_string()),
+                        Some(catalog),
+                    ),
+                    Ok(Some(reason)) => {
+                        (build_stage("hero_builds", "stale", &reason), Some(catalog))
+                    }
+                    Ok(None) => (
+                        build_stage(
+                            "hero_builds",
+                            "current",
+                            &format!("Validated {} hero builds", catalog.heroes.len()),
+                        ),
+                        Some(catalog),
+                    ),
+                },
+                Err(error) => (
+                    build_stage("hero_builds", "malformed", &error.to_string()),
+                    None,
+                ),
+            },
         }
-    } else {
-        (
-            build_stage("hero_builds", "missing", &path.display().to_string()),
-            None,
-        )
     };
     let installed = match (location, &catalog) {
         (Err(error), _) => build_stage("installed_cache", "unavailable", &error.to_string()),

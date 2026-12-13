@@ -59,6 +59,8 @@ if [ -n "$python_paths" ]; then
     exit 1
 fi
 
+cargo deny --locked check --deny warnings
+cargo deny --locked --target wasm32-unknown-unknown check advisories --deny warnings
 cargo fmt --all --check
 cargo lint
 arch-lint --config arch-lint.toml check --engine syn .
@@ -74,11 +76,11 @@ cli_path="$debug_directory/deadlock-build-sync"
 for command in sync build install status restore; do
     "$cli_path" "$command" --help >/dev/null
 done
-cargo deny --locked check --deny warnings
 
 if "$check_release"; then
     cargo build --package deadlock-build-sync --release --locked
     release_binary=$(realpath "${CARGO_TARGET_DIR:-target}/release/deadlock-build-sync")
-    sh scripts/package_release.sh "$release_binary" x86_64-unknown-linux-gnu
+    host_target=$(rustc -vV | awk '/^host:/ {print $2}')
+    sh scripts/package_release.sh "$release_binary" "$host_target"
 fi
 printf 'Repository checks passed.\n'

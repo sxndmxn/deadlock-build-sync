@@ -28,6 +28,7 @@ fn check_build_variants() -> Result<()> {
     let catalog = create_variant_catalog()?;
     check_duplicate_paths(&catalog)?;
     check_build_contrasts(&catalog)?;
+    check_counter_imbues(&catalog)?;
     check_variant_exports(&catalog)?;
     check_variant_installation(&catalog)
 }
@@ -44,9 +45,11 @@ fn create_variant_catalog() -> Result<HeroBuildCatalog> {
         ));
     }
     catalog.schema_version = HERO_BUILD_SCHEMA_VERSION;
+    catalog.cohort.player_matches = 1200;
     catalog.method = HERO_BUILD_METHOD.into();
     catalog.rules = Some(BuildRules::default());
     for build in &mut catalog.heroes {
+        build.evaluation.observations = 200;
         for item in build.core.iter_mut().chain(&mut build.situational) {
             item.statistics = Some(ItemStatistics {
                 hero_matches: 100,
@@ -119,6 +122,11 @@ fn check_duplicate_paths(catalog: &HeroBuildCatalog) -> Result<()> {
     build.hero_id = 2;
     build.hero_name = "Second hero".into();
     other_hero.heroes.push(build);
+    assert!(other_hero.validate().is_err());
+    let mut main = other_hero.heroes[0].clone();
+    main.hero_id = 2;
+    main.hero_name = "Second hero".into();
+    other_hero.heroes.push(main);
     other_hero.validate()
 }
 
@@ -148,12 +156,19 @@ fn check_build_contrasts(catalog: &HeroBuildCatalog) -> Result<()> {
         Some(BuildContrast {
             coefficient,
             standard_error: 0.1,
-            observations: 500,
+            observations: 200,
+            support: Some(deadlock_guides::ContrastSupport {
+                main_matches: 20,
+                variant_matches: 20,
+            }),
         })
     };
     let mut better = catalog.clone();
     better.heroes[2].main_contrast = contrast(0.3);
     better.validate()?;
+    check_contrast_support(&better)?;
+    check_comparison_counts(&better)?;
+    check_win_rate_differences(&better)?;
     if better.heroes[0].is_best(&better) || !better.heroes[2].is_best(&better) {
         return Err(Error::new(
             "An additional build that tests better did not become the BEST build",
@@ -164,7 +179,7 @@ fn check_build_contrasts(catalog: &HeroBuildCatalog) -> Result<()> {
     if !presentation
         .content()
         .description
-        .contains("WIN RATE VS MAIN BUILD: +7.5 pts, z=3.0\n")
+        .contains("WIN RATE VS MAIN BUILD: +7.4 pts, z=3.0\n")
     {
         return Err(Error::new(
             "The Steam build omitted its win rate against the main build",
@@ -186,6 +201,149 @@ fn check_build_contrasts(catalog: &HeroBuildCatalog) -> Result<()> {
             "A current catalog without selection rules passed validation",
         ));
     }
+    Ok(())
+}
+
+fn check_comparison_counts(catalog: &HeroBuildCatalog) -> Result<()> {
+    for (main, variant) in [(0, 0), (199, 200), (200, 199)] {
+        let mut invalid = catalog.clone();
+        invalid.heroes[0].evaluation.observations = main;
+        invalid.heroes[2].evaluation.observations = variant;
+        assert!(invalid.validate().is_err());
+    }
+    let mut excessive = catalog.clone();
+    let support = excessive.heroes[2]
+        .main_contrast
+        .as_mut()
+        .and_then(|contrast| contrast.support.as_mut())
+        .ok_or_else(|| Error::new("Missing comparison support"))?;
+    support.variant_matches = 81;
+    assert!(excessive.validate().is_err());
+    let mut missing_match = catalog.clone();
+    missing_match.cohort.player_matches = 1199;
+    assert!(missing_match.validate().is_err());
+
+    // The 40 matches with a net preference do not include the 60 tied matches.
+    let mut tied = catalog.clone();
+    for build in &mut tied.heroes {
+        build.evaluation.observations = 500;
+    }
+    tied.heroes[2]
+        .main_contrast
+        .as_mut()
+        .ok_or_else(|| Error::new("Missing comparison"))?
+        .observations = 500;
+    tied.validate()?;
+    for index in 0..3 {
+        let mut invalid = tied.clone();
+        invalid.heroes[index].evaluation.observations += 1;
+        assert!(invalid.validate().is_err());
+    }
+    let mut reordered = catalog.clone();
+    reordered.heroes.reverse();
+    reordered.validate()
+}
+
+fn check_win_rate_differences(catalog: &HeroBuildCatalog) -> Result<()> {
+    let previous = catalog.render_legacy_build_markdown(&catalog.heroes[2])?;
+    assert!(previous.contains("about +7.5 percentage points"));
+    assert!(previous.contains("Agreement coefficient +0.00 ± 0.00"));
+    for (coefficient, expected) in [(5.635_978, "+49.6"), (-5.635_978, "-49.6")] {
+        let mut changed = catalog.clone();
+        let build = &mut changed.heroes[2];
+        let contrast = build
+            .main_contrast
+            .as_mut()
+            .ok_or_else(|| Error::new("Missing comparison"))?;
+        contrast.coefficient = coefficient;
+        contrast.standard_error = 4.0;
+        build.evaluation.agreement_coefficient = coefficient;
+        build.evaluation.standard_error = 4.0;
+        build.evaluation.confidence = deadlock_guides::Confidence::classify(coefficient, 4.0);
+        changed.validate()?;
+        let variant = &changed.heroes[2];
+        let presentation = build_hero_presentation(variant, &changed, "snapshot", "Reference")?;
+        let description = &presentation.content().description;
+        assert!(description.contains(&format!("WIN RATE VS MAIN BUILD: {expected} pts")));
+        assert!(description.contains(&format!("WIN RATE VS NO CORE: {expected} pts")));
+        let markdown = deadlock_guides::render_build_markdown(variant, &changed)?;
+        assert!(markdown.contains(&format!("about {expected} percentage points")));
+        assert!(markdown.contains(&format!("about {expected} points")));
+        assert!(markdown.contains("50% baseline"));
+    }
+    Ok(())
+}
+
+fn check_counter_imbues(catalog: &HeroBuildCatalog) -> Result<()> {
+    use deadlock_guides::{
+        CounterEvidence, CounterPanel, CounterPhase, CounterTarget, ImbueTarget,
+    };
+
+    let mut catalog = catalog.clone();
+    let target = CounterTarget::Weapon;
+    catalog.counter_evidence.push(CounterEvidence {
+        target,
+        phases: vec![CounterPhase {
+            phase_s: 1200,
+            coefficient: 0.1,
+            standard_error: 0.1,
+            observations: 100,
+        }],
+    });
+    let items = catalog.heroes[0].situational.clone();
+    catalog.heroes[0]
+        .counters
+        .push(CounterPanel { target, items });
+    catalog.validate()?;
+    for (ability_id, matches) in [(99_001, 20), (102, 0)] {
+        catalog.heroes[0].counters[0].items[0].imbue_target = Some(ImbueTarget {
+            ability_id,
+            matches,
+            observations: 20,
+        });
+        assert!(catalog.validate().is_err());
+    }
+    Ok(())
+}
+
+fn check_contrast_support(catalog: &HeroBuildCatalog) -> Result<()> {
+    let mut document = serde_json::to_value(catalog)?;
+    document["heroes"][2]["main_contrast"]["support"]["main_matches"] = 19.into();
+    assert!(
+        serde_json::from_value::<HeroBuildCatalog>(document.clone())?
+            .validate()
+            .is_err()
+    );
+    document["heroes"][2]["main_contrast"]
+        .as_object_mut()
+        .ok_or_else(|| Error::new("Missing comparison"))?
+        .remove("support");
+    document["schema_version"] = 12.into();
+    document["cohort"]["player_matches"] = 100.into();
+    document["method"] = "purchase-windows-v1".into();
+    let legacy: HeroBuildCatalog = serde_json::from_value(document.clone())?;
+    legacy.validate()?;
+    assert_eq!(serde_json::to_value(&legacy)?, document);
+    assert!(legacy.heroes[0].is_best(&legacy));
+    let variant = &legacy.heroes[2];
+    let presentation = build_hero_presentation(variant, &legacy, "snapshot", "Reference")?;
+    assert!(
+        presentation
+            .content()
+            .description
+            .contains("Comparison unavailable")
+    );
+    let markdown = deadlock_guides::render_build_markdown(variant, &legacy)?;
+    assert!(markdown.contains("Comparison unavailable"));
+    assert!(!markdown.contains("Contrast with the main build"));
+    let previous = legacy.render_legacy_build_markdown(variant)?;
+    assert!(previous.starts_with("# BEST Early item build"));
+    assert!(previous.contains("about +7.5 percentage points"));
+    assert!(
+        legacy
+            .render_legacy_build_markdown(&legacy.heroes[1])?
+            .contains("too few test matches")
+    );
     Ok(())
 }
 
@@ -258,7 +416,13 @@ fn check_variant_installation(catalog: &HeroBuildCatalog) -> Result<()> {
         encode_kv3(&create_cache(&create_snapshot())?)?,
     )?;
     let original = read_cache(&location.cache_path)?;
-    let update = prepare_variants(&original, catalog)?;
+    let directory = root.path().join("artifacts");
+    let generate = || -> Result<HeroBuildCatalog> {
+        write_build_artifacts(&directory, catalog)?;
+        HeroBuildCatalog::read(&directory.join(CATALOG_FILE))
+    };
+    let first = generate()?;
+    let update = prepare_variants(&original, &first)?;
     if update.created() != 3 || update.build_ids().values().collect::<BTreeSet<_>>().len() != 3 {
         return Err(Error::new(
             "Steam did not allocate three distinct build IDs for one hero",
@@ -276,7 +440,9 @@ fn check_variant_installation(catalog: &HeroBuildCatalog) -> Result<()> {
     }
     let installed = read_cache(&location.cache_path)?;
     check_variant_comparison(&installed, catalog)?;
-    let repeated = prepare_variants(&installed, catalog)?;
+    let second = generate()?;
+    assert_eq!(first, second);
+    let repeated = prepare_variants(&installed, &second)?;
     let result = install_cache_update(&location, &repeated, &state, &StoppedProcesses)?;
     if result.changed
         || result.backup_directory.is_some()
