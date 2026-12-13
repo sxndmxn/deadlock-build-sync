@@ -15,7 +15,7 @@ pub use artifact::{atomic_write, atomic_write_json, home_directory, read_json, s
 pub use error::{Error, Result};
 pub use execution_trace::{TraceSession, trace_operation};
 pub use json::{
-    array, canonical_json, fingerprint, integer, object, sha256, text, validate_sha256,
+    array, canonical_json, file_sha256, fingerprint, integer, object, sha256, text, validate_sha256,
 };
 pub use patch::{Patch, PatchPost};
 pub use rank::{Rank, RankRange};

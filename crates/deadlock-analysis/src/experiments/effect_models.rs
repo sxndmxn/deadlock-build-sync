@@ -10,6 +10,7 @@ use crate::item_effects::{
 use crate::landmarks::PHASES;
 use crate::refresh_configuration::{ExtractionResources, RunPaths};
 use crate::ridge_logistic::{FeatureRow, logistic};
+use crate::run_inputs::ResearchSample;
 use crate::run_study::RunStudy;
 
 /// One item effect estimate for one hero, phase, and match sample.
@@ -39,17 +40,26 @@ pub fn estimate_split_item_effects(
     resources: ExtractionResources,
 ) -> Result<Vec<ItemEffectRow>> {
     let study = RunStudy::load(paths, resources)?;
-    let (even, odd): (Vec<_>, Vec<_>) = study
-        .states()
-        .iter()
-        .filter(|state| !state.is_test())
+    let development = study.development();
+    let samples = ResearchSample::open(paths, resources, &development)?;
+    fit_split_samples(development, &samples, study.catalog())
+}
+
+fn fit_split_samples(
+    development: Vec<&LandmarkState>,
+    samples: &ResearchSample,
+    items: &ItemCatalog,
+) -> Result<Vec<ItemEffectRow>> {
+    let (even, odd): (Vec<_>, Vec<_>) = development
+        .into_iter()
         .partition(|state| state.match_id % 2 == 0);
     let mut rows = Vec::new();
     for (sample, states) in [("even", even), ("odd", odd)] {
         eprintln!("Estimating item effects for sample {sample}");
-        let table = estimate_item_effects(&states, study.catalog(), &PHASES)?;
+        let (catalog, _) = samples.inputs(&states, items)?;
+        let table = estimate_item_effects(&states, &catalog, &PHASES)?;
         for ((hero_id, phase_s), effects) in &table {
-            for (column, item) in study.catalog().items.iter().enumerate() {
+            for (column, item) in catalog.items.iter().enumerate() {
                 rows.push(ItemEffectRow {
                     sample,
                     hero_id: *hero_id,
@@ -260,4 +270,103 @@ fn compare_match_losses(
         difference_standard_error: (variance * matches).sqrt() / states,
         observations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api_inputs::ApiInputs;
+    use crate::build_evaluation::create_test_state;
+    use crate::database::{AnalysisDatabase, Parameters};
+    use crate::inventory_effects::read_progressions;
+    use crate::item_effects::ItemAsset;
+    use crate::item_imbues::read_imbues;
+    use duckdb::types::Value as SqlValue;
+    use serde_json::json;
+
+    fn create_split_inputs(odd_target: u64) -> Result<(ResearchSample, ItemCatalog)> {
+        let database = AnalysisDatabase::open(
+            std::path::Path::new(":memory:"),
+            ExtractionResources {
+                memory_limit_mb: 128,
+                threads: 1,
+            },
+        )?;
+        database.execute(
+            "CREATE TABLE match_folds AS SELECT i AS match_id, 'development' AS fold FROM range(40) AS matches(i);
+            CREATE TABLE purchases AS
+            SELECT i AS match_id, 1 AS hero_id, 42 AS item_id, 80 AS average_badge,
+                false AS calibration, 1 AS item_purchase_ordinal, 500 AS buy_time,
+                8000 AS own_net_worth_at_buy,
+                CASE WHEN i%2=0 THEN 101 ELSE $odd_target END AS imbued_ability_id
+            FROM range(20) AS matches(i)",
+            &Parameters::from([("odd_target".into(), SqlValue::UBigInt(odd_target))]),
+        )?;
+        let parameters = Parameters::from([
+            ("minimum_badge".into(), SqlValue::UInt(60)),
+            ("maximum_badge".into(), SqlValue::UInt(110)),
+        ]);
+        let mut catalog = ItemCatalog::new(vec![ItemAsset {
+            item_id: 42,
+            item_name: "Item".into(),
+            class_name: "item".into(),
+            tier: 3,
+            cost: 3200,
+            component_items_json: "[]".into(),
+            slot: "spirit".into(),
+            is_active: false,
+        }])?;
+        let heroes = json!([{"id":1}]);
+        let orders = ApiInputs::from_orders(
+            1,
+            vec![json!({
+                "abilities": [101,102,103,104,101,101,101,102,102,102,103,103,103,104,104,104],
+                "avg_upgrade_times_s": vec![300; 16],
+                "matches":20,"wins":10,"losses":10,
+            })],
+        );
+        let imbues = read_imbues(&database, &parameters, true)?;
+        assert_eq!(imbues[&(1, 42)].validate().is_ok(), odd_target == 101);
+        catalog.progression = read_progressions(&heroes, &orders, &imbues)?;
+        Ok((
+            ResearchSample::from_database(database, parameters, heroes),
+            catalog,
+        ))
+    }
+
+    #[test]
+    fn isolate_ten_imbue_purchases_in_each_sample() -> Result<()> {
+        let mut states = (0..40).map(create_test_state).collect::<Vec<_>>();
+        for state in &mut states {
+            state.fold = "development".into();
+            if state.match_id < 20 {
+                state.item_ids.push(42);
+            }
+            state.won = state.match_id < 20;
+        }
+        let development = states.iter().collect::<Vec<_>>();
+        let (samples, items) = create_split_inputs(101)?;
+        let (changed_samples, changed_items) = create_split_inputs(102)?;
+        let even = development
+            .iter()
+            .copied()
+            .filter(|state| state.match_id % 2 == 0)
+            .collect::<Vec<_>>();
+        let combined = estimate_item_effects(&even, &items, &PHASES)?;
+        let changed = estimate_item_effects(&even, &changed_items, &PHASES)?;
+        assert_ne!(combined[&(0, 1800)].effects, changed[&(0, 1800)].effects);
+        let first = fit_split_samples(development.clone(), &samples, &items)?;
+        let second = fit_split_samples(development, &changed_samples, &changed_items)?;
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        for (initial, revised) in first.iter().zip(second) {
+            assert_eq!(initial.observations, 20);
+            assert_eq!(initial.effect.to_bits(), revised.effect.to_bits());
+            assert_eq!(
+                initial.effect.to_bits(),
+                changed[&(0, 1800)].effects[0].to_bits()
+            );
+        }
+        Ok(())
+    }
 }

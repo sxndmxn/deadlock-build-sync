@@ -5,6 +5,41 @@ use deadlock_data::{Error, Result};
 const MAXIMUM_ITERATIONS: usize = 30;
 const CONVERGENCE_STEP: f64 = 1e-7;
 
+const MATRIX_BUDGET: usize = 512 * 1024 * 1024;
+static ALLOCATED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Reserve the Hessian and its Cholesky factor for the lifetime of a fit.
+#[derive(Debug)]
+pub struct MatrixReservation(usize);
+impl MatrixReservation {
+    pub fn acquire(width: usize) -> Result<Self> {
+        let bytes = width
+            .checked_mul(width)
+            .and_then(|count| count.checked_mul(2 * size_of::<f64>()))
+            .filter(|bytes| *bytes <= MATRIX_BUDGET)
+            .ok_or_else(|| Error::new("Regression matrices exceed the 512 MiB limit"))?;
+        let failure = |_| Error::new("Matrix allocation lock failed");
+        let used = ALLOCATED.lock().map_err(failure)?;
+        let mut used = AVAILABLE
+            .wait_while(used, |used| *used > MATRIX_BUDGET - bytes)
+            .map_err(failure)?;
+        *used += bytes;
+        drop(used);
+        Ok(Self(bytes))
+    }
+}
+impl Drop for MatrixReservation {
+    fn drop(&mut self) {
+        let mut used = ALLOCATED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *used -= self.0;
+        drop(used);
+        AVAILABLE.notify_all();
+    }
+}
+
 /// One observation with sparse feature values and a binary outcome.
 #[derive(Clone, Debug)]
 pub struct FeatureRow {
@@ -20,10 +55,11 @@ pub struct CoefficientEstimate {
 }
 
 /// Coefficients and the penalized Hessian at the solution.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RidgeFit {
     pub coefficients: Vec<f64>,
     hessian: Vec<f64>,
+    _reservation: MatrixReservation,
 }
 
 impl RidgeFit {
@@ -113,6 +149,7 @@ pub fn fit_ridge_logistic(
     {
         return Err(Error::new("Feature index exceeds the coefficient count"));
     }
+    let reservation = MatrixReservation::acquire(width)?;
     let mut coefficients = prior.to_vec();
     let mut hessian = vec![0.0; width * width];
     for _ in 0..MAXIMUM_ITERATIONS {
@@ -125,6 +162,7 @@ pub fn fit_ridge_logistic(
             return Ok(RidgeFit {
                 coefficients,
                 hessian,
+                _reservation: reservation,
             });
         }
         let loss = penalized_loss(rows, &coefficients, prior, penalty);
@@ -262,6 +300,12 @@ fn solve_cholesky(matrix: &[f64], width: usize, right: &[f64]) -> Result<Vec<f64
 mod tests {
     use super::{FeatureRow, fit_ridge_logistic, logistic};
     use deadlock_data::Result;
+
+    #[test]
+    fn check_matrix_budget() {
+        assert!(super::MatrixReservation::acquire(usize::MAX).is_err());
+        assert!(super::MatrixReservation::acquire(5793).is_err());
+    }
 
     #[test]
     fn fit_large_grouped_outcomes() -> Result<()> {

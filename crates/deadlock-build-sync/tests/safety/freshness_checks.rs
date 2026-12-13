@@ -64,6 +64,19 @@ fn check_installation_freshness() -> Result<()> {
             case == "unavailable",
         )?;
     }
+    let mut foreign = catalog.clone();
+    for id in &mut foreign.heroes[0].ability_ids {
+        if *id == 104 {
+            *id = 105;
+        }
+    }
+    check_rejected_installation(
+        &location,
+        &foreign,
+        &patches,
+        "Invalid ability order",
+        false,
+    )?;
     catalog.schema_version = 0;
     require_installation_error(
         &location,
@@ -105,6 +118,11 @@ fn check_rejected_installation(
             200,
             json!([{"id":1,"player_selectable":true}]),
         ));
+        responses.push((
+            "/v1/assets/items?client_version=1",
+            200,
+            Value::Array(reference_assets()),
+        ));
     }
     with_reference_api(responses, |base_url| {
         require_installation_error(location, catalog, base_url, expected)
@@ -141,7 +159,7 @@ fn check_source_requests() -> Result<()> {
     Ok(())
 }
 
-fn with_reference_api<T>(
+pub fn with_reference_api<T>(
     responses: Vec<(&'static str, u16, Value)>,
     request: impl FnOnce(&str) -> Result<T>,
 ) -> Result<T> {
@@ -168,7 +186,17 @@ fn require_installation_error(
     base_url: &str,
     expected: &str,
 ) -> Result<()> {
-    match install_catalog(location, catalog, "Reference player", base_url) {
+    let artifacts = tempfile::tempdir()?;
+    if catalog.schema_version != 0 {
+        catalog.write(&artifacts.path().join("hero-builds.json"))?;
+    }
+    match install_catalog(
+        artifacts.path(),
+        location,
+        catalog,
+        "Reference player",
+        base_url,
+    ) {
         Err(error) if error.to_string().contains(expected) => Ok(()),
         result => Err(Error::new(format!(
             "Installation did not return {expected}: {result:?}"
@@ -193,6 +221,7 @@ fn accept_request(listener: &TcpListener) -> Result<TcpStream> {
 }
 
 fn respond(mut stream: TcpStream, path: &str, status: u16, document: &Value) -> Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(&mut stream);
@@ -286,7 +315,21 @@ fn check_status_exit_codes() -> Result<()> {
         ));
     }
     fs::create_dir(&artifacts)?;
-    fs::write(artifacts.join("hero-builds.json"), b"not a catalog")?;
+    let path = artifacts.join("hero-builds.json");
+    fs::create_dir(&path)?;
+    let (code, report) = build_freshness_report(
+        &artifacts,
+        "http://127.0.0.1:1",
+        Ok(CacheLocation {
+            account_id: 7,
+            cache_path: root.path().join("cached_hero_builds.kv3"),
+            app_directory: root.path().into(),
+        }),
+    )?;
+    assert_eq!(code, 1);
+    assert_eq!(states(&report)[0], "malformed");
+    fs::remove_dir(&path)?;
+    fs::write(&path, b"not a catalog")?;
     let (code, report) = build_freshness_report(
         &artifacts,
         "http://127.0.0.1:1",
@@ -298,4 +341,125 @@ fn check_status_exit_codes() -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn reference_assets() -> Vec<Value> {
+    let mut assets = (101..=104)
+        .map(|id| json!({"id":id,"type":"ability","ability_type":"signature","hero":1}))
+        .collect::<Vec<_>>();
+    for (id, name, tier, cost) in [
+        (10, "Reference core item", 3, 3200),
+        (16, "Reference ordinary item", 1, 800),
+        (17, "Reference situational item", 2, 1600),
+    ] {
+        assets.push(json!({
+            "id":id, "type":"upgrade", "shopable":true, "cost":cost, "item_tier":tier,
+            "name":name, "class_name":format!("item_{id}"), "imbue":"imbue_active",
+        }));
+    }
+    assets
+}
+
+#[test]
+fn reject_a_superseded_or_edited_catalog_before_reading_steam() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifacts = root.path().join("artifacts");
+    let location = CacheLocation {
+        account_id: 7,
+        cache_path: root.path().join("cached_hero_builds.kv3"),
+        app_directory: root.path().into(),
+    };
+    let patches = json!([{"title":"Reference patch","pub_date":"2026-10-10T00:00:00Z",
+        "source":"steam","guid":"reference-patch","content":"Reference changes"}]);
+    let mut selected: HeroBuildCatalog = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/imbue-catalog.json"
+    ))?;
+    selected.patch = parse_patch_feed(&patches, None)?;
+    let mut published = selected.clone();
+    published.heroes[0].title = "New publication".into();
+    deadlock_build_sync::write_build_artifacts(&artifacts, &published)?;
+    for expected in ["catalog changed", "catalog differs"] {
+        let responses = vec![
+            ("/v1/assets/client-versions", 200, json!([1])),
+            ("/v2/patches", 200, patches.clone()),
+            (
+                "/v1/assets/heroes?client_version=1&only_active=true",
+                200,
+                json!([{"id":1,"player_selectable":true}]),
+            ),
+            (
+                "/v1/assets/items?client_version=1",
+                200,
+                Value::Array(reference_assets()),
+            ),
+        ];
+        let error = with_reference_api(responses, |url| {
+            install_catalog(&artifacts, &location, &selected, "Reference player", url)
+        })
+        .err()
+        .ok_or_else(|| Error::new("Installation accepted stale or edited artifacts"))?;
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(!location.cache_path.try_exists()?);
+        selected.write(&artifacts.join("hero-builds.json"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn validate_every_shop_item_and_imbue_against_the_client() -> Result<()> {
+    let catalog: HeroBuildCatalog = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/imbue-catalog.json"
+    ))?;
+    let mut assets = reference_assets();
+    deadlock_analysis::validate_catalog_assets(&catalog, &assets)?;
+    assets[4]["imbue"] = json!("none");
+    assets[5]["disabled"] = json!(true);
+    assets[6]["cost"] = json!(100);
+    let error = deadlock_analysis::validate_catalog_assets(&catalog, &assets)
+        .err()
+        .ok_or_else(|| Error::new("Installation accepted invalid item references"))?
+        .to_string();
+    for message in ["imbue ability 101", "shop item 16", "shop item 17"] {
+        assert!(error.contains(message), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn require_cumulative_funds_and_credit_a_component_once() -> Result<()> {
+    let mut catalog: HeroBuildCatalog = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/imbue-catalog.json"
+    ))?;
+    catalog.schema_version = 12;
+    catalog.method = "purchase-windows-v1".into();
+    catalog.rules = Some(deadlock_guides::BuildRules::default());
+    let build = &mut catalog.heroes[0];
+    for item in build.items_mut() {
+        item.statistics = Some(deadlock_guides::ItemStatistics {
+            hero_matches: 100,
+            buyer_matches: 50,
+            buyer_wins: 25,
+        });
+    }
+    build.core.reverse();
+    for item in &mut build.core {
+        item.soul_window = [800, 5000];
+        item.target_net_worth = Some(3200);
+    }
+    build.power_spike_net_worth = 3200;
+    let mut assets = reference_assets();
+    catalog.validate()?;
+    assert!(deadlock_analysis::validate_catalog_assets(&catalog, &assets).is_err());
+    assets[4]["component_items"] = json!(["item_16"]);
+    deadlock_analysis::validate_catalog_assets(&catalog, &assets)?;
+    let build = &mut catalog.heroes[0];
+    let mut third = build.situational.remove(0);
+    third.target_net_worth = Some(4000);
+    third.soul_window = [1600, 5000];
+    build.core.push(third);
+    assets[6]["component_items"] = json!(["item_16"]);
+    catalog.validate()?;
+    assert!(deadlock_analysis::validate_catalog_assets(&catalog, &assets).is_err());
+    catalog.heroes[0].core[2].target_net_worth = Some(4800);
+    deadlock_analysis::validate_catalog_assets(&catalog, &assets)
 }

@@ -50,6 +50,45 @@ pub struct HeroAssembly {
     pub dropped: Vec<(u64, VariantGate)>,
 }
 
+pub struct DevelopmentBuilds {
+    pub main: Option<AssembledBuild>,
+    pub variants: Vec<crate::build_variants::ItemVariant>,
+}
+
+impl DevelopmentBuilds {
+    pub fn select(
+        hero_id: u64,
+        states: &[&LandmarkState],
+        context: &AssemblyContext<'_>,
+    ) -> Result<Self> {
+        let main = assemble_build(
+            hero_id,
+            context.development_effects,
+            context.catalog,
+            context.development_medians,
+        );
+        let development = states
+            .iter()
+            .copied()
+            .filter(|state| !state.is_test())
+            .collect::<Vec<_>>();
+        let variants = if let Some(build) = &main {
+            select_item_variants_with_rule(
+                hero_id,
+                &development,
+                context.development_effects,
+                context.catalog,
+                context.development_medians,
+                build,
+                context.selection,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(Self { main, variants })
+    }
+}
+
 impl HeroAssembly {
     /// Assembles the builds of a hero from its landmark states.
     ///
@@ -64,13 +103,26 @@ impl HeroAssembly {
         states: &[&LandmarkState],
         context: &AssemblyContext<'_>,
     ) -> Result<Self> {
+        Self::refit(
+            hero_id,
+            states,
+            context,
+            DevelopmentBuilds::select(hero_id, states, context)?,
+        )
+    }
+
+    pub(crate) fn refit(
+        hero_id: u64,
+        states: &[&LandmarkState],
+        context: &AssemblyContext<'_>,
+        selected: DevelopmentBuilds,
+    ) -> Result<Self> {
         let AssemblyContext {
             effects,
-            development_effects,
             catalog,
             medians,
-            development_medians,
             selection,
+            ..
         } = *context;
         let (main, generic) = match assemble_build(hero_id, effects, catalog, medians) {
             Some(main) => (main, false),
@@ -80,33 +132,14 @@ impl HeroAssembly {
                 true,
             ),
         };
-        let development_main =
-            assemble_build(hero_id, development_effects, catalog, development_medians);
         let mut assembly = Self {
             main,
-            development_main,
+            development_main: selected.main,
             generic,
             variants: Vec::new(),
             dropped: Vec::new(),
         };
-        let Some(development_main) = &assembly.development_main else {
-            return Ok(assembly);
-        };
-        let development = states
-            .iter()
-            .copied()
-            .filter(|state| !state.is_test())
-            .collect::<Vec<_>>();
-        let selected = select_item_variants_with_rule(
-            hero_id,
-            &development,
-            development_effects,
-            catalog,
-            development_medians,
-            development_main,
-            selection,
-        )?;
-        for variant in selected {
+        for variant in selected.variants {
             let item_id = variant.build.key_item_id;
             let Some(production) =
                 assemble_item_variant(hero_id, item_id, states, effects, catalog, medians)?

@@ -14,13 +14,13 @@ mod mechanics_text;
 mod presentation;
 
 pub use ability_focus::assign_build_focus;
-pub use ability_order::select_ability_path;
+pub use ability_order::{hero_ability_ids, is_complete_ability_order, select_ability_path};
 pub use build_markdown::render_build_markdown;
 pub use build_tag_catalog::BuildTagCatalog;
 pub use build_tags::assign_build_tags;
 pub use hero_build::{
     BuildCohort, BuildContrast, BuildEvaluation, BuildItem, BuildRules, Confidence,
-    CounterEvidence, CounterPanel, CounterPhase, CounterTarget, HERO_BUILD_METHOD,
+    ContrastSupport, CounterEvidence, CounterPanel, CounterPhase, CounterTarget, HERO_BUILD_METHOD,
     HERO_BUILD_SCHEMA_VERSION, HeroBuild, HeroBuildCatalog, HeroEstimate, ImbueTarget,
     ItemStatistics, MAXIMUM_COUNTER_ITEMS,
 };

@@ -40,6 +40,31 @@ impl PurchaseState {
     }
 }
 
+/// Replay CORE purchases with the same inventory and component credits as generation.
+pub fn validate_purchase_order(
+    core: &[BuildItem],
+    catalog: &ItemCatalog,
+) -> deadlock_data::Result<()> {
+    let mut state = PurchaseState::default();
+    for item in core {
+        // The catalog has no lane-end estimate. Only enforce known costs and windows.
+        if !state.buy(item, catalog, 0)
+            || item
+                .target_net_worth
+                .is_some_and(|target| target < state.net_worth)
+        {
+            return Err(deadlock_data::Error::new(format!(
+                "The CORE purchase order cannot support the target for item {}",
+                item.item_id
+            )));
+        }
+        if let Some(target) = item.target_net_worth {
+            state.net_worth = target;
+        }
+    }
+    Ok(())
+}
+
 /// Keeps a selected item when its purchase fits between earlier selections.
 pub(super) fn plan_purchases(
     hero: u64,

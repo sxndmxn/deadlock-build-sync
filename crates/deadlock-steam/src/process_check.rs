@@ -52,15 +52,13 @@ fn check_command(directory: &Path) -> Result<()> {
         };
         let bytes = match read() {
             Ok(bytes) => bytes,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::PermissionDenied
-                ) =>
-            {
-                continue;
+            Err(error) if can_ignore_process_error(directory, error.kind())? => return Ok(()),
+            Err(error) => {
+                return Err(Error::new(format!(
+                    "Cannot read {}. {error}",
+                    directory.join(field).display()
+                )));
             }
-            Err(error) => return Err(error.into()),
         };
         let first = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
         if is_deadlock_executable(&String::from_utf8_lossy(first)) {
@@ -70,6 +68,26 @@ fn check_command(directory: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn can_ignore_process_error(directory: &Path, kind: ErrorKind) -> Result<bool> {
+    if kind == ErrorKind::NotFound {
+        return Ok(!directory.try_exists()?);
+    }
+    #[cfg(unix)]
+    if kind == ErrorKind::PermissionDenied {
+        use std::os::unix::fs::MetadataExt;
+        let uid = fs::metadata(directory.with_file_name("self"))?.uid();
+        // A process can have different real, effective, saved, and file system user IDs.
+        let status = fs::read(directory.join("status"))?;
+        let status = String::from_utf8_lossy(&status);
+        if let Some(values) = status.lines().find_map(|line| line.strip_prefix("Uid:")) {
+            let mut ids = values.split_whitespace();
+            return Ok(ids.clone().count() == 4
+                && ids.all(|value| value.parse::<u32>().is_ok_and(|id| id != uid)));
+        }
+    }
+    Ok(false)
 }
 
 fn is_deadlock_executable(command: &str) -> bool {
@@ -92,6 +110,39 @@ fn is_deadlock_executable(command: &str) -> bool {
 mod tests {
     use super::{Result, check_process_directory};
     use std::fs;
+
+    #[test]
+    fn distinguish_missing_process_from_unreadable_fields() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("43");
+        assert!(super::check_command(&path).is_ok());
+        fs::create_dir(&path)?;
+        assert!(super::check_command(&path).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_user_identity_after_permission_denial() -> Result<()> {
+        use std::io::ErrorKind::PermissionDenied;
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir()?;
+        let process = root.path().join("44");
+        fs::create_dir(&process)?;
+        fs::create_dir(root.path().join("self"))?;
+        let uid = fs::metadata(root.path().join("self"))?.uid();
+        let other = uid ^ 1;
+        let status = process.join("status");
+        let ignored = || super::can_ignore_process_error(&process, PermissionDenied);
+        fs::write(&status, "Uid: invalid")?;
+        assert!(!ignored()?);
+        fs::write(&status, format!("Uid: {other} {uid} {other} {other}"))?;
+        assert!(!ignored()?);
+        fs::write(&status, format!("Uid: {other} {other} {other} {other}"))?;
+        assert!(ignored()?);
+        Ok(())
+    }
 
     #[test]
     fn detect_proton_executable_with_flags() -> Result<()> {

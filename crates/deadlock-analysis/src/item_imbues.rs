@@ -69,7 +69,7 @@ pub fn attach_item_imbues(build: &mut HeroBuild, targets: &ItemImbues, assets: &
     }
 }
 
-fn is_current_target(hero_id: u64, item_id: u64, ability_id: u64, assets: &[Value]) -> bool {
+pub fn is_current_target(hero_id: u64, item_id: u64, ability_id: u64, assets: &[Value]) -> bool {
     let asset = |id| assets.iter().find(|asset| asset["id"].as_u64() == Some(id));
     let (Some(item), Some(ability)) = (asset(item_id), asset(ability_id)) else {
         return false;

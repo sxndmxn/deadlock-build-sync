@@ -53,10 +53,55 @@ Use `--account-id` or `--cache-path` to select a cache.
 | `build` | Make builds for all heroes without Steam |
 | `install` | Install the builds in the artifact directory |
 | `status` | Show whether the builds match the current patch and whether Steam has them |
-| `restore` | Restore the latest valid installation backup. Save the current cache if it exists. |
+| `restore` | Restore the last verified installation backup. Save the current cache if it exists. |
 | `trace-summary` | Show a trace summary |
 
 Use `COMMAND --help` for options.
+
+### Restore a Steam cache
+
+Close Deadlock before you restore a backup.
+Use `deadlock-build-sync restore` for the latest successful installation.
+Use `deadlock-build-sync restore --backup-id DIRECTORY_NAME` for an older backup.
+
+Find the directory name under `$XDG_STATE_HOME/deadlock-build-sync/backups/ACCOUNT_ID/`.
+The default state directory is `~/.local/state`.
+Specify only the directory name.
+The CLI checks the account, cache path, timestamp, file format, and SHA-256 digest.
+Use the explicit option for a backup that predates installation status records.
+
+Each backup starts in the `prepared` state. It becomes `pending` when the CLI records the exchange file.
+The CLI uses an atomic file exchange for an existing cache. The filesystem must support this operation.
+The CLI checks the displaced file against the backup.
+It retains that file separately because another process can still write through an open file descriptor.
+The manifest records its location in `displaced_path`. The usual name is `displaced-cache.kv3`.
+If a hard link is unavailable, keep the exchange file at the reported path.
+Restore always uses the verified copy of `cached_hero_builds.kv3`.
+If another writer changed the cache, the CLI keeps the displaced data and reports the affected paths.
+A cancellation before exchange leaves an aborted backup. The CLI never overwrites an existing file when restoring a missing cache.
+New backup directories use mode `0700`. New backup files use mode `0600`.
+
+#### Recover an interrupted exchange
+
+1. Close Deadlock and Steam.
+2. Copy the live cache, the entire backup directory and the reported exchange file to separate storage.
+3. Verify the Steam account and destination path against `manifest.json`.
+4. Compare the SHA-256 digests with `cache_sha256` and `replacement_sha256`.
+
+The CLI reconciles an exact pair automatically on the next install or restore.
+If the files contain a third version, keep all copies.
+Identify the intended version before you continue.
+Move the unresolved backup directory outside the account backup directory with its manifest intact.
+Keep the exchange file until you verify the recovered cache.
+Never mark an uncertain replacement as committed.
+
+Use UTF-8 paths for the cache, state and artifacts.
+An older manifest with the replacement character `U+FFFD` can refer to more than one path.
+Verify the original account and path from independent records.
+Verify the saved cache digest before manual recovery.
+Keep the original backup intact. Do not use a guessed path.
+
+### Check installation status
 
 `status` gives exit code 0 when the builds match the current patch and client version and Steam has them.
 Exit code 2 means that a new sync is necessary. Exit code 1 means that an input is malformed or unavailable.
@@ -85,7 +130,7 @@ Titles use only the key item when no supported ability name is available.
 Titles omit hero names and stay within 50 characters.
 The title states the inferred focus, and the ability panel states the upgrade order.
 
-This description comes from a Seven build in a 1,500-match sample.
+This historical Seven example used the earlier conversion from log odds. The sample contained 1,500 matches.
 
 ```text
 Play around Power Surge with Toxic Bullets at about 19k net worth.
@@ -100,7 +145,11 @@ DATA: Ritualist I–Eternus V, 2026-11-05 to 2026-11-08
 A main build has no `VS MAIN BUILD` line. Four lines after the stat lines identify the build to the installer.
 `VS NO CORE` compares players who own all CORE items of the phase with players who own none, at equal net worth, in percentage points.
 `VS MAIN BUILD` is the contrast with the main build. A z of 2 or more tests better, and a z of −2 or less removes the build.
-Both values are approximations from the held-out test: 25 percentage points for each log-odds unit. They are associations, not causes, and not the win rate of the players who follow the build.
+Both values use a 50% baseline and the fitted log odds from the held-out test.
+They estimate an association. They cannot establish causation or predict the actual win rate of players who follow the build.
+The comparison requires 200 states, 20 distinct matches on each side, and independent variation after adjustment.
+The CLI keeps variants with insufficient evidence and shows `Comparison unavailable`.
+Catalogs before schema 13 lack these counts. Their comparisons cannot select the BEST build.
 The Markdown file explains each number in full sentences.
 On a short run, almost every BEST mark is the default main build, because the test finds few clear differences.
 
@@ -155,12 +204,27 @@ The two variant options control how different an additional build must be. Small
 `hero-builds.json` records the values in `rules`. The defaults are the tested rules. See [Build method](docs/build-method.md#additional-builds).
 
 DuckDB downloads ICU, DuckLake, and HTTPFS extensions if they are missing.
-Before reuse, `--resume` verifies all five source JSON files against the fingerprints in the run manifest.
+Run manifest version 3 records the API origin, cohort, method, rules, snapshot, counts, and extraction SQL digest.
+The CLI checks the database digest and the fingerprints of all five source JSON files.
+For an older or unverifiable run, omit `--resume` and use a new run ID.
+You can still read valid older catalogs.
 Missing files, changed contents, and incomplete or malformed fingerprints stop the run.
 JSON spacing and object key order do not affect these fingerprints.
 The first build of a run records the build tags and ability orders from the API in `raw/api-inputs.json`.
 The build records ability orders for the development period separately in `raw/development-ability-inputs.json`.
-A resumed run reuses the recorded inputs.
+The manifest records the request time limits and a SHA-256 digest for each API input file.
+An incomplete run retries failed requests with its original settings. A successful empty response remains valid.
+If some requests fail, the CLI reports the affected heroes separately for main, variant and development orders.
+Start a new run to request missing orders after completion.
+A complete run uses only the recorded inputs for analysis.
+Installation checks the current patch, heroes, ability orders, imbues and shop items.
+It checks cumulative CORE costs against the purchase targets and credits each consumed component once.
+The installer checks the selected catalog again after the API requests. It holds the artifact lock until the Steam write finishes.
+
+Use HTTPS for external API requests. The CLI permits HTTP only for explicit loopback addresses.
+The client rejects redirects and limits both encoded and decoded bodies to 512 MiB each.
+Source requests have a total limit of 600 seconds. Other API requests have a limit of 180 seconds.
+Each limit includes all attempts and delays.
 
 ## Files
 
@@ -174,24 +238,35 @@ It evaluates each build separately. Similar candidates do not create additional 
 Additional builds are play style options. Held-out tests found a win signal for them beyond the main build.
 Each additional build is tested against the main build, and a build that tests worse is removed.
 Each new run replaces the complete directory.
-The directory must be absent, empty, or an earlier artifact directory with `hero-builds.json`. The CLI refuses a directory with other files.
+The CLI records each generated path and its digest in `artifact-sha256.json`.
+It also checks the generated Markdown against the catalog.
+For older directories without a manifest, the CLI must reproduce the guides from a valid catalog.
+Unexpected entries, symbolic links, and edited guides stop replacement.
+If recovery cannot verify the published catalog, the CLI preserves both artifact sets and the transaction journal.
+The error lists the affected paths. Keep these files intact.
+Use a separate empty directory with `--artifacts` to retain the previous files.
 
 The CLI keeps the downloaded match rows in `$XDG_STATE_HOME/deadlock-build-sync/offline/cache`, with one entry for each remote file.
-Remote files do not change, so a run downloads only the files that are new since the last run.
+The CLI reuses files only when the snapshot history and file metadata confirm that the rows are unchanged.
+Changes to delete files invalidate the affected files.
+Deletions, gaps in the history, and unknown changes require a new cohort download.
+The CLI reads inline rows again on each run.
+This change to the extraction SQL requires a new run and a new cache on the first build after the update.
 A new patch or other rank options start a new cache and remove the old one.
 You can remove the directory at any time. The next run then downloads all files again.
 Concurrent runs wait for the shared cache lock during extraction.
 
 The CLI keeps analysis runs in `$XDG_STATE_HOME/deadlock-build-sync/offline/results`.
 After a successful build, it removes the other runs whose name has the automatic format, such as `20261028T031941Z`.
-Runs with another name stay. Runs that another process uses, or that changed in the last hour, stay.
+Named runs stay. Cleanup skips active runs and runs that changed in the last hour.
+Research holds a shared lock until the experiment ends.
 A failed removal prints a warning and does not stop the command.
 
 ## Tracing and development
 
 Use `--trace stages` for workflow events or `--trace calls` for instrumented calls.
 `DEADLOCK_BUILD_SYNC_TRACE` accepts the same values. The CLI does not make traces by default.
-The ability order and build tag requests run on separate threads, so the call trace does not show them. The `wait_for_api` stage shows how long the main thread waits for them after its local work.
+Worker threads request ability orders. The main thread trace excludes those requests.
 
 ```bash
 deadlock-build-sync build --trace stages

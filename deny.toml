@@ -8,7 +8,7 @@ targets = [
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "DuckDB requires chrono through Apache Arrow." },
+    { id = "RUSTSEC-2026-0543", reason = "Five workspace crates use chrono directly. DuckDB also requires it through Arrow. Review both paths by 2027-01-31. See CONTRIBUTING.md." },
 ]
 
 [licenses]

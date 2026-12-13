@@ -321,6 +321,7 @@ fn create_states(owners: u32) -> Vec<LandmarkState> {
                     item_ids.extend((10 + group * 10)..(13 + group * 10));
                 }
                 states.push(LandmarkState {
+                    enemy_item_ids: std::sync::Arc::default(),
                     match_id: group * u64::from(owners) + u64::from(owner),
                     player_slot: 0,
                     team_id: 0,
@@ -360,6 +361,7 @@ fn create_group_states(
                     item_ids.extend(items);
                 }
                 states.push(LandmarkState {
+                    enemy_item_ids: std::sync::Arc::default(),
                     match_id: first_match
                         + u64::try_from(group).unwrap_or(0) * u64::from(owners)
                         + u64::from(owner),
@@ -401,6 +403,11 @@ fn check_separation_rule(
         )
     };
     let default_rule = VariantSelection::default();
+    let zero = VariantSelection {
+        minimum_separation: 0.0,
+        ..default_rule
+    };
+    assert!(!zero.is_distinct(main, main, catalog));
     let default_gates = gates(default_rule)?;
     if default_gates
         != [

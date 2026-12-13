@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use deadlock_data::{Error, Result, count_as_f64};
 use deadlock_guides::{
@@ -386,43 +386,22 @@ pub fn enemy_item_conditions(
     catalog: &ItemCatalog,
     items: &BTreeSet<u64>,
 ) -> Result<Vec<f64>> {
-    let mut team_costs = BTreeMap::<(u64, i32), [f64; 2]>::new();
-    let mut match_costs = BTreeMap::<u64, [f64; 2]>::new();
-    for state in states {
-        let mut costs = [0.0, 0.0];
-        for asset in state
-            .item_ids
-            .iter()
-            .filter_map(|item| catalog.asset(*item))
-        {
-            let cost = f64::from(asset.cost);
-            costs[1] += cost;
-            if items.contains(&asset.item_id) {
-                costs[0] += cost;
-            }
-        }
-        for total in [
-            team_costs
-                .entry((state.match_id, state.team_id))
-                .or_default(),
-            match_costs.entry(state.match_id).or_default(),
-        ] {
-            total[0] += costs[0];
-            total[1] += costs[1];
-        }
-    }
     let shares = states
         .iter()
         .map(|state| {
-            let all = match_costs
-                .get(&state.match_id)
-                .copied()
-                .unwrap_or_default();
-            let own = team_costs
-                .get(&(state.match_id, state.team_id))
-                .copied()
-                .unwrap_or_default();
-            (all[0] - own[0]) / (all[1] - own[1]).max(1.0)
+            let mut total = 0.0_f64;
+            let mut selected = 0.0_f64;
+            for asset in state
+                .enemy_item_ids
+                .iter()
+                .filter_map(|id| catalog.asset(*id))
+            {
+                total += f64::from(asset.cost);
+                if items.contains(&asset.item_id) {
+                    selected += f64::from(asset.cost);
+                }
+            }
+            selected / total.max(1.0)
         })
         .collect::<Vec<_>>();
     let count = count_as_f64(u64::try_from(shares.len().max(1))?)?;

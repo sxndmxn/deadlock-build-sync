@@ -8,6 +8,7 @@ use crate::item_effects::{
 use crate::landmarks::PHASES;
 
 mod purchase_order;
+pub use purchase_order::validate_purchase_order;
 #[cfg(test)]
 mod tests;
 /// The smallest share of hero players who own an item at a phase before CORE can use it.

@@ -159,7 +159,7 @@ impl AnalysisDatabase {
         &self,
         sql: &str,
         parameters: &Parameters,
-        map: impl Fn(&Row<'_>) -> Result<T>,
+        mut map: impl FnMut(&Row<'_>) -> Result<T>,
     ) -> Result<Vec<T>> {
         let mut rows = Vec::new();
         self.visit_query(sql, parameters, |row| {

@@ -10,7 +10,7 @@ use crate::refresh_configuration::{
     Cohort, RANK_RESET_AT, RefreshRequest, RunPaths, is_automatic_run_id,
 };
 use crate::run_manifest::{EXTRACTION_SQL_SHA256, MANIFEST_SCHEMA_VERSION, RunManifest};
-use crate::sources::{capture_sources, read_snapshot_patch, validate_source_fingerprints};
+use crate::sources::{capture_sources, read_snapshot_patch};
 
 const RUN_LOCK_FILE: &str = ".refresh.lock";
 const UNLOCKED_RUN_MINIMUM_AGE: Duration = Duration::from_secs(3600);
@@ -139,31 +139,38 @@ pub fn extract_run(request: &RefreshRequest) -> Result<ExtractedRun> {
     Ok(ExtractedRun { paths, _lock: lock })
 }
 
+fn cohort_start(requested: i64) -> Result<i64> {
+    Ok(requested.max(parse_timestamp(RANK_RESET_AT)?))
+}
+
 fn validate_resume(paths: &RunPaths, request: &RefreshRequest) -> Result<()> {
     let manifest = RunManifest::read(paths)?;
-    if manifest.schema_version != MANIFEST_SCHEMA_VERSION
-        || manifest.extraction.is_none()
-        || !paths.database().is_file()
-    {
-        return Err(Error::new(
-            "Resume requires a completed production source extraction",
-        ));
-    }
-    if manifest
-        .extraction_sql_sha256
-        .as_deref()
-        .is_some_and(|recorded| recorded != EXTRACTION_SQL_SHA256)
-    {
-        return Err(Error::new(
-            "Resume requires the extraction SQL of the run. Use a new --run-id",
-        ));
+    if manifest.api_origin != request.api_base_url {
+        return Err(Error::new("API origin changed. Use a new --run-id"));
     }
     if manifest.cohort.ranks()? != request.ranks {
         return Err(Error::new("Resume requires matching source ranks"));
     }
+    validate_resume_times(
+        &manifest.cohort.since,
+        &manifest.cohort.as_of,
+        request.since,
+        request.as_of,
+    )
+}
+
+fn validate_resume_times(
+    recorded_start: &str,
+    recorded_end: &str,
+    requested_start: Option<i64>,
+    requested_end: Option<i64>,
+) -> Result<()> {
     for (recorded, requested) in [
-        (&manifest.cohort.since, request.since),
-        (&manifest.cohort.as_of, request.as_of),
+        (
+            recorded_start,
+            requested_start.map(cohort_start).transpose()?,
+        ),
+        (recorded_end, requested_end),
     ] {
         if let Some(requested) = requested
             && requested != parse_timestamp(recorded)?
@@ -173,7 +180,7 @@ fn validate_resume(paths: &RunPaths, request: &RefreshRequest) -> Result<()> {
             ));
         }
     }
-    validate_source_fingerprints(paths, &manifest.sources)
+    Ok(())
 }
 
 fn capture_run(paths: &RunPaths, request: &RefreshRequest) -> Result<()> {
@@ -191,10 +198,7 @@ fn capture_run(paths: &RunPaths, request: &RefreshRequest) -> Result<()> {
     let patch = read_snapshot_patch(paths, as_of)?;
     // An explicit --since can start before the latest feed post, because the
     // feed also lists posts without balance changes, such as hero releases.
-    let since = request
-        .since
-        .unwrap_or(patch.start_timestamp)
-        .max(parse_timestamp(RANK_RESET_AT)?);
+    let since = cohort_start(request.since.unwrap_or(patch.start_timestamp))?;
     let cohort = Cohort {
         ranks: request.ranks,
         since,
@@ -202,6 +206,20 @@ fn capture_run(paths: &RunPaths, request: &RefreshRequest) -> Result<()> {
     };
     let mut manifest = RunManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
+        run_id: paths
+            .run
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::new("Invalid run name"))?
+            .into(),
+        api_origin: request.api_base_url.clone(),
+        database_sha256: None,
+        api_sha256: std::collections::BTreeMap::new(),
+        method: deadlock_guides::HERO_BUILD_METHOD.into(),
+        rules: None,
+        completed: false,
+        ability_start: since.max(patch.start_timestamp),
+        development_end: None,
         cohort: cohort.record()?,
         sources,
         extraction: None,
@@ -213,5 +231,31 @@ fn capture_run(paths: &RunPaths, request: &RefreshRequest) -> Result<()> {
         &cohort,
         request.extraction_resources,
     )?);
+    manifest.database_sha256 = Some(deadlock_data::file_sha256(&paths.database())?);
     manifest.write(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_rank_reset_to_capture_and_resume() -> Result<()> {
+        let reset = parse_timestamp(RANK_RESET_AT)?;
+        for (requested, expected) in [(reset - 1, reset), (reset, reset), (reset + 1, reset + 1)] {
+            let start = cohort_start(requested)?;
+            assert_eq!(start, expected);
+            validate_resume_times(
+                &deadlock_data::format_timestamp(start)?,
+                "2026-08-01",
+                Some(requested),
+                None,
+            )?;
+            assert_eq!(
+                validate_resume_times(RANK_RESET_AT, "2026-08-01", Some(requested), None).is_ok(),
+                requested <= reset,
+            );
+        }
+        Ok(())
+    }
 }

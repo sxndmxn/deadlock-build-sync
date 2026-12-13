@@ -4,7 +4,9 @@ use deadlock_data::{
     Error, Patch, Result, array, atomic_write_json, fingerprint, integer, read_json,
     validate_sha256,
 };
-use deadlock_input::{SourceResponses, is_active_hero, parse_patch_feed, request_source_responses};
+use deadlock_input::{
+    SourceResponses, parse_patch_feed, request_source_responses, select_active_heroes,
+};
 use serde_json::Value;
 
 use crate::refresh_configuration::RunPaths;
@@ -59,8 +61,12 @@ pub fn capture_sources(paths: &RunPaths, base_url: &str) -> Result<SourceRecord>
         items,
         patches,
     } = request_source_responses(base_url)?;
-    let heroes = select_asset_rows(&heroes, is_active_hero)?;
+    let heroes = select_active_heroes(&heroes)?
+        .into_values()
+        .cloned()
+        .collect::<Vec<_>>();
     let shop_items = select_asset_rows(&items, is_shop_item)?;
+    validate_shop(&shop_items)?;
     let active_heroes = u64::try_from(heroes.len())?;
     let shop_item_count = u64::try_from(shop_items.len())?;
     let payloads = [
@@ -94,18 +100,73 @@ fn select_asset_rows(document: &Value, predicate: fn(&Value) -> bool) -> Result<
         .cloned()
         .collect::<Vec<_>>();
     rows.sort_by_key(|row| row["id"].as_u64());
+    let mut previous = 0;
     for row in &rows {
-        integer(row, "id")?;
+        let id = integer(row, "id")?;
+        if id == previous {
+            return Err(Error::new(format!("Invalid or duplicate asset ID {id}")));
+        }
+        previous = id;
     }
     Ok(rows)
 }
 
-fn is_shop_item(row: &Value) -> bool {
-    row["id"].is_u64()
-        && row["type"] == "upgrade"
+/// Returns true for an available upgrade in a shop tier.
+#[must_use]
+pub fn is_shop_item(row: &Value) -> bool {
+    row["type"] == "upgrade"
         && row["shopable"] == true
         && !row["disabled"].as_bool().unwrap_or(false)
         && row["item_tier"]
             .as_u64()
             .is_some_and(|tier| (1..=4).contains(&tier))
+}
+
+pub fn validate_shop(rows: &[Value]) -> Result<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    if rows.is_empty() || rows.len() > 1024 {
+        return Err(Error::new("The shop requires 1 to 1024 items"));
+    }
+    let mut total = 0u32;
+    for row in rows {
+        let id = integer(row, "id")?;
+        let cost = u32::try_from(integer(row, "cost")?)?;
+        if id == 0 || !ids.insert(id) || cost == 0 || i32::try_from(cost).is_err() {
+            return Err(Error::new(format!("Invalid or duplicate shop item {id}")));
+        }
+        total = total
+            .checked_add(cost)
+            .ok_or_else(|| Error::new("Shop costs exceed the inventory range"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_asset_rows, validate_shop};
+    use serde_json::json;
+    #[test]
+    fn reject_duplicate_and_invalid_prices() {
+        let heroes = json!([{"id": 1}, {"id": 2}, {"id": 1}]);
+        assert!(select_asset_rows(&heroes, |_| true).is_err());
+        let item = json!({"id":1,"cost":3000});
+        assert!(validate_shop(&[json!({"id":0,"cost":500})]).is_err());
+        assert!(validate_shop(&[json!({"id":1})]).is_err());
+        let large = (1..=1025)
+            .map(|id| json!({"id": id,"cost":1}))
+            .collect::<Vec<_>>();
+        assert!(validate_shop(&large[..1024]).is_ok());
+        assert!(validate_shop(&large).is_err());
+        assert!(validate_shop(&[item.clone(), item]).is_err());
+        for price in [
+            json!(0),
+            json!(null),
+            json!("3000"),
+            json!(-1),
+            json!(3.5),
+            json!(2_147_483_648_u64),
+        ] {
+            assert!(validate_shop(&[json!({"id":1,"cost":price})]).is_err());
+        }
+    }
 }

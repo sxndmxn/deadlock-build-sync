@@ -65,6 +65,25 @@ pub fn sha256(bytes: &[u8]) -> String {
     format_sha256(&Sha256::digest(bytes))
 }
 
+/// Calculate the digest without loading the complete file.
+///
+/// # Errors
+/// Returns an error when the file cannot be read.
+pub fn file_sha256(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format_sha256(&digest.finalize()))
+}
+
 fn format_sha256(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(64);

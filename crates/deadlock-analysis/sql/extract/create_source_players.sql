@@ -1,9 +1,5 @@
--- The copies filter the rows before this version selection
--- and before the 12-player check.
--- This gives the same rows when all versions of a player row have the same mode,
--- game mode, and badge, and when all players of a match have the same values.
--- On 2026-10-28, 7.5 million of 15.0 million keys had more than one version.
--- No key and no match had different values.
+-- Each revision has the same key. Exclude a player if the newest revision
+-- fails the cohort filters. An exclusion takes priority if timestamps are equal.
 CREATE OR REPLACE TABLE source_players AS
 WITH cohort_rows AS (
     SELECT
@@ -25,7 +21,8 @@ WITH cohort_rows AS (
         "items.imbued_ability_id",
         "stats.time_stamp_s",
         "stats.net_worth",
-        created_at
+        created_at,
+        in_cohort
     FROM remote_cache.players
     UNION ALL
     SELECT
@@ -47,7 +44,8 @@ WITH cohort_rows AS (
         "items.imbued_ability_id",
         "stats.time_stamp_s",
         "stats.net_worth",
-        created_at
+        created_at,
+        in_cohort
     FROM catalog_players
 )
 
@@ -74,5 +72,5 @@ FROM cohort_rows
 WHERE start_time <= $as_of::TIMESTAMPTZ
 QUALIFY row_number() OVER (
     PARTITION BY match_id, account_id, start_time
-    ORDER BY created_at DESC
-) = 1;
+    ORDER BY created_at DESC, in_cohort ASC
+) = 1 AND in_cohort;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use deadlock_data::Result;
-use deadlock_guides::{BuildContrast, BuildEvaluation, Confidence, HeroEstimate};
+use deadlock_guides::{BuildContrast, BuildEvaluation, Confidence, ContrastSupport, HeroEstimate};
 
 use crate::build_assembly::PhaseSets;
 use crate::item_effects::{ItemCatalog, LandmarkState, covariate_features};
@@ -10,7 +10,7 @@ use crate::ridge_logistic::{FeatureRow, fit_ridge_logistic};
 
 const AGREEMENT_COLUMN: usize = crate::item_effects::COVARIATES;
 const WIDTH: usize = AGREEMENT_COLUMN + EVALUATION_LANDMARKS.len();
-const MINIMUM_OBSERVATIONS: usize = 200;
+pub const MINIMUM_OBSERVATIONS: usize = 200;
 const PENALTY: f64 = 1.0;
 
 /// Tests a build on held-out states of one hero.
@@ -96,7 +96,10 @@ fn fit_agreement(
     rows: &[(FeatureRow, u64)],
     width: usize,
 ) -> Result<(BuildEvaluation, MatchInfluences)> {
-    if rows.len() < MINIMUM_OBSERVATIONS {
+    let references = rows.iter().map(|(row, _)| row).collect::<Vec<_>>();
+    if rows.len() < MINIMUM_OBSERVATIONS
+        || !has_independent_variation(&references, width, AGREEMENT_COLUMN)
+    {
         return Ok((
             BuildEvaluation {
                 agreement_coefficient: 0.0,
@@ -108,7 +111,6 @@ fn fit_agreement(
             MatchInfluences::new(),
         ));
     }
-    let references = rows.iter().map(|(row, _)| row).collect::<Vec<_>>();
     let matches = rows
         .iter()
         .map(|(_, match_id)| *match_id)
@@ -190,7 +192,7 @@ const CONTRAST_WIDTH: usize = CONTRAST_COLUMN + EVALUATION_LANDMARKS.len();
 /// landmark terms of the build test. The coefficient of half the difference is the contrast:
 /// the log-odds change when the player owns the variant-only items instead of the main-only
 /// items. The standard error treats each match as one cluster. The result is missing when the
-/// test has fewer than 200 states.
+/// test has fewer than 200 states or 20 distinct matches per side, or the controls explain the difference.
 ///
 /// # Errors
 /// Returns an error when the model cannot be fitted.
@@ -248,12 +250,140 @@ fn measure_contrast(
     ])
 }
 
+fn count_match_support(samples: &[ContrastSample<'_>]) -> Result<Option<ContrastSupport>> {
+    let mut differences = BTreeMap::<u64, (f64, usize)>::new();
+    for (state, values) in samples {
+        let (difference, states) = differences.entry(state.match_id).or_default();
+        *states += 1;
+        if *states > EVALUATION_LANDMARKS.len() {
+            return Ok(None);
+        }
+        *difference += values[2];
+    }
+    // The sum and mean have the same sign. Ties support neither build.
+    Ok(Some(ContrastSupport {
+        main_matches: u64::try_from(differences.values().filter(|(v, _)| *v < -1e-12).count())?,
+        variant_matches: u64::try_from(differences.values().filter(|(v, _)| *v > 1e-12).count())?,
+    }))
+}
+
+/// Remove the intercept and the group indicators by centering each column within each group.
+/// The final indicator identifies the most specific group (landmark, or build and landmark).
+/// All columns from 1 through the target precede the indicators in each evaluation row.
+fn center_column(rows: &[&FeatureRow], width: usize, target: usize, column: usize) -> Vec<f64> {
+    let group = |row: &FeatureRow| {
+        row.features
+            .last()
+            .filter(|(index, _)| *index > target)
+            .map_or(0, |(index, _)| *index)
+    };
+    // Measure offsets from the first value to preserve small differences near a nonzero mean.
+    let mut means = vec![(0.0, 0.0, 0.0); width];
+    for row in rows {
+        let value = row.features[column].1;
+        let (origin, mean, count) = &mut means[group(row)];
+        if *count == 0.0 {
+            *origin = value;
+        }
+        *count += 1.0;
+        *mean += (value - *origin - *mean) / *count;
+    }
+    rows.iter()
+        .map(|row| {
+            let (origin, mean, _) = means[group(row)];
+            row.features[column].1 - origin - mean
+        })
+        .collect()
+}
+
+fn column_norm(column: &[f64]) -> f64 {
+    column.iter().map(|value| value * value).sum::<f64>().sqrt()
+}
+
+/// Use two passes of modified Gram-Schmidt to remove the orthonormal controls.
+fn remove_controls(column: &mut [f64], basis: &[Vec<f64>]) {
+    for _ in 0..2 {
+        for control in basis {
+            let projection = column.iter().zip(control).map(|(x, y)| x * y).sum::<f64>();
+            for (value, direction) in column.iter_mut().zip(control) {
+                *value = direction.mul_add(-projection, *value);
+            }
+        }
+    }
+}
+
+/// A known affine copy of an earlier control cannot add a direction to the model.
+/// Compare the products and their rounding errors without division.
+fn is_affine_copy(rows: &[&FeatureRow], column: usize) -> bool {
+    let Some(first) = rows.first() else {
+        return false;
+    };
+    let offset = |row: &FeatureRow, index: usize| row.features[index].1 - first.features[index].1;
+    let Some(second) = rows.iter().find(|row| offset(row, column) != 0.0) else {
+        return true;
+    };
+    let scale = offset(second, column);
+    let product_parts = |left: f64, right: f64| {
+        let rounded = left * right;
+        (rounded, left.mul_add(right, -rounded))
+    };
+    (1..column).any(|previous| {
+        let other_scale = offset(second, previous);
+        other_scale != 0.0
+            && rows.iter().all(|row| {
+                product_parts(offset(row, column), other_scale)
+                    == product_parts(offset(row, previous), scale)
+            })
+    })
+}
+
+/// Test the target before the ridge penalty can hide dependence on the controls.
+/// Normalize each nonconstant column so the rank tolerance is independent of the units.
+pub fn has_independent_variation(rows: &[&FeatureRow], width: usize, target: usize) -> bool {
+    const RELATIVE_TOLERANCE: f64 = 1e-8;
+    let mut basis = Vec::new();
+    for index in 1..=target {
+        let mut column = center_column(rows, width, target, index);
+        let norm = column_norm(&column);
+        if !norm.is_finite() {
+            return false;
+        }
+        if norm == 0.0 {
+            continue;
+        }
+        for value in &mut column {
+            *value /= norm;
+        }
+        remove_controls(&mut column, &basis);
+        let residual = column_norm(&column);
+        if index == target {
+            return residual > RELATIVE_TOLERANCE;
+        }
+        if residual <= RELATIVE_TOLERANCE {
+            // A small residual can explain the entire target. Reject an uncertain control rank.
+            if !is_affine_copy(rows, index) {
+                return false;
+            }
+            continue;
+        }
+        for value in &mut column {
+            *value /= residual;
+        }
+        basis.push(column);
+    }
+    false
+}
+
 /// Fits the contrast model, or returns nothing when the states are too few.
 ///
 /// # Errors
 /// Returns an error when the model cannot be fitted.
 pub fn fit_contrast(samples: &[ContrastSample<'_>]) -> Result<Option<BuildContrast>> {
-    if samples.len() < MINIMUM_OBSERVATIONS {
+    let observations = u64::try_from(samples.len())?;
+    let Some(support) = count_match_support(samples)? else {
+        return Ok(None);
+    };
+    if !support.is_sufficient(observations) {
         return Ok(None);
     }
     let rows = samples
@@ -283,15 +413,24 @@ pub fn fit_contrast(samples: &[ContrastSample<'_>]) -> Result<Option<BuildContra
         .map(|(state, _)| state.match_id)
         .collect::<Vec<_>>();
     let references = rows.iter().collect::<Vec<_>>();
+    if !has_independent_variation(&references, CONTRAST_WIDTH, CONTRAST_COLUMN) {
+        return Ok(None);
+    }
     let fit = fit_ridge_logistic(
         &references,
         &[0.0; CONTRAST_WIDTH],
         &[PENALTY; CONTRAST_WIDTH],
     )?;
+    let coefficient = fit.coefficients[CONTRAST_COLUMN];
+    let standard_error = fit.clustered_standard_error(CONTRAST_COLUMN, &references, &matches)?;
+    if !coefficient.is_finite() || !standard_error.is_finite() || standard_error <= 0.0 {
+        return Ok(None);
+    }
     Ok(Some(BuildContrast {
-        coefficient: fit.coefficients[CONTRAST_COLUMN],
-        standard_error: fit.clustered_standard_error(CONTRAST_COLUMN, &references, &matches)?,
-        observations: u64::try_from(samples.len())?,
+        coefficient,
+        standard_error,
+        observations,
+        support: Some(support),
     }))
 }
 
@@ -371,5 +510,217 @@ pub fn shrink_evaluations(evaluations: &mut [(&mut BuildEvaluation, &MatchInflue
 fn add_match_scores(total: &mut MatchInfluences, scores: &MatchInfluences, weight: f64) {
     for (id, score) in scores {
         *total.entry(*id).or_default() += weight * score;
+    }
+}
+
+#[cfg(test)]
+pub fn create_test_state(id: u64) -> LandmarkState {
+    LandmarkState {
+        match_id: id,
+        player_slot: 0,
+        hero_id: 1,
+        team_id: 0,
+        fold: "test".into(),
+        landmark_s: 1800,
+        won: id % 100 < if id < 100 { 60 } else { 40 },
+        average_badge: 80,
+        net_worth: 36_000,
+        owned_cost: 36_000,
+        team_lead: 0.0,
+        item_ids: vec![],
+        enemy_item_ids: std::sync::Arc::default(),
+        enemy_spirit_share: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_comparisons_explained_by_team_lead_at_different_scales() -> Result<()> {
+        let catalog = ItemCatalog::new(
+            [1, 2]
+                .map(|item_id| crate::item_effects::ItemAsset {
+                    item_id,
+                    item_name: item_id.to_string(),
+                    class_name: item_id.to_string(),
+                    tier: 3,
+                    cost: 3200,
+                    component_items_json: "[]".into(),
+                    slot: "weapon".into(),
+                    is_active: false,
+                })
+                .into(),
+        )?;
+        let main = PhaseSets::from([(1800, BTreeSet::from([1]))]);
+        let variant = PhaseSets::from([(1800, BTreeSet::from([2]))]);
+        for (baseline, lead) in [(0.0, 1.0 / 600_001.0), (0.0, 0.05), (0.1, 0.1 + 1e-12)] {
+            let mut states = (0..200).map(create_test_state).collect::<Vec<_>>();
+            for state in &mut states {
+                let owns_variant = state.match_id >= 100;
+                state.item_ids.push(if owns_variant { 2 } else { 1 });
+                state.team_lead = if owns_variant { lead } else { baseline };
+            }
+            let compare = |states: &[LandmarkState]| {
+                evaluate_contrast(
+                    &states.iter().collect::<Vec<_>>(),
+                    &main,
+                    &variant,
+                    &catalog,
+                )
+            };
+            assert!(compare(&states)?.is_none());
+            for state in &mut states {
+                state.team_lead = if state.match_id % 2 == 0 {
+                    lead
+                } else {
+                    baseline
+                };
+            }
+            assert!(compare(&states)?.is_some_and(|contrast| contrast.is_worse()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_an_uncertain_control_rank_but_allow_redundant_controls() -> Result<()> {
+        let lower = 199_999.0 / 599_999.0;
+        let upper = 200_000.0 / 600_002.0;
+        let mut states = (0..200).map(create_test_state).collect::<Vec<_>>();
+        for state in &mut states {
+            state.average_badge = if state.match_id < 100 { 81 } else { 82 };
+            state.team_lead = [-upper, -lower, lower, upper][usize::try_from(state.match_id / 50)?];
+            state.won = state.match_id % 50 < if state.match_id % 100 < 50 { 30 } else { 20 };
+        }
+        let compare = |states: &[LandmarkState]| {
+            let samples = states
+                .iter()
+                .map(|state| {
+                    let difference = if state.match_id % 100 < 50 { -0.5 } else { 0.5 };
+                    (state, [0.0, 0.5, difference])
+                })
+                .collect::<Vec<_>>();
+            fit_contrast(&samples)
+        };
+        assert!(compare(&states)?.is_none());
+        for state in &mut states {
+            state.team_lead = if state.average_badge == 81 {
+                -lower
+            } else {
+                lower
+            };
+        }
+        assert!(compare(&states)?.is_some_and(|contrast| contrast.is_worse()));
+        Ok(())
+    }
+
+    #[test]
+    fn require_at_most_five_states_per_match_and_include_ties() -> Result<()> {
+        let states = (0..41)
+            .flat_map(|id| {
+                EVALUATION_LANDMARKS.map(move |landmark| {
+                    let mut state = create_test_state(id);
+                    state.landmark_s = landmark;
+                    state.won = id % 2 == 0;
+                    state
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut samples = states
+            .iter()
+            .map(|state| {
+                let difference = match state.match_id {
+                    0..20 => -0.5,
+                    20..40 => 0.5,
+                    _ => 0.0,
+                };
+                (state, [0.0, 0.5, difference])
+            })
+            .collect::<Vec<_>>();
+        assert!(fit_contrast(&samples)?.is_some());
+        samples.push(samples[0]);
+        assert!(fit_contrast(&samples)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn distinguish_an_unavailable_agreement_from_a_fitted_zero() -> Result<()> {
+        let mut catalog: deadlock_guides::HeroBuildCatalog =
+            serde_json::from_str(include_str!("../../../tests/fixtures/imbue-catalog.json"))?;
+        let mut states = (0..200).map(create_test_state).collect::<Vec<_>>();
+        for state in &mut states {
+            state.won = state.match_id % 2 == 0;
+        }
+        let variable = states
+            .iter()
+            .map(|state| (state, f64::from(state.match_id < 100)))
+            .collect::<Vec<_>>();
+        let constant = states.iter().map(|state| (state, 0.5)).collect::<Vec<_>>();
+        for samples in [&variable[..199], &constant] {
+            catalog.heroes[0].evaluation = evaluate_agreements(samples)?;
+            let markdown = deadlock_guides::render_build_markdown(&catalog.heroes[0], &catalog)?;
+            assert!(markdown.contains(&format!(
+                "Agreement coefficient unavailable for {} held-out observations",
+                samples.len()
+            )));
+            assert!(!markdown.contains("+0.00 ± 0.00"));
+        }
+        catalog.heroes[0].evaluation = evaluate_agreements(&variable)?;
+        let markdown = deadlock_guides::render_build_markdown(&catalog.heroes[0], &catalog)?;
+        assert!(markdown.contains("Agreement coefficient +0.00 ± "));
+        assert!(catalog.heroes[0].evaluation.standard_error > 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_unsupported_comparisons() -> Result<()> {
+        let states = (0..200).map(create_test_state).collect::<Vec<_>>();
+        for sign in [-1.0, 1.0] {
+            let one_side = states
+                .iter()
+                .map(|state| {
+                    let share = if state.match_id < 100 { 0.5 } else { 0.0 };
+                    (state, [1.0, share, sign * share])
+                })
+                .collect::<Vec<_>>();
+            assert!(fit_contrast(&one_side)?.is_none());
+        }
+        let constant = states.iter().map(|s| (s, 1.0)).collect::<Vec<_>>();
+        assert_eq!(
+            evaluate_agreements(&constant)?.confidence,
+            Confidence::Limited
+        );
+        let collinear = states
+            .iter()
+            .map(|s| {
+                let difference = if s.match_id % 2 == 0 { 0.5 } else { -0.5 };
+                (s, [difference + 0.5, 0.5, difference])
+            })
+            .collect::<Vec<_>>();
+        assert!(fit_contrast(&collinear)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn count_matches_once_and_require_two_hundred_states() -> Result<()> {
+        let states = (0..200).map(create_test_state).collect::<Vec<_>>();
+        for support in [19, 20] {
+            let samples = states
+                .iter()
+                .map(|s| {
+                    let difference = if s.match_id < support { -0.5 } else { 0.5 };
+                    (s, [1.0, 0.5, difference])
+                })
+                .collect::<Vec<_>>();
+            assert!(fit_contrast(&samples[..199])?.is_none());
+            assert_eq!(fit_contrast(&samples)?.is_some(), support == 20);
+            assert_eq!(
+                count_match_support(&[samples.clone(), samples].concat())?
+                    .is_some_and(|counts| counts.is_sufficient(400)),
+                support == 20
+            );
+        }
+        Ok(())
     }
 }

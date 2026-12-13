@@ -55,6 +55,18 @@ CI installs the verification tools and runs this same command.
 
 Run `cargo test --workspace --no-fail-fast --locked` to check the 0.2.0 workspace with isolated fixtures.
 
+## Review the chrono dependency
+
+Review [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) by 31 January 2027.
+The exception in `deny.toml` covers the maintenance status of `chrono` only.
+Track these two changes separately.
+
+- Replace direct uses in `deadlock-data`, `deadlock-input`, `deadlock-analysis`, `deadlock-steam` and `deadlock-build-sync`.
+  Test UTC offsets, patch dates, HTTP retry dates, run identifiers and backup order before migration.
+- Check the DuckDB and Arrow dependency graph after each update.
+  Use `cargo tree --locked --target all -i chrono` to identify remaining users.
+  Remove the exception when the graph no longer contains this dependency.
+
 ## Experiments
 
 Test each change to the build method on extracted runs before you change a default.

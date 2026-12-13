@@ -1,6 +1,14 @@
--- Remote files do not change, so the cache keeps the cohort rows of each file.
--- A row in remote_cache.files marks a complete copy of that file.
-CREATE TABLE IF NOT EXISTS remote_cache.files (data_file VARCHAR PRIMARY KEY);
+-- A file record and its player rows share one transaction.
+CREATE TABLE IF NOT EXISTS remote_cache.files (
+    data_file VARCHAR PRIMARY KEY,
+    visibility VARCHAR NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS remote_cache.snapshot_identity (
+    snapshot_id BIGINT PRIMARY KEY,
+    snapshot_time TIMESTAMPTZ NOT NULL,
+    schema_version BIGINT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS remote_cache.players AS
 SELECT
@@ -23,6 +31,7 @@ SELECT
     "items.imbued_ability_id",
     "stats.time_stamp_s",
     "stats.net_worth",
-    created_at
+    created_at,
+    TRUE AS in_cohort
 FROM remote."main".match_player
 WHERE FALSE;

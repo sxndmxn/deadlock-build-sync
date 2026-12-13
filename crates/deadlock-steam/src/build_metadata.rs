@@ -61,10 +61,32 @@ impl HeroBuildMetadata {
 /// # Errors
 /// Returns an error for malformed protobuf data or invalid metadata text.
 pub fn parse_hero_build_metadata(bytes: &[u8]) -> Result<HeroBuildMetadata> {
+    parse_metadata(bytes, true)
+}
+
+pub fn parse_identity(bytes: &[u8]) -> Result<HeroBuildMetadata> {
+    parse_metadata(bytes, false)
+}
+
+fn parse_metadata(bytes: &[u8], include_text: bool) -> Result<HeroBuildMetadata> {
     let build = extract_build(bytes)?;
     let mut metadata = HeroBuildMetadata::default();
     for field in Fields::new(build)? {
-        record_field(&mut metadata, field?)?;
+        let field = field?;
+        if !include_text && matches!(field.number, 5 | 6 | 11) {
+            continue;
+        }
+        if matches!(field.number, 1 | 2 | 3 | 13)
+            && match field.number {
+                1 => metadata.build_id.is_some(),
+                2 => metadata.hero_id.is_some(),
+                3 => metadata.author_account_id.is_some(),
+                _ => metadata.publish_timestamp.is_some(),
+            }
+        {
+            return Err(Error::new("The build has duplicate identity fields"));
+        }
+        record_field(&mut metadata, field)?;
     }
     Ok(metadata)
 }

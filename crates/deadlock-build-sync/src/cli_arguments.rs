@@ -34,9 +34,9 @@ pub enum Command {
     Build(BuildArguments),
     /// Install the generated builds without new analysis.
     Install(InstallArguments),
-    /// Check the generated and installed builds without changes.
+    /// Recover any interrupted artifact publication and check the builds without changing Steam.
     Status(StatusArguments),
-    /// Restore the latest complete cache backup.
+    /// Restore the last successful installation backup or a specific backup.
     Restore(RestoreArguments),
     /// Display an execution trace summary.
     TraceSummary(TraceSummaryArguments),
@@ -168,9 +168,12 @@ pub struct StatusArguments {
 pub struct RestoreArguments {
     #[command(flatten)]
     pub location: LocationArguments,
-    /// Restore the latest complete backup. The current cache gets a backup first.
+    /// Restore the latest successful installation backup. The current cache gets a backup first.
     #[arg(long, hide = true)]
     pub latest: bool,
+    /// Restore a specific backup directory for this account.
+    #[arg(long, conflicts_with = "latest")]
+    pub backup_id: Option<String>,
 }
 
 #[derive(Debug, Args)]

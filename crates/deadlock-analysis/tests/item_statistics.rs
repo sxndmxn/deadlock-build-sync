@@ -120,6 +120,7 @@ fn check_legacy_rates(catalog: &HeroBuildCatalog) -> Result<()> {
     let mut legacy = catalog.clone();
     legacy.schema_version = 6;
     legacy.method = "item-effect-variants-v1".into();
+    legacy.heroes.push(legacy.heroes[0].clone());
     legacy.heroes[0].variant_id = Some("item-10".into());
     legacy.validate()?;
     for build in [&catalog.heroes[0], &legacy.heroes[0]] {
