@@ -141,6 +141,8 @@ test "every purchase uses one snapshot value" {
 priv fn count_eligible_matches(db: AnalysisDatabase) -> u64
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
     db.execute(CREATE_SOURCE_PLAYERS, bind_parameters([("as_of", .Text("2026-01-02"))]))?
+    // The epoch function reads TIMESTAMPTZ values only with the ICU extension.
+    db.run("ALTER TABLE source_players ALTER start_time TYPE TIMESTAMP")?
     db.execute(CREATE_ELIGIBLE_MATCHES, bind_parameters([("as_of_epoch_s", .Signed(1_800_000_000))]))?
     db.count("SELECT count(*) FROM eligible_matches", bind_parameters([]))?
 }
