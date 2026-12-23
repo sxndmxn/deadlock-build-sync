@@ -124,10 +124,11 @@ Each build has these parts:
 5. **Description** gives a short purchase plan, the key ability, and the key item. It gives the power spike, measured win rate differences, confidence, and match data.
 
 A hero can have a main build and up to two additional builds. Each additional build is tested against the main build on held-out matches.
-A build that tests worse than the main build is removed. When a hero has several builds, the title of its BEST build starts with `BEST`.
-The BEST build is the additional build that tests best and clearly better than the main build. Without such a build, it is the main build.
+A build that tests worse than the main build is removed. A star marks the recommended build. For a hero with one build, it is that build.
+For a hero with several builds, the recommended build is the additional build that tests best and clearly better than the main build. Without such a build, it is the main build.
 
-Each title shows the observed win rate of similar CORE purchases, for example `55.2% WR Flog + Sharpshooter`.
+Each title shows the observed win rate of similar CORE purchases, for example `★ 55.2% WR Flog + Sharpshooter`.
+The star `★` marks the recommended build of each hero.
 A test match counts when the player owns at least 50% of the planned CORE by cost at 20 minutes.
 The description gives the wins and the matches. A build without such a match shows `WR N/A`.
 The rate shows how those matches ended. It does not show that the build causes wins.
@@ -158,9 +159,9 @@ Both values use a 50% baseline and the fitted log odds from the held-out test.
 They estimate an association. They cannot establish causation or predict the actual win rate of players who follow the build.
 The comparison requires 200 states, 20 distinct matches on each side, and independent variation after adjustment.
 The CLI keeps variants with insufficient evidence and shows `Comparison unavailable`.
-Catalogs before schema 13 lack these counts. Their comparisons cannot select the BEST build.
+Catalogs before schema 13 lack these counts. Their comparisons cannot select the recommended build.
 The Markdown file explains each number in full sentences.
-On a short run, almost every BEST mark is the default main build, because the test finds few clear differences.
+On a short run, almost every star marks the default main build, because the test finds few clear differences.
 
 Each item shows four lines:
 

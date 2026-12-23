@@ -75,12 +75,15 @@ pub fn GuideFormat.is_best(format: GuideFormat, build: HeroBuild, catalog: HeroB
     is_best_with_rule(build, catalog) { contrast => format.is_better(contrast) }
 }
 
-/// The start of the title of the BEST build of a hero with several builds.
+/// The start of the title of the recommended build of a hero.
+const RECOMMENDED_TITLE_PREFIX: str = "★ "
+/// The mark of the BEST build in a catalog without observed win rates.
 const BEST_TITLE_PREFIX: str = "BEST "
 
-/// Returns the build title, with the BEST mark when the build is the BEST build of its hero.
+/// Returns the build title. A star marks the recommended build of the hero.
 ///
-/// When the mark and the title exceed the title limit, the marked title names the key item only.
+/// The recommended build is the BEST build, or the only build of the hero.
+/// When the marks and the title exceed the title limit, the title names the key item only.
 pub fn display_title(build: HeroBuild, catalog: HeroBuildCatalog) -> str {
     format_title(build, catalog, .Current)
 }
@@ -108,6 +111,19 @@ priv fn format_rated_title(build: HeroBuild, record: CoreRecord, mark: str) -> s
     limit_characters("$prefix$title", MAX_BUILD_NAME_CHARACTERS)
 }
 
+/// Returns true for the BEST build of a hero with several builds and for an only build.
+priv fn is_recommended(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat) -> bool {
+    count_hero_builds(build.hero_id, catalog) == 1 || format.is_best(build, catalog)
+}
+
+priv fn count_hero_builds(hero_id: u64, catalog: HeroBuildCatalog) -> u64 {
+    let count: u64 = 0
+    for build in catalog.heroes {
+        if build.hero_id == hero_id { count += 1 }
+    }
+    count
+}
+
 priv fn limit_characters(text: str, limit: u64) -> str {
     let result = ""
     let count: u64 = 0
@@ -121,7 +137,7 @@ priv fn limit_characters(text: str, limit: u64) -> str {
 
 pub fn format_title(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat) -> str {
     if build.evaluation.core_record is .Some(record) {
-        return format_rated_title(build, record, if format.is_best(build, catalog) { BEST_TITLE_PREFIX } else { "" })
+        return format_rated_title(build, record, if is_recommended(build, catalog, format) { RECOMMENDED_TITLE_PREFIX } else { "" })
     }
     if format.is_best(build, catalog) {
         let marked = "$BEST_TITLE_PREFIX${build.title}"
@@ -137,18 +153,17 @@ pub fn format_title(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFo
 /// The sentence that states the result of the held-out test against the main build of the hero.
 ///
 /// The Markdown export states this sentence before the numbers. A hero with one build has no
-/// sentence.
+/// sentence. The word BEST appears only when the title uses the same word.
 pub fn main_comparison(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat) -> Option<str> {
+    let rated = build.evaluation.core_record.is_some()
     if build.variant_id.is_none() {
-        let count: u64 = 0
-        for other in catalog.heroes {
-            if other.hero_id == build.hero_id { count += 1 }
-        }
-        if count < 2 { return .None }
-        return .Some(if format.is_best(build, catalog) {
-            "BEST: no additional build of this hero tested better than this main build."
-        } else {
+        if count_hero_builds(build.hero_id, catalog) < 2 { return .None }
+        return .Some(if !format.is_best(build, catalog) {
             "An additional build of this hero tested better than this main build."
+        } else if rated {
+            "No additional build of this hero tested better than this main build."
+        } else {
+            "BEST: no additional build of this hero tested better than this main build."
         })
     }
     let .Some(contrast) = format.contrast(build) else {
@@ -160,7 +175,7 @@ pub fn main_comparison(build: HeroBuild, catalog: HeroBuildCatalog, format: Guid
     }
     .Some(if !format.is_better(contrast) {
         "Tested against the main build: no clear difference."
-    } else if format.is_best(build, catalog) {
+    } else if !rated && format.is_best(build, catalog) {
         "BEST: tested better than the main build."
     } else {
         "Tested better than the main build."

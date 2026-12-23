@@ -84,17 +84,19 @@ test "each title shows the observed CORE win rate" {
         }
         catalog.validate()?
         assert deadlock.guides.HeroBuildCatalog.from_json(catalog.to_json())? == catalog
-        assert visible_name(catalog, 0)? == "Reference | BEST 55.6% WR Reference build"
+        assert visible_name(catalog, 0)? == "Reference | ★ 55.6% WR Reference build"
         assert visible_name(catalog, 1)? == "Reference | 72.7% WR Second ability build"
         assert visible_name(catalog, 2)? == "Reference | 0.0% WR Early item build"
         let presentation = deadlock.guides.build_hero_presentation(catalog.heroes[0], catalog, "snapshot", "Reference")?
         assert presentation.content().description.contains("55.6% WR (55/99 test matches won)")
         assert deadlock.guides.render_build_markdown(catalog.heroes[1], catalog)?.contains("72.7% WR (72/99 test matches won)")
+        let main_text = deadlock.guides.render_build_markdown(catalog.heroes[0], catalog)?
+        assert main_text.contains("No additional build of this hero tested better") && !main_text.contains("BEST")
         catalog.heroes.truncate(1)
         catalog.heroes[0].title = std.text.repeat("長", 50)
-        assert visible_name(catalog, 0)? == "Reference | 55.6% WR Reference core item"
+        assert visible_name(catalog, 0)? == "Reference | ★ 55.6% WR Reference core item"
         catalog.heroes[0].evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins: 0, matches: 0 })
-        assert visible_name(catalog, 0)? == "Reference | WR N/A Reference core item"
+        assert visible_name(catalog, 0)? == "Reference | ★ WR N/A Reference core item"
         assert deadlock.guides.render_build_markdown(catalog.heroes[0], catalog)?.contains("Win rate unavailable")
     }
 }

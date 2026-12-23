@@ -10,7 +10,7 @@ The analysis makes the builds in these steps:
 4. Add situational TIER items and, for heroes with distinct item combinations, additional builds. See [Additional builds](#additional-builds).
 5. Test the counter item groups on the run and add the VS panels that the run does not contradict. See [Counter panels](#counter-panels).
 6. Test each build on held-out matches and set its confidence label with the evidence of all heroes. See [Evaluation](#evaluation).
-7. Test each additional build against the main build. Remove a build that tests worse, and mark the BEST build of each hero. See [Test against the main build](#test-against-the-main-build).
+7. Test each additional build against the main build. Remove a build that tests worse, and mark the recommended build of each hero. See [Test against the main build](#test-against-the-main-build).
 
 The [Research log](research-log.md) records the tests behind each value and each rejected idea.
 
@@ -43,7 +43,7 @@ See [Observed CORE win rate](#observed-core-win-rate).
 
 Catalog schema 13 uses method `purchase-windows-v2`.
 Each available comparison records the distinct match counts in `main_contrast.support.main_matches` and `main_contrast.support.variant_matches`.
-Older catalogs remain readable. A comparison without these counts cannot select the BEST build.
+Older catalogs remain readable. A comparison without these counts cannot select the recommended build.
 
 Catalog schema 12 uses method `purchase-windows-v1`. CORE items with measured windows include a `target_net_worth` in souls.
 Schema 11 used method `inventory-effects-v1`. It introduced generic builds and permitted zero buyers on those builds.
@@ -225,11 +225,11 @@ An agreement estimate without independent variation has `limited` confidence.
 | −2 to 2 | No clear difference. The build stays. |
 | 2 or more | The build tests better than the main build. |
 
-The BEST build of a hero with several builds is the additional build with the largest contrast z of 2 or more. Without such a build, the main build is the BEST build.
-Its Steam title starts with `BEST`. The description of each additional build states the contrast in the line `WIN RATE VS MAIN BUILD`, in percentage points and z. A hero with one build has no BEST mark.
+The recommended build of a hero with several builds is the additional build with the largest contrast z of 2 or more. Without such a build, the main build is the recommended build. The only build of a hero is also recommended.
+Its Steam title starts with a star `★`. The description of each additional build states the contrast in the line `WIN RATE VS MAIN BUILD`, in percentage points and z. Catalogs without observed win rates use the mark `BEST` and have no mark for an only build.
 A removed build does not get a replacement, because a replacement would need more candidates tested on the test fold.
 The confidence labels pool all tested additional builds before the removal, so the removal does not raise the pooled estimate of the other builds.
-On a short run, almost every BEST mark is the default main build. Few contrasts reach z = 2 there, and about as many as a placebo gives (E39, 6 days).
+On a short run, almost every star marks the default main build. Few contrasts reach z = 2 there, and about as many as a placebo gives (E39, 6 days).
 
 A placebo moved the contrast values between test states. Its z values had a standard deviation of 0.97 to 1.02 on three runs, so about 2.3% of builds without a real difference are removed.
 The contrasts replicated between match halves on 18 days (correlation 0.41) and 12 days (0.33), but not on 6 days (0.08). A short run has large standard errors, so the gate removes few builds and marks few builds as better.
@@ -436,7 +436,7 @@ Net worth at the landmark is also partly a result of earlier items.
 Variant owners must survive long enough and acquire enough souls to own the key item.
 Their item combinations can reflect match conditions as well as different strategies.
 The selection thresholds are engineering rules. They do not prove an optimal number of builds.
-The BEST mark compares the builds of one hero on held-out matches. A build without a clear difference can be as good as the BEST build.
+The star compares the builds of one hero on held-out matches. A build without a clear difference can be as good as the recommended build.
 A held-out test with hero and landmark indicators found that variant agreement adds a small positive signal beyond main build agreement on seven runs.
 The signal is weak on each run. See [Research log](research-log.md), entries E11 and E30.
 
