@@ -163,7 +163,7 @@ priv fn describe_utf8_error(bytes: [u8]) -> deadlock.data.Error {
     let index: u64 = 0
     while index < bytes.len() {
         match (try std.bytes.utf8_step(bytes, index)) {
-            .Ok(next) if next > index => { index = next }
+            .Ok(width) if width > 0 => { index += width }
             _ => { break }
         }
     }

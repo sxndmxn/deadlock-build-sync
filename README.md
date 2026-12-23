@@ -16,6 +16,7 @@ The first command after the checkout downloads the pinned DuckDB source and comp
 git clone https://github.com/sxndmxn/deadlock-build-sync.git
 cd deadlock-build-sync
 bash scripts/build_duckdb.sh
+mkdir -p ~/.local/bin
 blood build deadlock.cli.main -o ~/.local/bin/deadlock-build-sync
 ```
 

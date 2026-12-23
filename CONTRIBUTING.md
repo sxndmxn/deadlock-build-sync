@@ -23,7 +23,7 @@ bash scripts/check_repository.sh
 ```
 
 Install `uv` before running the checks.
-Use the same tool setup as CI:
+Use the same tool setup as CI. It installs `jaq` with `cargo`, so install Rust first:
 
 ```bash
 bash scripts/check_repository.sh --install-tools

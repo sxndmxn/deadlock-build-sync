@@ -5,14 +5,20 @@ const STATE_DIRECTORY_NAME: str = "deadlock-build-sync"
 
 priv fn is_absolute(path: str) -> bool { path.starts_with("/") }
 
+/// Reads a path from the environment. A variable that is not set gives an empty text.
+priv fn path_variable(name: str) -> str needs { std.sys.Env } fails { Error } {
+    let .Some(bytes) = std.sys.Env.var_bytes(name) else { return "" }
+    try { bytes.to_str()? } catch { _ => fail Error.new("$name must use UTF-8") }
+}
+
 pub fn home_directory() -> str needs { std.sys.Env } fails { Error } {
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = path_variable("HOME")?
     if !is_absolute(home) { fail Error.new("Cannot determine the user home directory") }
     home
 }
 
 pub fn state_directory() -> str needs { std.sys.Env } fails { Error } {
-    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    let state = path_variable("XDG_STATE_HOME")?
     if !state.is_empty() {
         if !is_absolute(state) { fail Error.new("XDG_STATE_HOME must be an absolute path") }
         return std.path.join(state, STATE_DIRECTORY_NAME)

@@ -263,6 +263,7 @@ test "invalid UTF-8 text gives the position" {
     let cases: Vec<(Vec<u8>, str)> = [
         ([97, 0xff], "invalid utf-8 sequence of 1 bytes from index 1"),
         ([0xe2, 0x82], "incomplete utf-8 byte sequence from index 0"),
+        ([97, 98, 99, 0xc3, 0xa9, 0xff], "invalid utf-8 sequence of 1 bytes from index 5"),
         ([0xe2, 0x82, 0x41], "invalid utf-8 sequence of 2 bytes from index 0"),
         ([0xed, 0xa0, 0x80], "invalid utf-8 sequence of 1 bytes from index 0"),
         ([0xf0, 0x9f, 0x98, 0x20], "invalid utf-8 sequence of 3 bytes from index 0"),
