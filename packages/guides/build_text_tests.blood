@@ -45,3 +45,16 @@ test "a public build names its purchase sample" {
     build.observations = 120
     assert variant_note(build)? == .Some("Item choices use purchases from 120 matches where players started with public build 900.")
 }
+
+test "a schema 13 catalog stays valid and keeps its titles" {
+    let document = sample_catalog()?.to_json()
+    document.set("schema_version", .Unsigned(13))
+    document.set("method", .Text("purchase-windows-v2"))
+    let catalog = HeroBuildCatalog.from_json(document)?
+    catalog.validate()?
+    assert catalog.to_json() == document && catalog.heroes[1].evaluation.core_record.is_none()
+    assert display_title(catalog.heroes[1], catalog) == "BEST Ability + Item 10"
+    assert !render_build_markdown(catalog.heroes[1], catalog)?.contains("star marks")
+    catalog.method = HERO_BUILD_METHOD
+    assert (try catalog.validate()).is_err()
+}
