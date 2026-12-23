@@ -62,8 +62,8 @@ test "malformed fields fail" {
 test "validation refuses inconsistent catalogs" {
     assert error_after("\"client_version\":77", "\"client_version\":78") == ""
     for (from, to, expected) in [
-        ("purchase-windows-v2", "purchase-windows-v3", "Hero builds use another schema or method. Run deadlock-build-sync sync"),
-        ("\"schema_version\":13", "\"schema_version\":12", "Hero builds use another schema or method. Run deadlock-build-sync sync"),
+        ("purchase-windows-v3", "purchase-windows-v4", "Hero builds use another schema or method. Run deadlock-build-sync sync"),
+        ("\"schema_version\":14", "\"schema_version\":12", "Hero builds use another schema or method. Run deadlock-build-sync sync"),
         ("\"variant_distinct_items\":1", "\"variant_distinct_items\":0", "Additional builds need at least one distinct item"),
         ("\"variant_separation\":0.3", "\"variant_separation\":1.5", "The variant separation must be a share from 0 to 1"),
         ("\"coefficient\":-0.01,", "\"coefficient\":-0.03,", "Counter evidence requires valid phases without a contradiction"),

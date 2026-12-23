@@ -38,6 +38,9 @@ Validation requires exactly one main build for each active hero.
 It rejects duplicate identities and reserves the identifier `main`.
 The hero's Markdown file contains all its catalog builds.
 
+Catalog schema 14 uses method `purchase-windows-v3`. It records the observed CORE results in `evaluation.core_record`.
+See [Observed CORE win rate](#observed-core-win-rate).
+
 Catalog schema 13 uses method `purchase-windows-v2`.
 Each available comparison records the distinct match counts in `main_contrast.support.main_matches` and `main_contrast.support.variant_matches`.
 Older catalogs remain readable. A comparison without these counts cannot select the BEST build.
@@ -231,6 +234,18 @@ On a short run, almost every BEST mark is the default main build. Few contrasts 
 A placebo moved the contrast values between test states. Its z values had a standard deviation of 0.97 to 1.02 on three runs, so about 2.3% of builds without a real difference are removed.
 The contrasts replicated between match halves on 18 days (correlation 0.41) and 12 days (0.33), but not on 6 days (0.08). A short run has large standard errors, so the gate removes few builds and marks few builds as better.
 See [Research log](research-log.md), entries E39 and E41.
+
+## Observed CORE win rate
+
+The title of each build shows the win rate of the test matches in which a player bought a similar CORE.
+A test match counts when the player owns at least 50% of the planned CORE cost at 20 minutes.
+Each match counts once for a build. The same match can count for several builds.
+The description gives the wins and the matches. A build without such a match shows `WR N/A`.
+
+The rate is not adjusted for net worth or for the length of the match. Do not read it as the effect of the build.
+The players did not necessarily follow the guide.
+The recommendation uses the contrast with the main build, not this rate.
+Thus, the recommended build can have a lower observed rate than another build.
 
 ## Counter panels
 

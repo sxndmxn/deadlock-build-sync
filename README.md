@@ -127,9 +127,15 @@ A hero can have a main build and up to two additional builds. Each additional bu
 A build that tests worse than the main build is removed. When a hero has several builds, the title of its BEST build starts with `BEST`.
 The BEST build is the additional build that tests best and clearly better than the main build. Without such a build, it is the main build.
 
+Each title shows the observed win rate of similar CORE purchases, for example `55.2% WR Flog + Sharpshooter`.
+A test match counts when the player owns at least 50% of the planned CORE by cost at 20 minutes.
+The description gives the wins and the matches. A build without such a match shows `WR N/A`.
+The rate shows how those matches ended. It does not show that the build causes wins.
+
 Build titles use `Steam name | ability + key item` when CORE items support a clear ability focus.
 Otherwise, titles name the first fully upgraded ability from the selected ability order.
 Titles use only the key item when no supported ability name is available.
+A title that is too long with the win rate uses only the key item.
 Titles omit hero names and stay within 50 characters.
 The title states the inferred focus, and the ability panel states the upgrade order.
 

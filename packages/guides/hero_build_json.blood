@@ -306,18 +306,29 @@ pub fn BuildEvaluation.to_json(evaluation: BuildEvaluation) -> deadlock.data.Jso
         ("confidence", .Text(evaluation.confidence.label())),
     ])
     if evaluation.hero_estimate is .Some(content) { value.set("hero_estimate", content.to_json()) }
+    if evaluation.core_record is .Some(content) { value.set("core_record", content.to_json()) }
     value
 }
 
 pub fn BuildEvaluation.from_json(value: deadlock.data.Json) -> BuildEvaluation fails { deadlock.data.Error } {
-    check_fields(value, "BuildEvaluation", ["agreement_coefficient", "standard_error", "observations", "confidence", "hero_estimate"])?
+    check_fields(value, "BuildEvaluation", ["agreement_coefficient", "standard_error", "observations", "confidence", "hero_estimate", "core_record"])?
     BuildEvaluation {
         agreement_coefficient: decode_f64(required(value, "agreement_coefficient")?)?,
         standard_error: decode_f64(required(value, "standard_error")?)?,
         observations: decode_u64(required(value, "observations")?)?,
         confidence: Confidence.from_json(required(value, "confidence")?)?,
         hero_estimate: if optional(value, "hero_estimate") is .Some(content) { .Some(HeroEstimate.from_json(content)?) } else { .None },
+        core_record: if optional(value, "core_record") is .Some(content) { .Some(CoreRecord.from_json(content)?) } else { .None },
     }
+}
+
+pub fn CoreRecord.to_json(record: CoreRecord) -> deadlock.data.Json {
+    deadlock.data.Json.object([("wins", .Unsigned(record.wins)), ("matches", .Unsigned(record.matches))])
+}
+
+pub fn CoreRecord.from_json(value: deadlock.data.Json) -> CoreRecord fails { deadlock.data.Error } {
+    check_fields(value, "CoreRecord", ["wins", "matches"])?
+    CoreRecord { wins: decode_u64(required(value, "wins")?)?, matches: decode_u64(required(value, "matches")?)? }
 }
 
 pub fn HeroEstimate.to_json(estimate: HeroEstimate) -> deadlock.data.Json {

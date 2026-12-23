@@ -62,6 +62,10 @@ priv fn write_evaluation(
 ) fails { deadlock.data.Error } {
     let evaluation = build.evaluation
     write_line(mut text, evidence(build, catalog)?)
+    if evaluation.core_record is .Some(record) {
+        write_line(mut text, record.describe())
+        write_line(mut text, "Similar purchases can count for several builds.")
+    }
     if format is .Current && evaluation.standard_error <= 0.0 {
         write_line(mut text, "Agreement coefficient unavailable for ${evaluation.observations} held-out observations.")
     } else {

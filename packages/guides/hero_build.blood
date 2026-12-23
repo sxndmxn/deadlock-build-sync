@@ -1,7 +1,7 @@
 namespace deadlock.guides
 
-pub const HERO_BUILD_SCHEMA_VERSION: u64 = 13
-pub const HERO_BUILD_METHOD: str = "purchase-windows-v2"
+pub const HERO_BUILD_SCHEMA_VERSION: u64 = 14
+pub const HERO_BUILD_METHOD: str = "purchase-windows-v3"
 /// The largest number of items in one counter panel.
 pub const MAXIMUM_COUNTER_ITEMS: u64 = 4
 /// A counter phase with a z value below this limit contradicts the counter effect.
@@ -329,6 +329,15 @@ pub struct BuildEvaluation {
     pub confidence: Confidence
     /// The test of this build alone, before the pull toward comparable builds of all heroes.
     pub hero_estimate: Option<HeroEstimate> = .None
+    /// Distinct test matches with at least half the planned CORE cost at 20 minutes.
+    pub core_record: Option<CoreRecord> = .None
+}
+
+/// The results of similar purchases. The players did not necessarily use the private guide.
+@derive(Copy, Eq)
+pub struct CoreRecord {
+    pub wins: u64
+    pub matches: u64
 }
 
 /// The agreement coefficient of one build's own held-out test.

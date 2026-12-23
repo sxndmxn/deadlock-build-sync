@@ -5,6 +5,8 @@ const EVALUATION_WIDTH: u64 = 10
 const MINIMUM_TEST_OBSERVATIONS: u64 = 200
 const EVALUATION_PENALTY: f64 = 1.0
 const CONTRAST_COLUMN: u64 = 7
+/// A test match counts in the CORE record when the player owns this cost share of the planned CORE.
+const CORE_RECORD_SHARE: f64 = 0.5
 const CONTRAST_WIDTH: u64 = 12
 
 /// The held-out test of one build. Its influences are the score sums of each match.
@@ -41,14 +43,21 @@ pub struct AgreementFit {
 pub fn evaluate_build(states: [LandmarkState], selected: [u64], phase_sets: [PhaseSet], catalog: ItemCatalog) -> AgreementFit
     fails { deadlock.data.Error } {
     let samples = EvaluationRows {}
+    // Count one result for each test match at the mid game landmark.
+    let results: std.BTreeMap<u64, bool> = std.BTreeMap.new()
     for position in selected {
-        if measure_agreement(states[position], phase_sets, catalog) is .Some(agreement)
-            && agreement_row(states[position], agreement) is .Some(row) {
-            samples.rows.push(row)
-            samples.matches.push(states[position].match_id)
-        }
+        let state: LandmarkState = states[position]
+        let .Some(agreement) = measure_agreement(state, phase_sets, catalog) else { continue }
+        let .Some(row) = agreement_row(state, agreement) else { continue }
+        if state.is_test() && state.landmark_s == PHASES[1] && agreement >= CORE_RECORD_SHARE { results.insert(state.match_id, state.won) }
+        samples.rows.push(row)
+        samples.matches.push(state.match_id)
     }
-    fit_agreement(samples, EVALUATION_WIDTH)?
+    let fit = fit_agreement(samples, EVALUATION_WIDTH)?
+    let wins: u64 = 0
+    results.for_each { _, won => if won { wins += 1 } }
+    fit.evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins, matches: results.len() })
+    fit
 }
 
 /// Tests given agreements of held-out states of one hero, as `evaluate_build` does.

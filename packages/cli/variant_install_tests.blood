@@ -70,6 +70,48 @@ test "the artifacts have each variant of a hero" {
     }
 }
 
+priv fn visible_name(catalog: deadlock.guides.HeroBuildCatalog, index: u64) -> str fails { deadlock.data.Error } {
+    deadlock.guides.build_hero_presentation(catalog.heroes[index], catalog, "snapshot", "Reference")?.content().name.clone()
+}
+
+test "each title shows the observed CORE win rate" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        let wins: [u64; 3] = [55, 72, 0]
+        for index in 0..3 {
+            catalog.heroes[index].evaluation.observations = 200
+            catalog.heroes[index].evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins: wins[index], matches: 99 })
+        }
+        catalog.validate()?
+        assert deadlock.guides.HeroBuildCatalog.from_json(catalog.to_json())? == catalog
+        assert visible_name(catalog, 0)? == "Reference | BEST 55.6% WR Reference build"
+        assert visible_name(catalog, 1)? == "Reference | 72.7% WR Second ability build"
+        assert visible_name(catalog, 2)? == "Reference | 0.0% WR Early item build"
+        let presentation = deadlock.guides.build_hero_presentation(catalog.heroes[0], catalog, "snapshot", "Reference")?
+        assert presentation.content().description.contains("55.6% WR (55/99 test matches won)")
+        assert deadlock.guides.render_build_markdown(catalog.heroes[1], catalog)?.contains("72.7% WR (72/99 test matches won)")
+        catalog.heroes.truncate(1)
+        catalog.heroes[0].title = std.text.repeat("長", 50)
+        assert visible_name(catalog, 0)? == "Reference | 55.6% WR Reference core item"
+        catalog.heroes[0].evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins: 0, matches: 0 })
+        assert visible_name(catalog, 0)? == "Reference | WR N/A Reference core item"
+        assert deadlock.guides.render_build_markdown(catalog.heroes[0], catalog)?.contains("Win rate unavailable")
+    }
+}
+
+test "impossible CORE records are invalid" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        let cases: Vec<(u64, u64, u64)> = [(3, 2, 50), (1, 0, 50), (1, 101, 200), (1, 2, 1)]
+        for (wins, matches, observations) in cases {
+            catalog.heroes[0].evaluation.observations = observations
+            catalog.heroes[0].evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins, matches })
+            let result = try catalog.validate()
+            assert result is .Err(problem) && problem.message.contains("inconsistent CORE wins or matches")
+        }
+    }
+}
+
 priv fn reference_snapshot() -> deadlock.steam.BuildSnapshot {
     deadlock.steam.BuildSnapshot {
         snapshot_id: deadlock.data.sha256("reference snapshot"),

@@ -36,11 +36,11 @@ priv const SAMPLE_CATALOG: str = r#"{"client_version":77,"cohort":{"as_of":"2026
 "cost":1600,"effect":0.25,"imbue_target":null,"item_id":17,"median_net_worth":10017,"name":"Item 17",
 "phase_s":1800,"soul_window":[5000,9500],"statistics":{"buyer_matches":600,"buyer_wins":330,
 "hero_matches":1000},"tier":2,"win_rate":0.5}],"tag_ids":[101,10,999],"title":"Ability + Item 10",
-"variant_id":"item-10"}],"method":"purchase-windows-v2",
+"variant_id":"item-10"}],"method":"purchase-windows-v3",
 "patch":{"content_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","guid":"g",
 "identity":"cf8a972cd77366730c27c9fc22d1a64613fe21c939d9dc76b465a017ffd653a0","link":"",
 "published_at":"2026-10-10T00:00:00Z","source":"steam","start_timestamp":1791590400,"title":"Reference patch"},
-"rules":{"variant_distinct_items":1,"variant_separation":0.3},"schema_version":13}"#
+"rules":{"variant_distinct_items":1,"variant_separation":0.3},"schema_version":14}"#
 
 /// The Markdown that the Rust version writes for the main build.
 priv const MAIN_MARKDOWN: str = r#"# Ability + Item 10

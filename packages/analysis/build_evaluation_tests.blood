@@ -136,3 +136,33 @@ test "a contrast needs 200 states and counts each match once" {
         assert counts.is_sufficient(400) == (support == 20)
     }
 }
+
+test "the CORE record counts each qualifying test match once" {
+    let items: Vec<ItemAsset> = []
+    let costs: Vec<(u64, u64)> = [(1, 800), (2, 1600), (3, 3200)]
+    for (id, cost) in costs {
+        items.push(ItemAsset { item_id: id, item_name: "$id", class_name: "$id", tier: 3, cost, component_items_json: "[]", slot: "weapon", is_active: false })
+    }
+    let catalog = ItemCatalog.new(move items)?
+    let plan: Vec<PhaseSet> = [PhaseSet { phase_s: 1200, items: ItemSet.from_ids([1, 2]) }]
+    let states: Vec<LandmarkState> = []
+    let cases: Vec<(u64, u64, bool, str, Vec<u64>)> = [
+        (1, 1200, true, TEST_FOLD, [2]),
+        (1, 1200, true, TEST_FOLD, [2]),
+        (1, 1500, true, TEST_FOLD, [2]),
+        (2, 1200, false, TEST_FOLD, [1, 2]),
+        (3, 1200, true, TEST_FOLD, [1, 1, 3]),
+        (4, 1200, true, "development", [1, 2, 3]),
+        (5, 1800, true, TEST_FOLD, [1, 2, 3]),
+    ]
+    for (id, landmark, won, fold, item_ids) in cases {
+        let state = create_test_state(id)
+        state.landmark_s = landmark
+        state.won = won
+        state.fold = fold.clone()
+        state.item_ids = item_ids.clone()
+        states.push(state)
+    }
+    let result = evaluate_build(states, all_states(states), plan, catalog)?
+    assert result.evaluation.core_record == .Some(deadlock.guides.CoreRecord { wins: 1, matches: 2 })
+}

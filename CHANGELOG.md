@@ -8,6 +8,10 @@ The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+Read the match data from the Vortex files that `v2/manifest.json` lists. The data provider removed the DuckLake catalog on 2026-12-20.
+Show the observed win rate of similar CORE purchases in each title. The description gives the wins and the matches.
+Use catalog schema 14 with method `purchase-windows-v3`. Schema 13 and earlier catalogs remain readable. Installed builds need a new `sync`.
+
 Rewrite the command, the analysis, the Steam cache code, and the research program in Blood 0.0.19. The options, the file formats, the exit codes, and the build method stay the same.
 Use the libcurl system library and its certificate store for HTTPS requests. The texts of connection errors differ from version 0.2.0.
 Build DuckDB 2.0.0 from a pinned source archive with `scripts/build_duckdb.sh`.

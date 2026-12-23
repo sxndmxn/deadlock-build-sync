@@ -85,7 +85,44 @@ pub fn display_title(build: HeroBuild, catalog: HeroBuildCatalog) -> str {
     format_title(build, catalog, .Current)
 }
 
+/// Rounds the observed win rate to the nearest tenth of a percentage point.
+priv fn CoreRecord.rate_label(record: CoreRecord) -> str {
+    if record.matches == 0 { return "WR N/A" }
+    let tenths = (record.wins * 1000 + record.matches / 2) / record.matches
+    "${tenths / 10}.${tenths % 10}% WR"
+}
+
+/// Explains the title rate and its sample in Steam and in the Markdown file.
+pub fn CoreRecord.describe(record: CoreRecord) -> str {
+    if record.matches == 0 { return "Win rate unavailable. No test matches met the CORE requirement." }
+    "${record.rate_label()} (${record.wins}/${record.matches} test matches won). Players owned at least 50% of the planned CORE by cost at 20 minutes."
+}
+
+/// Shows the observed win rate before the title. A title that is too long names the key item only.
+priv fn format_rated_title(build: HeroBuild, record: CoreRecord, mark: str) -> str {
+    let prefix = "$mark${record.rate_label()} "
+    let title = build.title.clone()
+    if prefix.char_count() + title.char_count() > MAX_BUILD_NAME_CHARACTERS && build.key_item() is .Some(item) {
+        title = item.name.clone()
+    }
+    limit_characters("$prefix$title", MAX_BUILD_NAME_CHARACTERS)
+}
+
+priv fn limit_characters(text: str, limit: u64) -> str {
+    let result = ""
+    let count: u64 = 0
+    for character in text.chars() {
+        if count == limit { break }
+        std.text.push_char(mut result, character)
+        count += 1
+    }
+    result
+}
+
 pub fn format_title(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat) -> str {
+    if build.evaluation.core_record is .Some(record) {
+        return format_rated_title(build, record, if format.is_best(build, catalog) { BEST_TITLE_PREFIX } else { "" })
+    }
     if format.is_best(build, catalog) {
         let marked = "$BEST_TITLE_PREFIX${build.title}"
         if marked.char_count() <= MAX_BUILD_NAME_CHARACTERS { return marked }
@@ -150,6 +187,7 @@ pub fn build_stats(build: HeroBuild, catalog: HeroBuildCatalog) -> Vec<str> fail
     let item_name = key_item_name(build)?
     let (since, as_of) = catalog.cohort.dates()?
     let lines: Vec<str> = []
+    if build.evaluation.core_record is .Some(record) { lines.push(record.describe()) }
     if build.evaluation.standard_error > 0.0 {
         let points = log_odds_to_win_points(build.evaluation.agreement_coefficient)
         lines.push("WIN RATE VS NO CORE: ${signed_fixed(points, 1)} pts at equal net worth")
