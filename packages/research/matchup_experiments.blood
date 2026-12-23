@@ -1,0 +1,131 @@
+/// Tests whether item groups win less or more against specific enemy heroes (E38).
+namespace deadlock.research
+
+/// One enemy hero test: the conditions, the item groups, and the states that it uses.
+pub struct EnemyHeroTest {
+    /// Each condition is a set of enemy heroes. Its value is the count of these heroes in the
+    /// enemy team.
+    pub conditions: Vec<deadlock.analysis.ItemSet> = []
+    /// When true, each condition has mean 0 and standard deviation 1 within the phase.
+    /// When false, the condition is the count itself, which keeps the rows sparse.
+    pub standardize: bool
+    /// The item class names of each group.
+    pub groups: Vec<Vec<str>>
+    /// Only the states of this hero. Without a hero, the model has hero terms and uses all heroes.
+    pub hero_id: Option<u64> = .None
+    /// Only matches with an even (0) or odd (1) identifier. Without a value, all matches.
+    pub match_parity: Option<u64> = .None
+    /// With a seed, the enemy teams move to other teams in a fixed pseudo-random order.
+    pub placebo_seed: Option<u64> = .None
+}
+
+/// The interactions of the item groups with the enemy hero conditions at one phase.
+pub struct EnemyHeroResult {
+    pub phase_s: u64
+    /// One row for each condition, with one interaction for each group.
+    pub interactions: Vec<Vec<deadlock.analysis.CoefficientEstimate>>
+    pub observations: u64
+}
+
+/// A run loaded for enemy hero tests, with the heroes of each team.
+pub struct EnemyHeroStudy {
+    priv inputs: deadlock.analysis.AssemblyInputs
+    priv teams: std.BTreeMap<(u64, i64), Vec<u64>>
+}
+
+/// Loads the landmark states and the team heroes of a run.
+///
+/// Fails when the run or the analysis database fails.
+pub fn EnemyHeroStudy.load(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> EnemyHeroStudy
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let teams = deadlock.analysis.load_team_heroes(paths, resources)?
+    EnemyHeroStudy { inputs: move inputs, teams: move teams }
+}
+
+/// Returns the heroes with states in the run.
+pub fn EnemyHeroStudy.hero_ids(study: EnemyHeroStudy) -> deadlock.analysis.ItemSet {
+    deadlock.analysis.state_heroes(study.inputs.states.rows, deadlock.analysis.all_states(study.inputs.states.rows))
+}
+
+/// Fits the counter model of E31 at 20 and 30 minutes with enemy hero conditions.
+///
+/// The model adjusts for the enemy spirit share, as the enemy item counter test does.
+/// A negative interaction means that the group wins less when more of the condition heroes
+/// are on the enemy team. The standard errors treat each match as one cluster.
+///
+/// Fails when an item class name is unknown, or when a model fails.
+pub fn EnemyHeroStudy.measure(study: EnemyHeroStudy, request: EnemyHeroTest) -> Vec<EnemyHeroResult>
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let states: [deadlock.analysis.LandmarkState] = study.inputs.states.rows
+    let groups: Vec<deadlock.analysis.ItemSet> = []
+    for names in request.groups { groups.push(find_item_classes(study.inputs.catalog, names)?) }
+    let selected = deadlock.analysis.select_states(states) { state =>
+        state.hero_id == (request.hero_id ?? state.hero_id) && state.match_id % 2 == (request.match_parity ?? state.match_id % 2)
+    }
+    let spirit_mean = deadlock.analysis.mean_enemy_spirit_share(states, selected)
+    let results: Vec<EnemyHeroResult> = []
+    for phase_s in deadlock.analysis.LATE_PHASES {
+        let positions = deadlock.analysis.filter_states(states, selected) { state => state.landmark_s == phase_s }
+        if positions.is_empty() { continue }
+        let conditions = study.enemy_hero_conditions(positions, request)?
+        conditions.push(deadlock.analysis.spirit_conditions(states, positions, spirit_mean))
+        let estimates = deadlock.analysis.fit_group_interactions(states, positions, study.inputs.catalog, groups, conditions, request.hero_id.is_none())?
+        let interactions: Vec<Vec<deadlock.analysis.CoefficientEstimate>> = []
+        for condition in 0..request.conditions.len() { interactions.push(estimates.slice(condition * groups.len(), (condition + 1) * groups.len())) }
+        results.push(EnemyHeroResult { phase_s, interactions: move interactions, observations: positions.len() })
+    }
+    results
+}
+
+/// Returns one value list for each condition: the count of condition heroes in the enemy team.
+priv fn EnemyHeroStudy.enemy_hero_conditions(study: EnemyHeroStudy, positions: [u64], request: EnemyHeroTest) -> Vec<Vec<f64>>
+    fails { deadlock.data.Error } {
+    let states: [deadlock.analysis.LandmarkState] = study.inputs.states.rows
+    let enemies: std.BTreeMap<(u64, i64), u64> = std.BTreeMap.new()
+    for position in positions { enemies.insert((states[position].match_id, states[position].team_id), 0) }
+    let keys = enemies.keys_cloned()
+    // The enemy team of a key, or another team in the placebo order.
+    let sources = keys.clone()
+    if request.placebo_seed is .Some(seed) {
+        let order_values: Vec<u64> = []
+        for (match_id, team_id) in keys { order_values.push(team_key(seed, match_id, team_id)) }
+        let order = order_keys(order_values)
+        for index in 0..keys.len() { sources[index] = keys[order[index]] }
+    }
+    let rosters: Vec<Vec<u64>> = []
+    for index in 0..keys.len() {
+        let (match_id, team_id) = sources[index]
+        let .Some(roster) = study.teams.get_cloned((match_id, 1 - team_id)) else { fail deadlock.data.Error.new("Match $match_id has no enemy team") }
+        rosters.push(roster)
+        enemies.insert(keys[index], index)
+    }
+    let state_rosters: Vec<u64> = []
+    for position in positions { state_rosters.push(enemies.get_cloned((states[position].match_id, states[position].team_id)) ?? 0) }
+    let conditions: Vec<Vec<f64>> = []
+    for heroes in request.conditions {
+        let counts: Vec<f64> = []
+        for roster in rosters {
+            let count: u64 = 0
+            for hero in roster {
+                if heroes.contains(hero) { count += 1 }
+            }
+            counts.push(deadlock.data.count_as_f64(count)?)
+        }
+        let values: Vec<f64> = [counts[roster] for roster in state_rosters]
+        conditions.push(if request.standardize { standardize(values)? } else { values })
+    }
+    conditions
+}
+
+/// Returns the values with mean 0 and standard deviation 1.
+priv fn standardize(values: [f64]) -> Vec<f64> fails { deadlock.data.Error } {
+    let count = deadlock.data.count_as_f64(std.num.max(values.len(), 1))?
+    let sum = -0.0
+    for value in values { sum += value }
+    let mean = sum / count
+    let spread = -0.0
+    for value in values { spread += (value - mean) * (value - mean) }
+    let deviation = std.f64.max(std.f64.sqrt(spread / count), 1e-9)
+    [(value - mean) / deviation for value in values]
+}

@@ -1,0 +1,94 @@
+/// The research command: the experiments of `docs/research-log.md` on one completed run.
+namespace deadlock.research
+
+const EXPERIMENTS: [str; 20] = [
+    "compare_effect_models",
+    "compare_item_scoring",
+    "compare_key_item_signal",
+    "compare_scoring_by_landmark",
+    "compare_scoring_pair",
+    "compare_situational_signal",
+    "compare_training_fractions",
+    "compare_variant_agreement",
+    "compare_variant_contrasts",
+    "estimate_counter_interactions",
+    "estimate_enemy_hero_counters",
+    "estimate_enemy_item_counters",
+    "explain_variant_candidates",
+    "export_split_item_effects",
+    "measure_build_stability",
+    "measure_counter_placebo",
+    "measure_counter_windows",
+    "measure_label_halves",
+    "measure_label_placebo",
+    "measure_pair_placebo",
+]
+
+priv fn usage_text() -> str { "Usage: research EXPERIMENT RUN_DIRECTORY [OPTIONS]\n${std.text.join(EXPERIMENTS.to_vec(), "\n")}" }
+
+priv fn run_experiment(name: str, paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    match name {
+        "compare_effect_models" => run_compare_effect_models(paths, options)?,
+        "compare_item_scoring" => run_compare_item_scoring(paths, options)?,
+        "compare_key_item_signal" => run_compare_key_item_signal(paths, options)?,
+        "compare_scoring_by_landmark" => run_compare_scoring_by_landmark(paths, options)?,
+        "compare_scoring_pair" => run_compare_scoring_pair(paths, options)?,
+        "compare_situational_signal" => run_compare_situational_signal(paths, options)?,
+        "compare_training_fractions" => run_compare_training_fractions(paths, options)?,
+        "compare_variant_agreement" => run_compare_variant_agreement(paths, options)?,
+        "compare_variant_contrasts" => run_compare_variant_contrasts(paths, options)?,
+        "estimate_counter_interactions" => run_estimate_counter_interactions(paths, options)?,
+        "estimate_enemy_hero_counters" => run_estimate_enemy_hero_counters(paths, options)?,
+        "estimate_enemy_item_counters" => run_estimate_enemy_item_counters(paths, options)?,
+        "explain_variant_candidates" => run_explain_variant_candidates(paths, options)?,
+        "export_split_item_effects" => run_export_split_item_effects(paths, options)?,
+        "measure_build_stability" => run_measure_build_stability(paths, options)?,
+        "measure_counter_placebo" => run_measure_counter_placebo(paths, options)?,
+        "measure_counter_windows" => run_measure_counter_windows(paths, options)?,
+        "measure_label_halves" => run_measure_label_halves(paths, options)?,
+        "measure_label_placebo" => run_measure_label_placebo(paths, options)?,
+        "measure_pair_placebo" => run_measure_pair_placebo(paths, options)?,
+        _ => fail deadlock.data.Error.new(usage_text()),
+    }
+}
+
+/// Opens the lock file of a run and takes a shared lock. Close the descriptor to release the lock.
+priv fn lock_run(directory: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let descriptor = try { std.sys.Fs.open(std.path.join(directory, ".refresh.lock"), .Read)? } catch {
+        // The message has no path.
+        problem => fail deadlock.data.io_error(std.sys.IoError { kind: problem.kind, path: "" })
+    }
+    errdefer std.sys.Fs.close_quiet(move descriptor)
+    if (try std.sys.Fs.lock(descriptor, .SharedNonBlocking)) is .Err(problem) {
+        let reason = if problem.kind is .WouldBlock { "because the operation would block" } else { "due to I/O error" }
+        fail deadlock.data.Error.new("Cannot lock this run for research. lock acquisition failed $reason")
+    }
+    descriptor
+}
+
+priv fn run_program(arguments: [str])
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    if arguments.len() == 1 && arguments[0] == "--help" {
+        write_line(usage_text())?
+        return
+    }
+    if arguments.len() < 2 || !EXPERIMENTS.to_vec().contains(arguments[0]) { fail deadlock.data.Error.new(usage_text()) }
+    let lock = lock_run(arguments[1])?
+    defer std.sys.Fs.close_quiet(move lock)
+    let paths = deadlock.analysis.RunPaths.open(arguments[1])?
+    if !deadlock.analysis.RunManifest.read(paths)?.completed { fail deadlock.data.Error.new("Research requires a complete analysis run") }
+    run_experiment(arguments[0], paths, arguments[2..])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
+        match (try run_program(std.os.args())) {
+            .Ok(_) => 0,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln("Error: Error(${debug_text(problem.message)})")
+                1
+            }
+        }
+    }
+}

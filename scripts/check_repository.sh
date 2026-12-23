@@ -61,6 +61,8 @@ blood test
 mkdir -p target
 cli_path=$PWD/target/deadlock-build-sync
 blood build deadlock.cli.main -o "$cli_path"
+blood build deadlock.research.main -o "$PWD/target/research"
+./target/research --help >/dev/null
 "$cli_path" --help >/dev/null
 for command in sync build install status restore trace-summary; do
     "$cli_path" "$command" --help >/dev/null

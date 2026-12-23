@@ -1,0 +1,617 @@
+/// Tests of build agreement with the match result on the held-out test fold.
+namespace deadlock.research
+
+/// The held-out test result of one item score rule over all heroes.
+pub struct ScoringResult {
+    pub scoring: deadlock.analysis.ItemScoring
+    pub pooled: deadlock.guides.BuildEvaluation
+    pub heroes: u64
+    pub strong: u64 = 0
+    pub moderate: u64 = 0
+    pub limited: u64 = 0
+    /// The median adoption of CORE items at the phase that added them.
+    pub median_core_adoption: f64
+    /// The share of CORE items with an adoption below 3% at the phase that added them.
+    pub rare_core_share: f64
+}
+
+/// The adoption below which an item is rare in the scoring comparison.
+const RARE_ADOPTION: f64 = 0.03
+
+/// Returns the selected positions of the states of one hero.
+priv fn hero_states(states: [deadlock.analysis.LandmarkState], selected: [u64], hero_id: u64) -> Vec<u64> {
+    deadlock.analysis.filter_states(states, selected) { state => state.hero_id == hero_id }
+}
+
+/// Compares item score rules on the held-out test fold of one run.
+///
+/// The item effects come from development matches once. Each rule assembles
+/// the build of every hero from these effects. One pooled model then tests all
+/// builds of the rule. Each hero test also gives a confidence label.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn compare_item_scoring(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, rules: [deadlock.analysis.ItemScoring]) -> Vec<ScoringResult>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let held_out = deadlock.analysis.test_states(inputs.states.rows)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let results: Vec<ScoringResult> = []
+    for scoring in rules { results.push(test_item_scoring(scoring, inputs, held_out, effects)?) }
+    results
+}
+
+priv fn test_item_scoring(scoring: deadlock.analysis.ItemScoring, inputs: deadlock.analysis.AssemblyInputs, held_out: [u64], effects: std.BTreeMap<(u64, u64), deadlock.analysis.HeroLandmarkEffects>) -> ScoringResult
+    needs { deadlock.math.Libm, std.sys.Stdio } fails { deadlock.data.Error } {
+    std.sys.Stdio.eprintln("Testing effect scale ${number_text(scoring.effect_scale)}")
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let adoptions: Vec<f64> = []
+    let builds: Vec<deadlock.analysis.PooledBuild> = []
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let .Some(build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, scoring) else { continue }
+        for item in build.core { adoptions.push(item.adoption) }
+        builds.push(deadlock.analysis.PooledBuild { selected: hero_states(states, held_out, hero_id), phase_sets: build.phase_sets.clone() })
+    }
+    adoptions.sort_by { first, second => deadlock.analysis.compare_floats(first, second) }
+    let rare: u64 = 0
+    for adoption in adoptions {
+        if adoption < RARE_ADOPTION { rare += 1 }
+    }
+    let result = ScoringResult {
+        scoring,
+        pooled: deadlock.analysis.evaluate_pooled_builds(states, builds, inputs.catalog)?,
+        heroes: builds.len(),
+        median_core_adoption: if adoptions.is_empty() { 0.0 } else { adoptions[adoptions.len() / 2] },
+        rare_core_share: deadlock.data.count_as_f64(rare)? / deadlock.data.count_as_f64(std.num.max(adoptions.len(), 1))?,
+    }
+    for build in builds {
+        match deadlock.analysis.evaluate_build(states, build.selected, build.phase_sets, inputs.catalog)?.evaluation.confidence {
+            .Strong => { result.strong += 1 }
+            .Moderate => { result.moderate += 1 }
+            .Limited => { result.limited += 1 }
+        }
+    }
+    result
+}
+
+/// The held-out association of two build agreements with the match result in one model.
+@derive(Copy)
+pub struct AgreementPair {
+    pub base: deadlock.analysis.CoefficientEstimate
+    pub alternative: deadlock.analysis.CoefficientEstimate
+    pub heroes: u64
+    pub observations: u64
+}
+
+/// One test state with a base value and an alternative value.
+@derive(Copy)
+priv struct AgreementSample {
+    /// The position of the state.
+    state: u64
+    base: f64
+    alternative: f64
+}
+
+/// The test states with their two values, and the hero count.
+priv struct AgreementSamples {
+    samples: Vec<AgreementSample> = []
+    heroes: u64 = 0
+}
+
+/// Tests whether variant agreement predicts the match result beyond main build agreement.
+///
+/// The builds come from development matches, as in production. For each test state of a hero
+/// with variants, the model uses the main agreement and the largest variant agreement.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn compare_variant_agreement(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, selection: deadlock.analysis.VariantSelection) -> AgreementPair
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let result = AgreementSamples {}
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let own = deadlock.analysis.select_states(states) { state => state.hero_id == hero_id }
+        let assembly = deadlock.analysis.select_development_builds(hero_id, states, own, effects, inputs.catalog, inputs.development_medians, selection)?
+        let .Some(main) = assembly.main else { continue }
+        if assembly.variants.is_empty() { continue }
+        result.heroes += 1
+        for position in hero_states(states, held_out, hero_id) {
+            let largest: Option<f64> = .None
+            for variant in assembly.variants {
+                let .Some(value) = deadlock.analysis.measure_agreement(states[position], variant.build.phase_sets, inputs.catalog) else { continue }
+                if largest is .Some(previous) && value < previous { continue }
+                largest = .Some(value)
+            }
+            if deadlock.analysis.measure_agreement(states[position], main.phase_sets, inputs.catalog) is .Some(base) && largest is .Some(alternative) {
+                result.samples.push(AgreementSample { state: position, base, alternative })
+            }
+        }
+    }
+    fit_agreement_pair(states, result.samples, result.heroes)?
+}
+
+/// Tests whether agreement with builds of one score rule predicts the match result beyond
+/// agreement with builds of another score rule.
+///
+/// Both builds of each hero come from development matches. The test states are held out.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn compare_scoring_pair(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, base: deadlock.analysis.ItemScoring, alternative: deadlock.analysis.ItemScoring) -> AgreementPair
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    if base.effect_scale == alternative.effect_scale && base.adoption_floor == alternative.adoption_floor {
+        fail deadlock.data.Error.new("The comparison requires two different scoring rules")
+    }
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let result = build_scoring_samples(inputs, base, alternative)?
+    fit_agreement_pair(inputs.states.rows, result.samples, result.heroes)?
+}
+
+/// Returns the z value of the alternative agreement after a random move within hero and landmark.
+///
+/// For each seed, the alternative agreements move between test states of the same hero and
+/// landmark in a fixed pseudo-random order. The move removes their relation to the result.
+/// With correct standard errors, the z values follow a standard normal distribution.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn measure_pair_placebo(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, base: deadlock.analysis.ItemScoring, alternative: deadlock.analysis.ItemScoring, seeds: [u64]) -> Vec<f64>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let result = build_scoring_samples(inputs, base, alternative)?
+    let samples: [AgreementSample] = result.samples
+    let positions: Map<(u64, u64), u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for index in 0..samples.len() {
+        let state: deadlock.analysis.LandmarkState = states[samples[index].state]
+        let key = (state.hero_id, state.landmark_s)
+        let group = positions.lookup(key) ?? groups.len()
+        if group == groups.len() {
+            positions.insert(key, group)
+            groups.push([])
+        }
+        groups[group].push(index)
+    }
+    let z_values: Vec<f64> = []
+    for seed in seeds {
+        let moved = result.samples.clone()
+        for indices in groups {
+            let keys: Vec<u64> = []
+            for index in indices { keys.push(state_key(seed, states[samples[index].state])) }
+            let order = order_keys(keys)
+            for target in 0..indices.len() { moved[indices[target]].alternative = samples[indices[order[target]]].alternative }
+        }
+        let pair = fit_agreement_pair(states, moved, result.heroes)?
+        z_values.push(pair.alternative.coefficient / pair.alternative.standard_error)
+    }
+    z_values
+}
+
+/// Returns the test states with the agreements of two score rules, and the hero count.
+priv fn build_scoring_samples(inputs: deadlock.analysis.AssemblyInputs, base: deadlock.analysis.ItemScoring, alternative: deadlock.analysis.ItemScoring) -> AgreementSamples
+    needs { deadlock.math.Libm, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let result = AgreementSamples {}
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let .Some(base_build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, base) else { continue }
+        let .Some(alternative_build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, alternative) else { continue }
+        result.heroes += 1
+        for position in hero_states(states, held_out, hero_id) {
+            if deadlock.analysis.measure_agreement(states[position], base_build.phase_sets, inputs.catalog) is .Some(first)
+                && deadlock.analysis.measure_agreement(states[position], alternative_build.phase_sets, inputs.catalog) is .Some(second) {
+                result.samples.push(AgreementSample { state: position, base: first, alternative: second })
+            }
+        }
+    }
+    result
+}
+
+/// Fits one model with two agreements, the covariates, and landmark terms.
+priv fn fit_agreement_pair(states: [deadlock.analysis.LandmarkState], samples: [AgreementSample], heroes: u64) -> AgreementPair
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let base_column = deadlock.analysis.COVARIATES
+    let alternative_column = base_column + 1
+    let first_group = alternative_column + deadlock.analysis.EVALUATION_LANDMARKS.len()
+    // Hero and landmark indicators keep differences between heroes out of the agreement coefficients.
+    let groups: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new()
+    for sample in samples { groups.insert((states[sample.state].hero_id, states[sample.state].landmark_s), 0) }
+    let keys = groups.keys_cloned()
+    // The first group has no indicator, because the intercept describes it.
+    for index in 1..keys.len() { groups.insert(keys[index], first_group + index - 1) }
+    let width = first_group + std.num.max(keys.len(), 1) - 1
+    let rows: Vec<deadlock.analysis.FeatureRow> = []
+    let matches: Vec<u64> = []
+    for sample in samples {
+        let state: deadlock.analysis.LandmarkState = states[sample.state]
+        let features = deadlock.analysis.covariate_features(state)
+        features.push((base_column, sample.base))
+        features.push((alternative_column, sample.alternative))
+        if deadlock.analysis.landmark_position(state.landmark_s) is .Some(position) && position > 0 {
+            features.push((alternative_column + position, 1.0))
+        }
+        if groups.get_cloned((state.hero_id, state.landmark_s)) is .Some(column) && column > 0 { features.push((column, 1.0)) }
+        rows.push(deadlock.analysis.FeatureRow { features: move features, label: state.label() })
+        matches.push(state.match_id)
+    }
+    if rows.len() < deadlock.analysis.MINIMUM_TEST_OBSERVATIONS || !deadlock.analysis.has_independent_variation(rows, width, alternative_column) {
+        fail deadlock.data.Error.new("Comparison unavailable. The model requires 200 states and independent variation in the alternative agreement")
+    }
+    let fit = deadlock.analysis.fit_ridge_logistic(rows, std.Vec.filled<f64>(width, 0.0), std.Vec.filled<f64>(width, 1.0))?
+    AgreementPair {
+        base: deadlock.analysis.CoefficientEstimate {
+            coefficient: fit.coefficients[base_column],
+            standard_error: fit.clustered_standard_error(base_column, rows, matches)?,
+        },
+        alternative: deadlock.analysis.CoefficientEstimate {
+            coefficient: fit.coefficients[alternative_column],
+            standard_error: fit.clustered_standard_error(alternative_column, rows, matches)?,
+        },
+        heroes,
+        observations: rows.len(),
+    }
+}
+
+/// The held-out test of one hero's main build on two halves of the test matches.
+pub struct LabelHalves {
+    pub hero_id: u64
+    pub even: deadlock.guides.BuildEvaluation
+    pub odd: deadlock.guides.BuildEvaluation
+}
+
+/// Tests each hero's main build separately on test matches with even and odd identifiers.
+///
+/// The build comes from development matches, as in production. Similar results on both halves
+/// show that the per-hero confidence label is reliable.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn measure_label_halves(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> Vec<LabelHalves>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let results: Vec<LabelHalves> = []
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let .Some(build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, deadlock.analysis.ItemScoring {}) else { continue }
+        let own = hero_states(states, held_out, hero_id)
+        let even = deadlock.analysis.filter_states(states, own) { state => state.match_id % 2 == 0 }
+        let odd = deadlock.analysis.filter_states(states, own) { state => state.match_id % 2 != 0 }
+        results.push(LabelHalves {
+            hero_id,
+            even: deadlock.analysis.evaluate_build(states, even, build.phase_sets, inputs.catalog)?.evaluation,
+            odd: deadlock.analysis.evaluate_build(states, odd, build.phase_sets, inputs.catalog)?.evaluation,
+        })
+    }
+    results
+}
+
+/// The pooled held-out test of one score rule at one test landmark.
+pub struct LandmarkAgreement {
+    pub scoring: deadlock.analysis.ItemScoring
+    pub landmark_s: u64
+    pub evaluation: deadlock.guides.BuildEvaluation
+}
+
+/// Tests the builds of each score rule separately at each test landmark, pooled over heroes.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn compare_scoring_by_landmark(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, rules: [deadlock.analysis.ItemScoring]) -> Vec<LandmarkAgreement>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let results: Vec<LandmarkAgreement> = []
+    for scoring in rules {
+        let builds: Vec<deadlock.analysis.PooledBuild> = []
+        for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+            let .Some(build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, scoring) else { continue }
+            builds.push(deadlock.analysis.PooledBuild { selected: hero_states(states, held_out, hero_id), phase_sets: build.phase_sets.clone() })
+        }
+        for landmark_s in deadlock.analysis.EVALUATION_LANDMARKS {
+            let groups: Vec<deadlock.analysis.PooledBuild> = []
+            for build in builds {
+                groups.push(deadlock.analysis.PooledBuild {
+                    selected: deadlock.analysis.filter_states(states, build.selected) { state => state.landmark_s == landmark_s },
+                    phase_sets: build.phase_sets.clone(),
+                })
+            }
+            results.push(LandmarkAgreement { scoring, landmark_s, evaluation: deadlock.analysis.evaluate_pooled_builds(states, groups, inputs.catalog)? })
+        }
+    }
+    results
+}
+
+/// The pooled held-out test of builds from the earliest part of the development matches.
+pub struct FractionResult {
+    pub fraction: f64
+    pub matches: u64
+    pub evaluation: deadlock.guides.BuildEvaluation
+}
+
+/// Tests builds that use only the earliest fraction of the development matches.
+///
+/// Each fraction keeps the development matches with the earliest start times. All fractions
+/// use the same test matches and the installed score rule.
+///
+/// Fails when a fraction is outside (0, 1], or when the run or a model fails.
+pub fn compare_training_fractions(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, fractions: [f64]) -> Vec<FractionResult>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let development = deadlock.analysis.development_states(states)
+    let sample = ResearchSample.open(paths, resources, states, development)?
+    defer ResearchSample.close(move sample)
+    let results: Vec<FractionResult> = []
+    for fraction in fractions {
+        if !(fraction > 0.0 && fraction <= 1.0) { fail deadlock.data.Error.new("Each fraction must be in (0, 1]") }
+        let total = sample.matches.len()
+        let target = deadlock.data.count_as_f64(total)? * fraction
+        let kept = total
+        for count in 1..=total {
+            if deadlock.data.count_as_f64(count)? >= target {
+                kept = count
+                break
+            }
+        }
+        let ids = sample.matches.slice(0, kept)
+        ids.sort()
+        let earliest = deadlock.analysis.ItemSet { ids: move ids }
+        let subset = deadlock.analysis.filter_states(states, development) { state => earliest.contains(state.match_id) }
+        let selected = sample.inputs(states, subset, inputs.catalog)?
+        std.sys.Stdio.eprintln("Testing fraction ${number_text(fraction)} with $kept matches")
+        let effects = deadlock.analysis.estimate_item_effects(states, subset, selected.catalog, deadlock.analysis.PHASES, deadlock.analysis.EffectPenalties {})?
+        let builds: Vec<deadlock.analysis.PooledBuild> = []
+        for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+            let .Some(build) = deadlock.analysis.assemble_build(hero_id, effects, selected.catalog, selected.medians, deadlock.analysis.ItemScoring {}) else { continue }
+            builds.push(deadlock.analysis.PooledBuild { selected: hero_states(states, held_out, hero_id), phase_sets: build.phase_sets.clone() })
+        }
+        results.push(FractionResult { fraction, matches: kept, evaluation: deadlock.analysis.evaluate_pooled_builds(states, builds, selected.catalog)? })
+    }
+    results
+}
+
+/// Tests whether owning the situational items predicts the match result beyond CORE agreement.
+///
+/// The builds come from development matches. For each test state, the base value is the CORE
+/// agreement, and the alternative value is the share of the hero's situational items that the
+/// player owns.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn compare_situational_signal(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> AgreementPair
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let result = AgreementSamples {}
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let .Some(build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, deadlock.analysis.ItemScoring {}) else { continue }
+        let situational = deadlock.analysis.ItemSet {}
+        for item in build.situational { situational.insert(item.item_id) }
+        if situational.len() == 0 { continue }
+        result.heroes += 1
+        let total = deadlock.data.count_as_f64(situational.len())?
+        for position in hero_states(states, held_out, hero_id) {
+            let .Some(core) = deadlock.analysis.measure_agreement(states[position], build.phase_sets, inputs.catalog) else { continue }
+            let owned: u64 = 0
+            for item in states[position].item_ids {
+                if situational.contains(item) { owned += 1 }
+            }
+            result.samples.push(AgreementSample { state: position, base: core, alternative: deadlock.data.count_as_f64(owned)? / total })
+        }
+    }
+    fit_agreement_pair(states, result.samples, result.heroes)?
+}
+
+/// The CORE overlap of one hero's builds from two disjoint halves of the development matches.
+@derive(Copy)
+pub struct BuildStability {
+    pub hero_id: u64
+    pub core_overlap: f64
+    pub same_key_item: bool
+}
+
+/// Compares builds from the earlier and the later half of the development matches.
+///
+/// The halves split the development matches in chronological order. The overlap is the
+/// Jaccard index of the two CORE item sets. In cumulative mode, the second build uses all
+/// development matches, as a later sync of the same patch does.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn measure_build_stability(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, scoring: deadlock.analysis.ItemScoring, cumulative: bool) -> Vec<BuildStability>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let development = deadlock.analysis.development_states(states)
+    let sample = ResearchSample.open(paths, resources, states, development)?
+    defer ResearchSample.close(move sample)
+    let ids = sample.matches.slice(0, sample.matches.len() / 2)
+    ids.sort()
+    let first_half = deadlock.analysis.ItemSet { ids: move ids }
+    let earlier = deadlock.analysis.filter_states(states, development) { state => first_half.contains(state.match_id) }
+    let later = if cumulative { development.clone() } else {
+        deadlock.analysis.filter_states(states, development) { state => !first_half.contains(state.match_id) }
+    }
+    let first_inputs = sample.inputs(states, earlier, inputs.catalog)?
+    let second_inputs = sample.inputs(states, later, inputs.catalog)?
+    let earlier_effects = deadlock.analysis.estimate_item_effects(states, earlier, first_inputs.catalog, deadlock.analysis.PHASES, deadlock.analysis.EffectPenalties {})?
+    let later_effects = deadlock.analysis.estimate_item_effects(states, later, second_inputs.catalog, deadlock.analysis.PHASES, deadlock.analysis.EffectPenalties {})?
+    let results: Vec<BuildStability> = []
+    for hero_id in deadlock.analysis.state_heroes(states, development).ids {
+        let .Some(first) = deadlock.analysis.assemble_build(hero_id, earlier_effects, first_inputs.catalog, first_inputs.medians, scoring) else { continue }
+        let .Some(second) = deadlock.analysis.assemble_build(hero_id, later_effects, second_inputs.catalog, second_inputs.medians, scoring) else { continue }
+        let first_items = core_items(first)
+        let second_items = core_items(second)
+        let union = std.num.max(first_items.union(second_items).len(), 1)
+        let shared = first_items.intersection(second_items).len()
+        results.push(BuildStability {
+            hero_id,
+            core_overlap: deadlock.data.count_as_f64(shared)? / deadlock.data.count_as_f64(union)?,
+            same_key_item: first.key_item_id == second.key_item_id,
+        })
+    }
+    results
+}
+
+priv fn core_items(build: deadlock.analysis.AssembledBuild) -> deadlock.analysis.ItemSet {
+    let items = deadlock.analysis.ItemSet {}
+    for item in build.core { items.insert(item.item_id) }
+    items
+}
+
+/// Returns the z values of per-hero build tests after the agreements move at random.
+///
+/// For each hero and seed, the agreements move between test states of the same landmark in a
+/// fixed pseudo-random order. With correct standard errors, the z values follow a standard
+/// normal distribution. Builds use the installed score rule.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn measure_label_placebo(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, seeds: [u64]) -> Vec<f64>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let z_values: Vec<f64> = []
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let .Some(build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, deadlock.analysis.ItemScoring {}) else { continue }
+        let samples: Vec<(u64, f64)> = []
+        for position in hero_states(states, held_out, hero_id) {
+            if deadlock.analysis.measure_agreement(states[position], build.phase_sets, inputs.catalog) is .Some(value) { samples.push((position, value)) }
+        }
+        for seed in seeds {
+            let moved = samples.clone()
+            for landmark in deadlock.analysis.EVALUATION_LANDMARKS {
+                let indices: Vec<u64> = []
+                let keys: Vec<u64> = []
+                for index in 0..samples.len() {
+                    let state: deadlock.analysis.LandmarkState = states[samples[index].0]
+                    if state.landmark_s != landmark { continue }
+                    indices.push(index)
+                    keys.push(mix(seed ^ state.match_id))
+                }
+                let order = order_keys(keys)
+                for target in 0..indices.len() { moved[indices[target]].1 = samples[indices[order[target]]].1 }
+            }
+            let evaluation = deadlock.analysis.evaluate_agreements(states, moved)?
+            if evaluation.standard_error > 0.0 { z_values.push(evaluation.agreement_coefficient / evaluation.standard_error) }
+        }
+    }
+    z_values
+}
+
+/// Tests whether owning the key item predicts the match result beyond CORE agreement.
+///
+/// The builds come from development matches. The test uses states at 20 and 30 minutes, after
+/// most players can afford a Tier 3 or Tier 4 item. The alternative value is 1 when the player
+/// owns the key item.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn compare_key_item_signal(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> AgreementPair
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let result = AgreementSamples {}
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let .Some(build) = deadlock.analysis.assemble_build(hero_id, effects, inputs.catalog, inputs.development_medians, deadlock.analysis.ItemScoring {}) else { continue }
+        result.heroes += 1
+        for position in hero_states(states, held_out, hero_id) {
+            if states[position].landmark_s < deadlock.analysis.LATE_PHASES[0] { continue }
+            let .Some(core) = deadlock.analysis.measure_agreement(states[position], build.phase_sets, inputs.catalog) else { continue }
+            let owns = if states[position].item_ids.contains(build.key_item_id) { 1.0 } else { 0.0 }
+            result.samples.push(AgreementSample { state: position, base: core, alternative: owns })
+        }
+    }
+    fit_agreement_pair(states, result.samples, result.heroes)?
+}
+
+/// The held-out contrast of one additional build with the main build of its hero.
+///
+/// The contrast is the log-odds change when the player owns all items that only the additional
+/// build has, instead of all items that only the main build has. A positive contrast means that
+/// the additional build wins more in similar states.
+pub struct VariantContrast {
+    pub hero_id: u64
+    pub key_item_id: u64
+    /// The contrast on all test matches, on matches with an even identifier, and on matches with
+    /// an odd identifier. A value is missing when its states are too few for a test.
+    pub all: Option<deadlock.analysis.CoefficientEstimate>
+    pub even: Option<deadlock.analysis.CoefficientEstimate>
+    pub odd: Option<deadlock.analysis.CoefficientEstimate>
+    /// The z values of the contrast after the differences move at random within each landmark.
+    pub placebo_z: Vec<f64>
+    pub observations: u64
+}
+
+/// Tests each additional build against the main build of its hero on the held-out test fold.
+///
+/// The builds come from development matches, as in production. At each test state, the items of
+/// the two phase sets are shared, main-only, or variant-only. The model uses the owned cost share
+/// of each part. It has the shared share, the mean of the two other shares, and half their
+/// difference, so the difference coefficient is the contrast. The standard errors treat each
+/// match as one cluster. Each seed gives one placebo z value for each additional build.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn compare_variant_contrasts(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, selection: deadlock.analysis.VariantSelection, seeds: [u64]) -> Vec<VariantContrast>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let held_out = deadlock.analysis.test_states(states)
+    let effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let contrasts: Vec<VariantContrast> = []
+    for hero_id in deadlock.analysis.state_heroes(states, held_out).ids {
+        let own = deadlock.analysis.select_states(states) { state => state.hero_id == hero_id }
+        let assembly = deadlock.analysis.select_development_builds(hero_id, states, own, effects, inputs.catalog, inputs.development_medians, selection)?
+        let .Some(main) = assembly.main else { continue }
+        let hero_test = hero_states(states, held_out, hero_id)
+        for variant in assembly.variants {
+            let samples = deadlock.analysis.measure_contrast_samples(states, hero_test, main.phase_sets, variant.build.phase_sets, inputs.catalog)
+            let placebo_z: Vec<f64> = []
+            for seed in seeds {
+                if deadlock.analysis.fit_contrast(states, move_contrasts(states, samples, seed))? is .Some(contrast) { placebo_z.push(contrast.z()) }
+            }
+            let even = samples.filter { sample => states[sample.state].match_id % 2 == 0 }
+            let odd = samples.filter { sample => states[sample.state].match_id % 2 == 1 }
+            contrasts.push(VariantContrast {
+                hero_id,
+                key_item_id: variant.build.key_item_id,
+                all: estimate_contrast(states, samples)?,
+                even: estimate_contrast(states, even)?,
+                odd: estimate_contrast(states, odd)?,
+                placebo_z: move placebo_z,
+                observations: samples.len(),
+            })
+        }
+    }
+    contrasts
+}
+
+priv fn estimate_contrast(states: [deadlock.analysis.LandmarkState], samples: [deadlock.analysis.ContrastSample]) -> Option<deadlock.analysis.CoefficientEstimate>
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let .Some(contrast) = deadlock.analysis.fit_contrast(states, samples)? else { return .None }
+    .Some(deadlock.analysis.CoefficientEstimate { coefficient: contrast.coefficient, standard_error: contrast.standard_error })
+}
+
+/// Moves the differences between states of the same landmark in a fixed pseudo-random order.
+priv fn move_contrasts(states: [deadlock.analysis.LandmarkState], samples: [deadlock.analysis.ContrastSample], seed: u64) -> Vec<deadlock.analysis.ContrastSample> {
+    let moved = samples.to_vec()
+    for landmark in deadlock.analysis.EVALUATION_LANDMARKS {
+        let indices: Vec<u64> = []
+        let keys: Vec<u64> = []
+        for index in 0..samples.len() {
+            let state: deadlock.analysis.LandmarkState = states[samples[index].state]
+            if state.landmark_s != landmark { continue }
+            indices.push(index)
+            keys.push(state_key(seed, state))
+        }
+        let order = order_keys(keys)
+        for target in 0..indices.len() { moved[indices[target]].difference = samples[indices[order[target]]].difference }
+    }
+    moved
+}

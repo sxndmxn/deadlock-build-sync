@@ -1,0 +1,116 @@
+/// The text output and the option values of the experiments.
+namespace deadlock.research
+
+/// Writes text to standard output.
+priv fn write_text(text: str) needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    try { std.sys.Stdio.write_out(text)? } catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } fails { deadlock.data.Error } { write_text("$text\n")? }
+
+priv fn fixed(value: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(value, decimals) }
+
+/// The shortest decimal digits of a finite number that is not zero, and the exponent of the first digit.
+priv struct ShortestDigits {
+    sign: str
+    digits: str
+    exponent: i64
+}
+
+priv fn shortest_digits(value: f64) -> ShortestDigits {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, std.f64.abs(value))
+    let digits = ""
+    let exponent: i64 = -1
+    let fraction = false
+    for index in 0..text.len() {
+        let byte = text.byte(index)
+        if byte == 'e' {
+            exponent += std.num.parse_i64(text[index + 1..].clone()) ?? 0
+            break
+        }
+        if byte == '.' {
+            fraction = true
+            continue
+        }
+        if digits.is_empty() && byte == '0' {
+            if fraction { exponent -= 1 }
+            continue
+        }
+        if !fraction { exponent += 1 }
+        digits.push(text[index..index + 1].clone())
+    }
+    while digits.len() > 1 && digits.ends_with("0") { digits = digits[..digits.len() - 1].clone() }
+    ShortestDigits { sign: if value < 0.0 { "-" } else { "" }, digits: move digits, exponent }
+}
+
+/// Formats a number as `{}` does in Rust: the shortest digits, without an exponent.
+priv fn number_text(value: f64) -> str {
+    if value == 0.0 || !value.is_finite() {
+        let text = ""
+        std.text.push_f64_shortest_compact(mut text, value)
+        return text
+    }
+    let ShortestDigits { sign, digits, exponent } = shortest_digits(value)
+    if exponent < 0 { return "${sign}0.${std.text.repeat("0", (-exponent - 1).to_u64())}$digits" }
+    let whole = exponent.to_u64() + 1
+    if digits.len() <= whole { return "$sign$digits${std.text.repeat("0", whole - digits.len())}" }
+    "$sign${digits[..whole]}.${digits[whole..]}"
+}
+
+/// Formats a number as `{:?}` does in Rust.
+priv fn number_debug(value: f64) -> str {
+    let size = std.f64.abs(value)
+    if !value.is_finite() || value == 0.0 || (size >= 1e-4 && size < 1e16) {
+        let text = number_text(value)
+        return if !value.is_finite() || text.contains(".") { text } else { "$text.0" }
+    }
+    let ShortestDigits { sign, digits, exponent } = shortest_digits(value)
+    let fraction = if digits.len() > 1 { ".${digits[1..]}" } else { "" }
+    "$sign${digits[..1]}${fraction}e$exponent"
+}
+
+/// Formats text as `{:?}` does in Rust. The command prints its errors in this form.
+priv fn debug_text(text: str) -> str {
+    let result = "\""
+    for character in text.chars() {
+        match character {
+            0 => result.push("\\0"),
+            9 => result.push("\\t"),
+            10 => result.push("\\n"),
+            13 => result.push("\\r"),
+            34 => result.push("\\\""),
+            92 => result.push("\\\\"),
+            code if code < 32 || code == 127 => {
+                let digits = std.text.to_hex([code.to_u8()])
+                result.push("\\u{${if digits.starts_with("0") { digits[1..].clone() } else { digits }}}")
+            }
+            _ => result.push(std.text.from_scalar(character)),
+        }
+    }
+    result.push("\"")
+    result
+}
+
+/// Reads an unsigned option. A wrong value gives the usage text.
+priv fn parse_count(text: str, usage: str) -> u64 fails { deadlock.data.Error } {
+    let .Some(value) = (try std.num.parse_u64(text)).ok() else { fail deadlock.data.Error.new(usage) }
+    value
+}
+
+/// Reads a number option. A wrong value gives the usage text.
+priv fn parse_number(text: str, usage: str) -> f64 fails { deadlock.data.Error } {
+    let .Some(value) = (try std.num.parse_f64(text)).ok() else { fail deadlock.data.Error.new(usage) }
+    value
+}
+
+/// The seeds of the placebo repetitions start at 1.
+priv fn list_seeds(repetitions: u64) -> Vec<u64> {
+    let seeds: Vec<u64> = []
+    for seed in 1..=repetitions { seeds.push(seed) }
+    seeds
+}
+
+priv fn refuse_options(options: [str]) fails { deadlock.data.Error } {
+    if !options.is_empty() { fail deadlock.data.Error.new("This experiment takes no options") }
+}

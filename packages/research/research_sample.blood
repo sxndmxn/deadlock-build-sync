@@ -1,0 +1,68 @@
+/// The inputs of a match sample inside one analysis run.
+namespace deadlock.research
+
+/// A separate read connection keeps the sample filter local to one experiment. Close it after use.
+pub linear struct ResearchSample {
+    priv database: deadlock.analysis.AnalysisDatabase
+    priv parameters: std.BTreeMap<str, deadlock.duckdb.Value>
+    priv heroes: deadlock.data.Json
+    /// The development matches in the order of their start times.
+    pub matches: Vec<u64>
+}
+
+/// Returns the distinct matches of the selected states in ascending order.
+priv fn list_matches(states: [deadlock.analysis.LandmarkState], selected: [u64]) -> deadlock.analysis.ItemSet {
+    let matches: Vec<u64> = []
+    for position in selected { matches.push(states[position].match_id) }
+    matches.sort()
+    let ids: Vec<u64> = []
+    for id in matches {
+        if ids.is_empty() || ids[ids.len() - 1] != id { ids.push(id) }
+    }
+    deadlock.analysis.ItemSet { ids: move ids }
+}
+
+pub fn ResearchSample.close(move sample: ResearchSample) needs { deadlock.duckdb.Native } {
+    let ResearchSample { database, .. } = move sample
+    deadlock.analysis.AnalysisDatabase.close(move database)
+}
+
+/// Opens the run database for samples of the development states.
+///
+/// Fails when the manifest, the analysis database, or a query fails.
+pub fn ResearchSample.open(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, states: [deadlock.analysis.LandmarkState], development: [u64]) -> ResearchSample
+    needs { deadlock.duckdb.Native, std.sys.Fs, std.sys.Stdio } fails { deadlock.data.Error } {
+    let ranks = deadlock.analysis.RunManifest.read(paths)?.cohort.ranks()?
+    let database = deadlock.analysis.open_run_database(paths, resources)?
+    errdefer deadlock.analysis.AnalysisDatabase.close(move database)
+    let available = list_matches(states, development)
+    let matches: Vec<u64> = []
+    database.start_query("SELECT match_id FROM player_matches
+            GROUP BY match_id ORDER BY min(start_time), match_id", deadlock.analysis.bind_parameters([]))?
+    while database.next()? {
+        let id = try { database.session.unsigned(0)? } catch { problem => fail deadlock.analysis.database_error(problem.message) }
+        if available.contains(id) { matches.push(id) }
+    }
+    let heroes = deadlock.data.read_json(paths.raw_file(deadlock.analysis.HEROES_FILE))?
+    std.sys.Stdio.eprintln("The research samples omit API upgrade times. The API cannot isolate these matches.")
+    ResearchSample { database: move database, parameters: deadlock.analysis.rank_parameters(ranks), heroes: move heroes, matches: move matches }
+}
+
+/// The item catalog and the purchase medians of one match sample.
+pub struct SampleInputs {
+    pub catalog: deadlock.analysis.ItemCatalog
+    pub medians: std.BTreeMap<(u64, u64), deadlock.analysis.PurchaseMedian>
+}
+
+/// Reads the inputs from the purchases in the matches of the selected states only.
+pub fn ResearchSample.inputs(sample: ResearchSample, states: [deadlock.analysis.LandmarkState], selected: [u64], catalog: deadlock.analysis.ItemCatalog) -> SampleInputs
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let ids = std.text.join([std.text.show(id) for id in list_matches(states, selected).ids], ",")
+    sample.database.execute("CREATE OR REPLACE TEMP TABLE match_folds AS
+            SELECT unnest(cast($$ids AS UBIGINT[])) AS match_id, 'development' AS fold", deadlock.analysis.bind_parameters([("ids", .Text("[$ids]"))]))?
+    let medians = deadlock.analysis.load_purchase_medians(sample.database, sample.parameters, true)?
+    let imbues = deadlock.analysis.read_imbues(sample.database, sample.parameters, true)?
+    let selected_catalog = deadlock.analysis.ItemCatalog.new(catalog.items.clone())?
+    selected_catalog.progression = deadlock.analysis.read_progressions(sample.heroes, deadlock.analysis.ApiInputs.new(), imbues)?
+    SampleInputs { catalog: move selected_catalog, medians: move medians }
+}

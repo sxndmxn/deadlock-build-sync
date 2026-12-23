@@ -1,0 +1,164 @@
+/// The commands that test additional builds.
+namespace deadlock.research
+
+priv fn default_selection() -> deadlock.analysis.VariantSelection {
+    deadlock.analysis.VariantSelection.from_rules(deadlock.guides.BuildRules {})
+}
+
+/// Reads the distinct item count and the separation of the selection rule.
+priv fn parse_selection(items: str, separation: str, usage: str) -> deadlock.analysis.VariantSelection fails { deadlock.data.Error } {
+    let selection = default_selection()
+    selection.minimum_distinct_items = parse_count(items, usage)?
+    selection.minimum_separation = parse_number(separation, usage)?
+    selection
+}
+
+/// Tests whether variant agreement predicts the match result beyond main build agreement.
+///
+/// Options: `[DISTINCT_ITEMS SEPARATION]`. The options set the variant selection rule.
+/// The defaults are the installed rule. The output has one line for each agreement coefficient.
+priv fn run_compare_variant_agreement(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let usage = "Usage: compare_variant_agreement RUN_DIRECTORY [DISTINCT_ITEMS SEPARATION]"
+    if options.len() != 0 && options.len() != 2 { fail deadlock.data.Error.new(usage) }
+    let selection = if options.is_empty() { default_selection() } else { parse_selection(options[0], options[1], usage)? }
+    print_pair("agreement", "main", "variant", compare_variant_agreement(paths, deadlock.analysis.ExtractionResources {}, selection)?)?
+}
+
+/// Tests each additional build against the main build of its hero on held-out matches (E39).
+///
+/// Options: `DISTINCT_ITEMS SEPARATION REPETITIONS`. The output has one line for each additional
+/// build: the contrast on all test matches and on the even and odd match halves. The lines that
+/// start with `#` give the correlation of the halves, the variance between builds beyond the
+/// noise, and the placebo z values.
+priv fn run_compare_variant_contrasts(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let usage = "Usage: compare_variant_contrasts RUN_DIRECTORY DISTINCT_ITEMS SEPARATION REPETITIONS"
+    if options.len() != 3 { fail deadlock.data.Error.new(usage) }
+    let selection = parse_selection(options[0], options[1], usage)?
+    let seeds = list_seeds(parse_count(options[2], usage)?)
+    let contrasts = compare_variant_contrasts(paths, deadlock.analysis.ExtractionResources {}, selection, seeds)?
+    write_line("hero_id\tkey_item_id\tobservations\tcontrast\tstandard_error\tz\teven\teven_error\todd\todd_error")?
+    let full: Vec<deadlock.analysis.CoefficientEstimate> = []
+    let z_values: Vec<f64> = []
+    let halves: Vec<(f64, f64)> = []
+    let placebo: Vec<f64> = []
+    for contrast in contrasts {
+        let z = std.f64.NAN
+        if contrast.all is .Some(value) {
+            z = value.coefficient / value.standard_error
+            z_values.push(z)
+            full.push(value)
+        }
+        let estimates = "${estimate_text(contrast.all)}\t${fixed(z, 2)}\t${estimate_text(contrast.even)}\t${estimate_text(contrast.odd)}"
+        write_line("${contrast.hero_id}\t${contrast.key_item_id}\t${contrast.observations}\t$estimates")?
+        if contrast.even is .Some(even) && contrast.odd is .Some(odd) { halves.push((even.coefficient, odd.coefficient)) }
+        for value in contrast.placebo_z { placebo.push(value) }
+    }
+    report_values("contrast z", z_values)?
+    report_values("placebo z", placebo)?
+    write_line("# halves: ${halves.len()} builds, correlation ${fixed(correlate_contrasts(halves)?, 3)}")?
+    let (mean, between) = estimate_between_variance(full)?
+    write_line("# contrasts: precision-weighted mean ${fixed(mean, 4)}, variance between builds beyond noise ${fixed(between, 5)}")?
+}
+
+priv fn estimate_text(estimate: Option<deadlock.analysis.CoefficientEstimate>) -> str {
+    if estimate is .Some(value) { "${fixed(value.coefficient, 4)}\t${fixed(value.standard_error, 4)}" } else { "\t" }
+}
+
+/// Prints the distribution of the z values.
+priv fn report_values(name: str, values: [f64]) needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    let count = deadlock.data.count_as_f64(std.num.max(values.len(), 1))?
+    let sum = -0.0
+    for value in values { sum += value }
+    let mean = sum / count
+    let spread = -0.0
+    let beyond_two: u64 = 0
+    let beyond_three: u64 = 0
+    let below: u64 = 0
+    for value in values {
+        spread += (value - mean) * (value - mean)
+        if std.f64.abs(value) > 2.0 { beyond_two += 1 }
+        if std.f64.abs(value) > 3.0 { beyond_three += 1 }
+        if value < -2.0 { below += 1 }
+    }
+    let deviation = std.f64.sqrt(spread / count)
+    write_line("# $name: ${values.len()} values, mean ${fixed(mean, 3)}, standard deviation ${fixed(deviation, 3)}, beyond ±2 $beyond_two, below −2 $below, beyond ±3 $beyond_three")?
+}
+
+/// Returns the correlation of the pairs with the given means.
+priv fn correlate_from(pairs: [(f64, f64)], first_mean: f64, second_mean: f64) -> f64 {
+    let covariance = -0.0
+    let first_spread = -0.0
+    let second_spread = -0.0
+    for (first, second) in pairs {
+        covariance += (first - first_mean) * (second - second_mean)
+        first_spread += (first - first_mean) * (first - first_mean)
+        second_spread += (second - second_mean) * (second - second_mean)
+    }
+    covariance / std.f64.max(std.f64.sqrt(first_spread * second_spread), std.f64.MIN_POSITIVE)
+}
+
+/// Each term of the means is divided by the count before the sum.
+priv fn correlate_contrasts(pairs: [(f64, f64)]) -> f64 fails { deadlock.data.Error } {
+    let count = deadlock.data.count_as_f64(std.num.max(pairs.len(), 1))?
+    let first_mean = 0.0
+    let second_mean = 0.0
+    for (first, second) in pairs {
+        first_mean += first / count
+        second_mean += second / count
+    }
+    correlate_from(pairs, first_mean, second_mean)
+}
+
+/// Returns the precision-weighted mean and the variance between builds beyond their noise.
+priv fn estimate_between_variance(estimates: [deadlock.analysis.CoefficientEstimate]) -> (f64, f64) fails { deadlock.data.Error } {
+    let count = deadlock.data.count_as_f64(std.num.max(estimates.len(), 2))?
+    let weights = -0.0
+    let weighted = -0.0
+    let sum = -0.0
+    let noise = -0.0
+    for estimate in estimates {
+        let variance = estimate.standard_error * estimate.standard_error
+        weights += 1.0 / variance
+        weighted += estimate.coefficient * (1.0 / variance)
+        sum += estimate.coefficient
+        noise += variance
+    }
+    let mean = sum / count
+    let spread = -0.0
+    for estimate in estimates { spread += (estimate.coefficient - mean) * (estimate.coefficient - mean) }
+    (weighted / weights, std.f64.max(spread / (count - 1.0) - noise / count, 0.0))
+}
+
+/// Reports the gate result of every candidate key item for additional builds.
+///
+/// Options: `[SEPARATION [DISTINCT_ITEMS]]`. The output has one line for each hero and Tier 3 or
+/// Tier 4 item. The `gate` column names the first development gate that rejected the item, or
+/// `selected`. The `production_gate` column repeats the production check for selected items.
+priv fn run_explain_variant_candidates(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let rule = default_selection()
+    if options.len() > 0 {
+        let problem = "Separation must be a number from 0 to 1"
+        rule.minimum_separation = parse_number(options[0], problem)?
+        if !(rule.minimum_separation >= 0.0 && rule.minimum_separation <= 1.0) { fail deadlock.data.Error.new(problem) }
+    }
+    if options.len() > 1 {
+        let problem = "Distinct items must be a positive integer"
+        rule.minimum_distinct_items = parse_count(options[1], problem)?
+        if rule.minimum_distinct_items == 0 { fail deadlock.data.Error.new(problem) }
+    }
+    write_line("hero_id\titem_id\titem_name\ttier\tcost\tadoption_20\tadoption_30\teffect_20\teffect_30\towners\tseparation_main\tseparation_minimum\tgate\tproduction_gate")?
+    for report in explain_variant_candidates(paths, deadlock.analysis.ExtractionResources {}, rule)? {
+        let candidate: deadlock.analysis.VariantCandidate = report.development
+        let item = "${report.item.item_id}\t${report.item.item_name}\t${report.item.tier}\t${report.item.cost}"
+        let adoption = "${fixed(candidate.adoption[0], 3)}\t${fixed(candidate.adoption[1], 3)}"
+        let effect = "${fixed(candidate.effect[0], 4)}\t${fixed(candidate.effect[1], 4)}"
+        let separation = "${separation_text(candidate.separation_main)}\t${separation_text(candidate.separation_minimum)}"
+        let production = if report.production is .Some(gate) { gate.name() } else { "" }
+        write_line("${report.hero_id}\t$item\t$adoption\t$effect\t${candidate.owners}\t$separation\t${candidate.gate.name()}\t$production")?
+    }
+}
+
+priv fn separation_text(value: Option<f64>) -> str { if value is .Some(share) { fixed(share, 3) } else { "" } }

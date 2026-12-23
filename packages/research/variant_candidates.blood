@@ -1,0 +1,50 @@
+/// The gate results of the candidate key items of additional builds.
+namespace deadlock.research
+
+/// The gate results of one candidate key item in development and in production.
+pub struct VariantCandidateReport {
+    pub hero_id: u64
+    pub item: deadlock.analysis.ItemAsset
+    /// The gate result from development matches, as the selector sees it.
+    pub development: deadlock.analysis.VariantCandidate
+    /// The production gate of a selected candidate: the build from all folds can still fail.
+    pub production: Option<deadlock.analysis.VariantGate>
+}
+
+/// Reports the gate result of every Tier 3 or Tier 4 item of every hero in a run.
+///
+/// The development gates repeat the selection of production. The production gates come from
+/// the same hero assembly that production installs.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn explain_variant_candidates(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, rule: deadlock.analysis.VariantSelection) -> Vec<VariantCandidateReport>
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let effects = deadlock.analysis.estimate_all_effects(inputs)?
+    let development_effects = deadlock.analysis.estimate_development_effects(inputs)?
+    let reports: Vec<VariantCandidateReport> = []
+    for hero_id in deadlock.analysis.state_heroes(states, deadlock.analysis.all_states(states)).ids {
+        let own = deadlock.analysis.select_states(states) { state => state.hero_id == hero_id }
+        let chosen = deadlock.analysis.select_development_builds(hero_id, states, own, development_effects, inputs.catalog, inputs.development_medians, rule)?
+        let assembly = deadlock.analysis.refit_builds(hero_id, states, own, effects, inputs.catalog, inputs.medians, rule, chosen.variants)?
+        let .Some(main) = chosen.main else { continue }
+        let development = deadlock.analysis.filter_states(states, own) { state => !state.is_test() }
+        let explained = deadlock.analysis.select_item_variants(hero_id, states, development, development_effects, inputs.catalog, inputs.development_medians, main, rule)?
+        for candidate in explained.candidates {
+            let production: Option<deadlock.analysis.VariantGate> = .None
+            if candidate.gate == .Selected {
+                production = .Some(.Selected)
+                for (item_id, gate) in assembly.dropped {
+                    if item_id == candidate.item_id {
+                        production = .Some(gate)
+                        break
+                    }
+                }
+            }
+            let .Some(item) = inputs.catalog.asset(candidate.item_id) else { continue }
+            reports.push(VariantCandidateReport { hero_id, item: item.to_owned(), development: candidate, production })
+        }
+    }
+    reports
+}

@@ -1,0 +1,81 @@
+namespace deadlock.research
+
+test "a design has two penalties and an optional interaction" {
+    assert design_debug(parse_design("200:300")?) == "EffectModel { penalties: EffectPenalties { global_item: 200.0, hero_item: 300.0 }, interaction: None }"
+    assert design_debug(parse_design("1:2.5:spirit=0")?) == "EffectModel { penalties: EffectPenalties { global_item: 1.0, hero_item: 2.5 }, interaction: Some((EnemySpirit, 0.0)) }"
+    assert interaction_text(parse_design("1:2:lead=1.0")?.interaction) == "lead=1"
+    for value in ["", "1", "0:1", "1:-1", "1:nan", "1:2:", "1:2:lead", "1:2:lead=-1", "1:2:other=1", "1:2:rank=1:3"] {
+        assert (try parse_design(value)).is_err()
+    }
+}
+
+test "the loss comparison treats each match as one unit" {
+    let reference: std.BTreeMap<u64, MatchLoss> = std.BTreeMap.new()
+    reference.insert(1, MatchLoss { loss: 1.0, states: 2 })
+    reference.insert(2, MatchLoss { loss: 2.0, states: 2 })
+    let losses: std.BTreeMap<u64, MatchLoss> = std.BTreeMap.new()
+    losses.insert(1, MatchLoss { loss: 2.0, states: 2 })
+    losses.insert(2, MatchLoss { loss: 5.0, states: 2 })
+    let result = compare_match_losses(list_default_designs()[0], losses, reference)?
+    assert result.log_loss == 1.75 && result.difference == 1.0 && result.observations == 4
+    // The differences are 1 and 3, so their variance is 2.
+    assert result.difference_standard_error == 0.5
+}
+
+/// Fills the database with ten imbue purchases for each match parity. The odd matches use the given target.
+priv fn create_split_inputs(sample: ResearchSample, odd_target: u64) -> deadlock.analysis.ItemCatalog
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    sample.database.run("CREATE TABLE match_folds AS SELECT i AS match_id, 'development' AS fold FROM range(40) AS matches(i);
+            CREATE TABLE purchases AS
+            SELECT i AS match_id, 1 AS hero_id, 42 AS item_id, 80 AS average_badge,
+                false AS calibration, 1 AS item_purchase_ordinal, 500 AS buy_time,
+                8000 AS own_net_worth_at_buy,
+                CASE WHEN i%2=0 THEN 101 ELSE $odd_target END AS imbued_ability_id
+            FROM range(20) AS matches(i)")?
+    let catalog = deadlock.analysis.ItemCatalog.new([deadlock.analysis.ItemAsset {
+        item_id: 42, item_name: "Item", class_name: "item", tier: 3, cost: 3200, component_items_json: "[]", slot: "spirit",
+    }])?
+    let order = deadlock.data.parse_json(b"{\"abilities\":[101,102,103,104,101,101,101,102,102,102,103,103,103,104,104,104],\"avg_upgrade_times_s\":[300,300,300,300,300,300,300,300,300,300,300,300,300,300,300,300],\"matches\":20,\"wins\":10,\"losses\":10}")?
+    let orders = deadlock.analysis.ApiInputs.new()
+    orders.record_orders([(deadlock.analysis.AbilityRequest { hero_id: 1 }, .Succeeded([order]))])
+    let imbues = deadlock.analysis.read_imbues(sample.database, sample.parameters, true)?
+    let .Some(target) = imbues.get_cloned((1, 42)) else { fail deadlock.data.Error.new("The imbue target is missing") }
+    assert (try target.validate()).is_ok() == (odd_target == 101)
+    catalog.progression = deadlock.analysis.read_progressions(sample.heroes, orders, imbues)?
+    catalog
+}
+
+test "each sample uses its own ten imbue purchases" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
+        let states: Vec<deadlock.analysis.LandmarkState> = []
+        for id in 0..40 {
+            let state = create_test_state(id)
+            state.fold = "development"
+            if id < 20 { state.item_ids.push(42) }
+            state.won = id < 20
+            states.push(move state)
+        }
+        let development = deadlock.analysis.development_states(states)
+        let samples = create_test_sample(deadlock.data.parse_json(b"[{\"id\":1}]")?)?
+        defer ResearchSample.close(move samples)
+        let changed_samples = create_test_sample(deadlock.data.parse_json(b"[{\"id\":1}]")?)?
+        defer ResearchSample.close(move changed_samples)
+        let items = create_split_inputs(samples, 101)?
+        let changed_items = create_split_inputs(changed_samples, 102)?
+        let even = deadlock.analysis.select_states(states) { state => state.match_id % 2 == 0 }
+        let penalties = deadlock.analysis.EffectPenalties {}
+        let combined = deadlock.analysis.estimate_item_effects(states, even, items, deadlock.analysis.PHASES, penalties)?
+        let changed = deadlock.analysis.estimate_item_effects(states, even, changed_items, deadlock.analysis.PHASES, penalties)?
+        let .Some(combined_effects) = combined.get_cloned((0, 1800)) else { fail deadlock.data.Error.new("The effects are missing") }
+        let .Some(changed_effects) = changed.get_cloned((0, 1800)) else { fail deadlock.data.Error.new("The effects are missing") }
+        assert combined_effects.effects != changed_effects.effects
+        let first = fit_split_samples(states, development, samples, items)?
+        let second = fit_split_samples(states, development, changed_samples, changed_items)?
+        assert first.len() == 2 && second.len() == 2
+        for index in 0..2 {
+            assert first[index].observations == 20
+            assert first[index].effect.to_bits() == second[index].effect.to_bits()
+            assert first[index].effect.to_bits() == changed_effects.effects[0].to_bits()
+        }
+    }
+}

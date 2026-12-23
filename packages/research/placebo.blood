@@ -1,0 +1,25 @@
+/// The fixed pseudo-random order of the placebo tests.
+namespace deadlock.research
+
+/// Mixes the bits of a number for a fixed pseudo-random order in placebo tests.
+priv fn mix(value: u64) -> u64 {
+    let first = std.u64.wrapping_mul(value ^ (value >> 30), 0xbf58_476d_1ce4_e5b9)
+    let second = std.u64.wrapping_mul(first ^ (first >> 27), 0x94d0_49bb_1331_11eb)
+    second ^ (second >> 31)
+}
+
+/// Returns the positions of the keys in ascending key order. Equal keys keep their order.
+priv fn order_keys(keys: [u64]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for index in 0..keys.len() { order.push(index) }
+    order.sort_by { first, second => keys[first].cmp(keys[second]) }
+    order
+}
+
+/// The order key of a player state.
+priv fn state_key(seed: u64, state: deadlock.analysis.LandmarkState) -> u64 {
+    mix(seed ^ state.match_id ^ (state.player_slot << 48))
+}
+
+/// The order key of a team in a match.
+priv fn team_key(seed: u64, match_id: u64, team_id: i64) -> u64 { mix(seed ^ match_id ^ (team_id.abs().to_u64() << 40)) }
