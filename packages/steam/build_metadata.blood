@@ -1,0 +1,120 @@
+namespace deadlock.steam
+
+/// The largest local build identifier. Steam gives published builds larger ones.
+const LOCAL_ID_LIMIT: u64 = 1000
+
+/// The fields of a stored hero build that the installer reads.
+@derive(Eq)
+pub struct HeroBuildMetadata {
+    pub build_id: Option<u64> = .None
+    pub hero_id: Option<u64> = .None
+    pub author_account_id: Option<u64> = .None
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub publish_timestamp: Option<u64> = .None
+}
+
+/// Returns the managed trailer of a build with the current marker and a valid build path.
+pub fn HeroBuildMetadata.trailer(metadata: HeroBuildMetadata) -> Option<deadlock.guides.ManagedTrailer> {
+    match metadata.description {
+        .Some(description) => deadlock.guides.ManagedTrailer.parse(description),
+        .None => .None,
+    }
+}
+
+/// Returns true for a build of this hero that this tool wrote for this account.
+///
+/// A build with the legacy marker is managed. It has no build path, so an installation
+/// replaces it and `status` reports it as stale.
+pub fn HeroBuildMetadata.is_managed(metadata: HeroBuildMetadata, hero_id: u64, account_id: u32) -> bool {
+    let .Some(description) = metadata.description else { return false }
+    metadata.hero_id == .Some(hero_id)
+        && metadata.author_account_id == .Some(account_id.to_u64())
+        && deadlock.guides.ManagedTrailer.is_marked(description)
+}
+
+/// Returns the local build ID of a private build of the account.
+///
+/// Published builds have a publish timestamp and server identifiers. Local identifiers
+/// range from 1 to 1000.
+pub fn HeroBuildMetadata.private_build_id(metadata: HeroBuildMetadata, account_id: u32) -> Option<u64> {
+    if (metadata.author_account_id ?? account_id.to_u64()) != account_id.to_u64() { return .None }
+    if (metadata.publish_timestamp ?? 0) != 0 { return .None }
+    let .Some(identifier) = metadata.build_id else { return .None }
+    if identifier >= 1 && identifier <= LOCAL_ID_LIMIT { .Some(identifier) } else { .None }
+}
+
+/// Reads metadata without changing the original protobuf bytes.
+///
+/// Fails for malformed protobuf data or invalid metadata text.
+pub fn parse_hero_build_metadata(bytes: [u8]) -> HeroBuildMetadata fails { deadlock.data.Error } {
+    parse_metadata(bytes, true)?
+}
+
+/// Reads the identifiers without the text and the tags.
+pub fn parse_identity(bytes: [u8]) -> HeroBuildMetadata fails { deadlock.data.Error } {
+    parse_metadata(bytes, false)?
+}
+
+priv fn parse_metadata(bytes: [u8], include_text: bool) -> HeroBuildMetadata fails { deadlock.data.Error } {
+    let build = extract_build(bytes)?
+    let metadata = HeroBuildMetadata {}
+    let fields = Fields.new(build)?
+    while fields.next(build)? is .Some(field) {
+        if !include_text && (field.number == 5 || field.number == 6 || field.number == 11) { continue }
+        let is_repeated = match field.number {
+            1 => metadata.build_id.is_some(),
+            2 => metadata.hero_id.is_some(),
+            3 => metadata.author_account_id.is_some(),
+            13 => metadata.publish_timestamp.is_some(),
+            _ => false,
+        }
+        if is_repeated { fail deadlock.data.Error.new("The build has duplicate identity fields") }
+        record_field(mut metadata, build, field)?
+    }
+    metadata
+}
+
+/// Returns the build in a Steam envelope. Bytes without an envelope are the build.
+pub fn extract_build(bytes: [u8]) -> [u8] fails { deadlock.data.Error } {
+    let build: Option<BinaryCursor> = .None
+    let fields = Fields.new(bytes)?
+    while fields.next(bytes)? is .Some(field) {
+        if field.number != 1 { continue }
+        if field.value is .Bytes(range) {
+            if build.is_some() { fail deadlock.data.Error.new("Protobuf envelope contains multiple hero builds") }
+            build = .Some(range)
+        }
+    }
+    let range = build ?? BinaryCursor.new(bytes)
+    range.read(bytes, range.remaining())?
+}
+
+priv fn record_field(mut metadata: HeroBuildMetadata, bytes: [u8], field: Field) fails { deadlock.data.Error } {
+    match field.value {
+        .Integer(value) if field.number == 1 => { metadata.build_id = .Some(value) }
+        .Integer(value) if field.number == 2 => { metadata.hero_id = .Some(value) }
+        .Integer(value) if field.number == 3 => { metadata.author_account_id = .Some(value) }
+        .Integer(value) if field.number == 13 => { metadata.publish_timestamp = .Some(value) }
+        .Bytes(range) if field.number == 5 => { metadata.name = .Some(read_text(range, bytes)?) }
+        .Bytes(range) if field.number == 6 => { metadata.description = .Some(read_text(range, bytes)?) }
+        .Bytes(range) if field.number == 11 => validate_packed_tags(range, bytes)?,
+        _ => {
+            match field.number {
+                1 | 2 | 3 | 5 | 6 | 13 => fail deadlock.data.Error.new("Hero build metadata has an incorrect protobuf wire type"),
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn read_text(range: BinaryCursor, bytes: [u8]) -> str fails { deadlock.data.Error } {
+    let input = range
+    utf8_text(input.read(bytes, range.remaining())?)?
+}
+
+/// Packed tags must decode, so a malformed build is rejected before an installation.
+priv fn validate_packed_tags(range: BinaryCursor, bytes: [u8]) fails { deadlock.data.Error } {
+    let input = range
+    while input.remaining() > 0 { let _ = read_varint(mut input, bytes)? }
+}

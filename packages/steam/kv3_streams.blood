@@ -1,0 +1,47 @@
+namespace deadlock.steam
+
+/// The scalar streams of one data buffer.
+@derive(Copy)
+pub struct Streams {
+    pub bytes: BinaryCursor = BinaryCursor {}
+    pub shorts: BinaryCursor = BinaryCursor {}
+    pub integers: BinaryCursor = BinaryCursor {}
+    pub doubles: BinaryCursor = BinaryCursor {}
+}
+
+pub fn read_streams(mut input: BinaryCursor, counts: Counts, force_alignment: bool) -> Streams fails { deadlock.data.Error } {
+    let bytes = input.split(counts.bytes)?
+    let shorts = read_aligned(mut input, counts.shorts, 2, force_alignment)?
+    let integers = read_aligned(mut input, counts.integers, 4, force_alignment)?
+    let doubles = read_aligned(mut input, counts.doubles, 8, force_alignment)?
+    Streams { bytes, shorts, integers, doubles }
+}
+
+pub fn Streams.finish(streams: Streams) fails { deadlock.data.Error } {
+    streams.bytes.finish("KV3 byte stream")?
+    streams.shorts.finish("KV3 short stream")?
+    streams.integers.finish("KV3 integer stream")?
+    streams.doubles.finish("KV3 double stream")?
+}
+
+/// Reads one scalar from the stream of its width. The width is one, two, four, or eight bytes.
+pub fn Streams.read_scalar(mut streams: Streams, data: [u8], width: u64) -> u64 fails { deadlock.data.Error } {
+    match width {
+        1 => streams.bytes.read_byte(data)?.to_u64(),
+        2 => streams.shorts.read_u16(data)?.to_u64(),
+        4 => streams.integers.read_u32(data)?.to_u64(),
+        _ => streams.doubles.read_u64(data)?,
+    }
+}
+
+/// The caller limits the count to 1,000,000, so the length cannot overflow.
+priv fn read_aligned(mut input: BinaryCursor, count: u64, width: u64, force_alignment: bool) -> BinaryCursor fails { deadlock.data.Error } {
+    if count > 0 || force_alignment { input.align(width)? }
+    input.split(count * width)?
+}
+
+pub fn read_strings(mut input: BinaryCursor, bytes: [u8], count: u64) -> Vec<str> fails { deadlock.data.Error } {
+    let strings: Vec<str> = []
+    for _ in 0..count { strings.push(input.read_string(bytes)?) }
+    strings
+}

@@ -1,0 +1,182 @@
+namespace deadlock.guides
+
+/// A valid current catalog with a main build and one additional build.
+priv const SAMPLE_CATALOG: str = r#"{"client_version":77,"cohort":{"as_of":"2026-10-11T00:00:00Z","maximum_badge":115,"minimum_badge":61,
+"player_matches":120000,"since":"2026-10-10T00:00:00Z"},"counter_evidence":[{"phases":[{"coefficient":0.0234,
+"observations":100,"phase_s":1200,"standard_error":0.0111},{"coefficient":-0.01,"observations":100,
+"phase_s":1800,"standard_error":0.01}],"target":"weapon"}],"heroes":[{"ability_focus":{"ability_id":101,
+"name":"Fire Ball","supporting_item_ids":[10]},"ability_ids":[101,102,103,104,101,101,101,102,102,102,103,103,
+103,104,104,104],"ability_matches":123,"core":[{"adoption":0.4,"cost":800,"effect":0.0123456,
+"imbue_target":null,"item_id":16,"median_net_worth":10016,"name":"Item 16","phase_s":540,"soul_window":[1000,
+3000],"statistics":{"buyer_matches":600,"buyer_wins":330,"hero_matches":1000},"target_net_worth":2500,"tier":1,
+"win_rate":0.5},{"adoption":0.4,"cost":2400,"effect":-0.0005,"imbue_target":{"ability_id":101,"matches":30,
+"observations":40},"item_id":10,"median_net_worth":10010,"name":"Item 10","phase_s":1200,"soul_window":[8000,
+12000],"statistics":{"buyer_matches":600,"buyer_wins":330,"hero_matches":1000},"target_net_worth":10400,
+"tier":3,"win_rate":0.5}],"counters":[{"items":[{"adoption":0.4,"cost":1600,"effect":0.1,"imbue_target":null,
+"item_id":30,"median_net_worth":10030,"name":"Item 30","phase_s":1200,"soul_window":[0,0],
+"statistics":{"buyer_matches":600,"buyer_wins":330,"hero_matches":1000},"tier":2,"win_rate":0.5}],
+"target":"weapon"}],"evaluation":{"agreement_coefficient":0.1234,"confidence":"strong",
+"hero_estimate":{"agreement_coefficient":-0.005,"standard_error":0.125},"observations":3000,
+"standard_error":0.05},"hero_id":1,"hero_name":"Hero 1","key_ability_name":"Fire Ball","key_item_id":10,
+"observations":5000,"power_spike_net_worth":10400,"situational":[{"adoption":0.4,"cost":1600,"effect":0.25,
+"imbue_target":null,"item_id":17,"median_net_worth":10017,"name":"Item 17","phase_s":1800,"soul_window":[5000,
+9500],"statistics":{"buyer_matches":600,"buyer_wins":330,"hero_matches":1000},"tier":2,"win_rate":0.5}],
+"tag_ids":[101,10,999],"title":"Ability + Item 10"},{"ability_focus":null,"ability_ids":[101,102,103,104,101,
+101,101,102,102,102,103,103,103,104,104,104],"ability_matches":123,"core":[{"adoption":0.4,"cost":800,
+"effect":0.0123456,"imbue_target":null,"item_id":16,"median_net_worth":10016,"name":"Item 16","phase_s":540,
+"soul_window":[1000,3000],"statistics":{"buyer_matches":600,"buyer_wins":330,"hero_matches":1000},
+"target_net_worth":2500,"tier":1,"win_rate":0.5},{"adoption":0.4,"cost":2400,"effect":-0.0005,
+"imbue_target":{"ability_id":101,"matches":30,"observations":40},"item_id":10,"median_net_worth":10010,
+"name":"Item 10","phase_s":1200,"soul_window":[8000,12000],"statistics":{"buyer_matches":600,"buyer_wins":330,
+"hero_matches":1000},"target_net_worth":10400,"tier":3,"win_rate":0.5}],
+"evaluation":{"agreement_coefficient":0.1234,"confidence":"strong","observations":3000,"standard_error":0.05},
+"hero_id":1,"hero_name":"Hero 1","key_ability_name":"Fire Ball","key_item_id":10,
+"main_contrast":{"coefficient":0.3,"observations":400,"standard_error":0.1,"support":{"main_matches":100,
+"variant_matches":100}},"observations":5000,"power_spike_net_worth":10400,"situational":[{"adoption":0.4,
+"cost":1600,"effect":0.25,"imbue_target":null,"item_id":17,"median_net_worth":10017,"name":"Item 17",
+"phase_s":1800,"soul_window":[5000,9500],"statistics":{"buyer_matches":600,"buyer_wins":330,
+"hero_matches":1000},"tier":2,"win_rate":0.5}],"tag_ids":[101,10,999],"title":"Ability + Item 10",
+"variant_id":"item-10"}],"method":"purchase-windows-v3",
+"patch":{"content_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","guid":"g",
+"identity":"cf8a972cd77366730c27c9fc22d1a64613fe21c939d9dc76b465a017ffd653a0","link":"",
+"published_at":"2026-10-10T00:00:00Z","source":"steam","start_timestamp":1791590400,"title":"Reference patch"},
+"rules":{"variant_distinct_items":1,"variant_separation":0.3},"schema_version":14}"#
+
+/// The Markdown that the Rust version writes for the main build.
+priv const MAIN_MARKDOWN: str = r#"# Ability + Item 10
+
+Evidence: strong (held-out test pooled with all heroes, n=3000). Ranked • Ritualist I–Eternus V • 2026-10-10 to 2026-10-11.
+Agreement coefficient +0.12 ± 0.05 on 3000 held-out observations.
+The label uses the test pooled with comparable builds of all heroes. This build alone: -0.01 ± 0.12.
+Matches: 2026-10-10T00:00:00Z to 2026-10-11T00:00:00Z, Ritualist I–Eternus V, client 77.
+
+Play around Fire Ball with Item 10 at about 10k net worth.
+An additional build of this hero tested better than this main build.
+Win rate difference at equal net worth: about +3.1 points.
+The difference compares players with all CORE items of the phase and players with none, in the held-out test. It is an association, not a cause.
+The model calculates each win rate difference from a 50% baseline.
+Ability focus: Fire Ball.
+Ability order: max Fire Ball first.
+
+Item rates use all selected ranked matches for this hero, regardless of build or purchase time.
+Win rate shows wins / buyer matches. Pick rate shows buyer matches / hero matches.
+Each player match counts once per item. These rates do not measure the complete build or prove an item causes wins.
+
+## MAIN CORE (buy from left to right)
+
+| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Item 16 | 1 | 800 | EARLY GAME | 55.0% (330/600) | 60.0% (600/1000) | 1k-3k | +0.012 | 10016 | 2500 |
+| Item 10 | 3 | 2400 | MID GAME | 55.0% (330/600) | 60.0% (600/1000) | 8k-12k | -0.001 | 10010 | 10400 |
+
+## VS WEAPON (from mid game, when most enemy damage is weapon damage)
+
+Counter test at 20 min: +0.023 ± 0.011 log-odds per item and standard deviation of the enemy weapon condition (n=100).
+Counter test at 30 min: -0.010 ± 0.010 log-odds per item and standard deviation of the enemy weapon condition (n=100).
+
+| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Item 30 | 2 | 1600 | MID GAME | 55.0% (330/600) | 60.0% (600/1000) | unavailable | +0.100 | 10030 | — |
+
+## Situational items
+
+| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Item 17 | 2 | 1600 | LATE GAME | 55.0% (330/600) | 60.0% (600/1000) | 5000-9500 | +0.250 | 10017 | — |
+"#
+
+/// The Markdown that the Rust version writes for the additional build.
+priv const VARIANT_MARKDOWN: str = r#"# BEST Ability + Item 10
+
+Evidence: strong (held-out test, n=3000). Ranked • Ritualist I–Eternus V • 2026-10-10 to 2026-10-11.
+Agreement coefficient +0.12 ± 0.05 on 3000 held-out observations.
+Matches: 2026-10-10T00:00:00Z to 2026-10-11T00:00:00Z, Ritualist I–Eternus V, client 77.
+
+Play around Fire Ball with Item 10 at about 10k net worth.
+BEST: tested better than the main build.
+Contrast with the main build: +0.30 ± 0.10 log-odds (about +7.4 percentage points, z = 3.0) on 400 held-out observations.
+The value of a build that tests better is biased high, because the test selects the build with it.
+Win rate difference at equal net worth: about +3.1 points.
+The difference compares players with all CORE items of the phase and players with none, in the held-out test. It is an association, not a cause.
+The model calculates each win rate difference from a 50% baseline.
+Ability order: max Fire Ball first.
+Item choices use 5000 player matches with Item 10 at 20 or 30 minutes.
+
+Item rates use all selected ranked matches for this hero, regardless of build or purchase time.
+Win rate shows wins / buyer matches. Pick rate shows buyer matches / hero matches.
+Each player match counts once per item. These rates do not measure the complete build or prove an item causes wins.
+
+## MAIN CORE (buy from left to right)
+
+| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Item 16 | 1 | 800 | EARLY GAME | 55.0% (330/600) | 60.0% (600/1000) | 1k-3k | +0.012 | 10016 | 2500 |
+| Item 10 | 3 | 2400 | MID GAME | 55.0% (330/600) | 60.0% (600/1000) | 8k-12k | -0.001 | 10010 | 10400 |
+
+## Situational items
+
+| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Item 17 | 2 | 1600 | LATE GAME | 55.0% (330/600) | 60.0% (600/1000) | 5000-9500 | +0.250 | 10017 | — |
+"#
+
+/// The earlier Markdown that the Rust version writes for the additional build.
+priv const VARIANT_LEGACY_MARKDOWN: str = r#"# BEST Ability + Item 10
+
+Evidence: strong (held-out test, n=3000). Ranked • Ritualist I–Eternus V • 2026-10-10 to 2026-10-11.
+Agreement coefficient +0.12 ± 0.05 on 3000 held-out observations.
+Matches: 2026-10-10T00:00:00Z to 2026-10-11T00:00:00Z, Ritualist I–Eternus V, client 77.
+
+Play around Fire Ball with Item 10 at about 10k net worth.
+BEST: tested better than the main build.
+Contrast with the main build: +0.30 ± 0.10 log-odds (about +7.5 percentage points, z = 3.0) on 400 held-out observations.
+The value of a build that tests better is biased high, because the test selects the build with it.
+Win rate difference at equal net worth: about +3.1 points.
+The difference compares players with all CORE items of the phase and players with none, in the held-out test. It is an association, not a cause.
+Ability order: max Fire Ball first.
+Item choices use 5000 player matches with Item 10 at 20 or 30 minutes.
+
+Item rates use all selected ranked matches for this hero, regardless of build or purchase time.
+Win rate shows wins / buyer matches. Pick rate shows buyer matches / hero matches.
+Each player match counts once per item. These rates do not measure the complete build or prove an item causes wins.
+
+## MAIN CORE (buy from left to right)
+
+| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Item 16 | 1 | 800 | EARLY GAME | 55.0% (330/600) | 60.0% (600/1000) | 1k-3k | +0.012 | 10016 | 2500 |
+| Item 10 | 3 | 2400 | MID GAME | 55.0% (330/600) | 60.0% (600/1000) | 8k-12k | -0.001 | 10010 | 10400 |
+
+## Situational items
+
+| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Item 17 | 2 | 1600 | LATE GAME | 55.0% (330/600) | 60.0% (600/1000) | 5000-9500 | +0.250 | 10017 | — |
+"#
+
+/// The Steam description that the Rust version writes for the main build.
+priv const MAIN_DESCRIPTION: str = r#"Play around Fire Ball with Item 10 at about 10k net worth.
+Ability order: max Fire Ball first.
+WIN RATE VS NO CORE: +3.1 pts at equal net worth
+POWER SPIKE: Item 10 at 10k
+CONFIDENCE: strong, n=3000
+DATA: Ritualist I–Eternus V, 2026-10-10 to 2026-10-11
+
+[deadlock-build-sync:v2]
+Build path: 1-main.
+Patch: Reference patch.
+Snapshot: snap."#
+
+/// The Steam description that the Rust version writes for the additional build.
+priv const VARIANT_DESCRIPTION: str = r#"Play around Fire Ball with Item 10 at about 10k net worth.
+Ability order: max Fire Ball first.
+WIN RATE VS NO CORE: +3.1 pts at equal net worth
+WIN RATE VS MAIN BUILD: +7.4 pts, z=3.0
+POWER SPIKE: Item 10 at 10k
+CONFIDENCE: strong, n=3000
+DATA: Ritualist I–Eternus V, 2026-10-10 to 2026-10-11
+
+[deadlock-build-sync:v2]
+Build path: 1-item-10.
+Patch: Reference patch.
+Snapshot: snap."#

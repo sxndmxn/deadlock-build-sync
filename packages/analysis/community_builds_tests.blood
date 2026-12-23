@@ -1,0 +1,149 @@
+namespace deadlock.analysis
+
+priv fn community_sample() -> CommunitySample {
+    CommunitySample { hero_id: 1, hero_build_id: 17, matches: 100, players: 20, wins: 55, hero_matches: 200, hero_wins: 100, match_ids: [id for id in 0..100] }
+}
+
+test "a public sample needs enough players and a rate above the hero average" {
+    let sample = community_sample()
+    assert sample.has_support()
+    sample.players = 19
+    assert !sample.has_support()
+    sample.players = 20
+    sample.wins = 50
+    assert !sample.has_support()
+    sample.wins = 51
+    sample.matches = 99
+    assert !sample.has_support()
+}
+
+test "more candidates increase the required score" {
+    assert supports_promotion(2.1, .None, .None, required_score(1))
+    assert !supports_promotion(2.1, .None, .None, required_score(2))
+    assert supports_promotion(4.0, .None, .None, required_score(2))
+    assert required_score(0) == 2.0
+}
+
+test "a candidate must beat the leading alternative directly" {
+    let required = required_score(2)
+    assert !supports_promotion(4.0, .Some(3.0), .Some(-2.5), required)
+    assert !supports_promotion(4.0, .Some(3.0), .None, required)
+    assert !supports_promotion(3.0, .Some(3.0), .Some(3.0), required)
+    assert supports_promotion(4.0, .Some(3.0), .Some(3.0), required)
+}
+
+/// Development matches from 0 to 99 own item 2. Test players own item 1 or item 2.
+priv fn purchase_states() -> Vec<LandmarkState> {
+    let states: Vec<LandmarkState> = []
+    for id in 0u64..300 {
+        for landmark_s in PHASES {
+            let wins: u64 = if id < 100 { 55 } else if id < 200 { 25 } else { 75 }
+            states.push(LandmarkState {
+                match_id: id, player_slot: 0, team_id: 0, hero_id: 1, fold: if id < 100 { "development" } else { TEST_FOLD }, landmark_s,
+                won: id % 100 < wins, average_badge: 80, net_worth: 9000, owned_cost: 3200, team_lead: 0.0,
+                item_ids: [if id >= 100 && id < 200 { 1 } else { 2 }], enemy_inventory: 0, enemy_spirit_share: 0.5,
+            })
+        }
+    }
+    states
+}
+
+/// The hero effects of a hero that owns only item 1.
+priv fn purchase_effects() -> std.BTreeMap<(u64, u64), HeroLandmarkEffects> {
+    let effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
+    for phase in PHASES {
+        effects.insert((1, phase), HeroLandmarkEffects {
+            effects: [0.1, 0.1], adoption: [1.0, 0.0], owner_win_rates: [0.5, 0.5], median_spend: 3200, inventory: InventoryEffects {}, observations: 100,
+        })
+    }
+    effects
+}
+
+test "only the test matches select a public build" {
+    let catalog = ItemCatalog.new([create_item(1, 3, 3200), create_item(2, 3, 3200)])?
+    let medians: std.BTreeMap<(u64, u64), PurchaseMedian> = std.BTreeMap.new()
+    for id in 1u64..=2 { medians.insert((1, id), PurchaseMedian { buy_time_s: 500.0, net_worth: 4000, soul_window: [3200, 5000] }) }
+    let effects = purchase_effects()
+    let states = purchase_states()
+    let .Some(main) = assemble_build(1, effects, catalog, medians, ItemScoring {}) else { fail deadlock.data.Error.new("The main build is missing") }
+    let evaluation = evaluate_build(states, [], main.phase_sets, catalog)?.evaluation
+    let group: Vec<GeneratedBuild> = [
+        GeneratedBuild { build: create_hero_build(1, "Hero", main, evaluation, 100, .None), development: .Some(main.clone()) },
+    ]
+    for expected in ["1-community-17", "1-main"] {
+        // The assembly must ignore the purchases of a test match, also when the sample names it.
+        let sample = community_sample()
+        sample.match_ids = [id for id in 0..200]
+        let comparison = CommunityComparison { candidates: [CommunityCandidate { sample: move sample }] }
+        let context = CommunityContext { states, catalog: catalog.clone(), effects: effects.clone(), medians: medians.clone(), selection: default_rule() }
+        let winner = comparison.compare(group, all_positions(states), context)?
+        assert comparison.test_matches == 200 && comparison.generated_best == "1-main"
+        assert comparison.selected == expected
+        assert comparison.candidates[0].core == ["Item 2"]
+        assert winner.is_some() == (expected == "1-community-17")
+        let decision: CommunityDecision = if winner.is_some() { .Selected } else { .BelowThreshold }
+        assert comparison.candidates[0].decision == decision
+        let report = comparison.candidates[0].to_json()
+        assert report.get("match_ids").is_none() && report.get("against_main").is_some()
+        if winner is .Some(build) {
+            assert build.observations == 100 && build.main_contrast == comparison.candidates[0].against_main
+            assert build.evaluation.core_record == .Some(deadlock.guides.CoreRecord { wins: 75, matches: 100 })
+        }
+        // The opposite test results reject the same purchases.
+        for state in mut states {
+            if state.is_test() { state.won = !state.won }
+        }
+    }
+}
+
+test "a winner replaces a similar additional build" {
+    provide { std.sys.Host } {
+        let catalog = ItemCatalog.new([create_item(1, 3, 3200), create_item(2, 3, 3200)])?
+        let effects = purchase_effects()
+        let states = purchase_states()
+        let .Some(main) = assemble_build(1, effects, catalog, no_medians(), ItemScoring {}) else { fail deadlock.data.Error.new("The main build is missing") }
+        let evaluation = evaluate_build(states, [], main.phase_sets, catalog)?.evaluation
+        let similar = create_hero_build(1, "Hero", main, evaluation, 100, .Some("item-2"))
+        similar.core[0].item_id = 2
+        let context = CommunityContext { states, catalog: catalog.clone(), effects: effects.clone(), medians: no_medians(), selection: default_rule() }
+        for has_candidate in [false, true] {
+            let community = CommunityBuilds { index_available: true, heroes: std.BTreeMap.new() }
+            if has_candidate { community.heroes.insert(1, CommunityComparison { candidates: [CommunityCandidate { sample: community_sample() }] }) }
+            let group: Vec<GeneratedBuild> = [
+                GeneratedBuild { build: create_hero_build(1, "Hero", main, evaluation, 100, .None), development: .Some(main.clone()) },
+                GeneratedBuild { build: similar.clone(), development: .None },
+            ]
+            let paths = [build.path_id() for build in community.select(move group, all_positions(states), context)?]
+            assert paths == ["1-main", if has_candidate { "1-community-17" } else { "1-item-2" }]
+        }
+    }
+}
+
+test "only published builds become candidates" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let directory = std.test.TempDir.with_prefix("community")?
+        defer directory.close_quiet()
+        let paths = RunPaths { run: directory.path().clone(), raw: directory.path().clone(), cache: directory.path().clone() }
+        let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 512, threads: 1 })?
+        defer AnalysisDatabase.close(move database)
+        // Each public build has 100 matches and a win rate above the hero average.
+        database.run(r##"CREATE TABLE match_folds AS SELECT i AS match_id, 'development' AS fold FROM range(300) AS t(i);
+        CREATE TABLE source_players AS SELECT i AS match_id, i AS account_id, 1 AS hero_id,
+        CASE WHEN i < 100 THEN 17 WHEN i < 200 THEN 900 END AS hero_build_id, i < 200 AS won,
+        80 AS average_badge, 0 AS player_rank_initial_calibration_games FROM range(300) AS t(i)"##)?
+        let limits = bind_parameters([("minimum_badge", .Unsigned(61)), ("maximum_badge", .Unsigned(115))])
+        for is_available in [true, false] {
+            let inputs = ApiInputs.new()
+            let published: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+            published.insert((1, 900))
+            // The same build identifier for another hero is not a match.
+            published.insert((2, 17))
+            inputs.record_public_builds(if is_available { .Ok(move published) } else { .Err(deadlock.data.Error.new("Request timeout")) })
+            inputs.write(paths.raw_file(DEVELOPMENT_INPUTS_FILE))?
+            let community = CommunityBuilds.load(database, limits, paths)?
+            assert community.index_available == is_available
+            let candidates = [candidate.sample.hero_build_id for candidate in (community.heroes.remove(1) ?? CommunityComparison {}).candidates]
+            assert candidates == (if is_available { [900] } else { [] })
+        }
+    }
+}

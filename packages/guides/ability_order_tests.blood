@@ -1,0 +1,63 @@
+namespace deadlock.guides
+
+const ORDER: str = "[1,2,3,4,1,2,3,4,1,2,3,4,1,2,3,4]"
+
+priv fn observation(order: str, wins: u64, losses: u64, matches: u64, time: str) -> deadlock.data.Json fails { deadlock.data.Error } {
+    let times = std.text.join([time.clone() for _ in 0u64..16], ",")
+    deadlock.data.parse_json("{\"abilities\":$order,\"wins\":$wins,\"losses\":$losses,\"matches\":$matches,\"avg_upgrade_times_s\":[$times]}")?
+}
+
+test "reject invalid counts for selection and upgrade times" {
+    let rows: Vec<deadlock.data.Json> = [observation(ORDER, 5, 5, 10, "400")?, observation(ORDER, 0, 0, 90, "800")?]
+    let .Some(selected) = select_ability_path(rows)? else { fail deadlock.data.Error.new("Missing order") }
+    assert selected.ability_ids == [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]
+    assert selected.matches == 10
+    assert selected.average_upgrade_times_s == [400.0 for _ in 0u64..16]
+}
+
+test "the order with the most matches wins and combines its rows" {
+    let other = "[2,1,3,4,1,2,3,4,1,2,3,4,1,2,3,4]"
+    let rows: Vec<deadlock.data.Json> = [
+        observation(other, 10, 0, 10, "1")?, observation(ORDER, 6, 0, 6, "100")?, observation(ORDER, 4, 0, 4, "\"x\"")?,
+        observation("[1,2,3]", 50, 0, 50, "1")?,
+    ]
+    let .Some(tied) = select_ability_path(rows)? else { fail deadlock.data.Error.new("Missing order") }
+    assert tied.ability_ids[0] == 1 && tied.matches == 10 && tied.average_upgrade_times_s[0] == 100.0
+    rows.push(observation(other, 30, 0, 30, "5")?)
+    let .Some(selected) = select_ability_path(rows)? else { fail deadlock.data.Error.new("Missing order") }
+    assert selected.ability_ids[0] == 2 && selected.average_upgrade_times_s[0] == 4.0
+    assert select_ability_path([])?.is_none()
+}
+
+test "a count that is too large fails" {
+    let large = 10_000_000_000_000_000_000
+    let row = observation(ORDER, large, 0, large, "\"x\"")?
+    assert (try select_ability_path([row.clone(), row.clone()])).err() == .Some(deadlock.data.Error.new("Ability path count exceeds 64 bits"))
+    assert (try select_ability_path([observation(ORDER, large, 0, large, "1")?])).is_err()
+    // The support of one ability can exceed 64 bits.
+    let early = observation("[7,7,7,7]", large, 0, large, "1")?
+    assert select_first_maximum([early.clone(), early.clone(), observation("[5,5,5,5]", large + 1, 0, large + 1, "1")?]) == .Some(7)
+}
+
+test "the first maximum prefers the smallest identifier in a tie" {
+    let rows: Vec<deadlock.data.Json> = [
+        observation("[9,9,9,9]", 5, 0, 5, "1")?, observation("[8,9,8,8,8]", 5, 0, 5, "1")?, observation("[1,1,1]", 90, 0, 90, "1")?,
+    ]
+    assert select_first_maximum(rows) == .Some(8)
+}
+
+test "an incomplete order is not a path" {
+    assert (try first_fully_upgraded_ability([1, 1, 1, 1])).is_err()
+    assert first_fully_upgraded_ability([1, 2, 3, 4, 2, 2, 2, 1, 1, 1, 3, 3, 3, 4, 4, 4])? == 2
+    assert !is_complete_ability_order([0, 2, 3, 4, 0, 2, 3, 4, 0, 2, 3, 4, 0, 2, 3, 4])
+    assert !is_complete_ability_order([1, 2, 3, 3, 1, 2, 3, 3, 1, 2, 3, 3, 1, 2, 3, 3])
+}
+
+test "hero abilities are signature and ultimate abilities of the hero" {
+    let assets = deadlock.data.parse_json("""
+        [{"id":5,"type":"ability","ability_type":"ultimate","heroes":[2,1]},{"id":3,"type":"ability","ability_type":"signature","hero":1},
+        {"id":4,"type":"ability","ability_type":"innate","hero":1},{"id":6,"type":"upgrade","ability_type":"signature","hero":1},
+        {"id":7,"type":"ability","ability_type":"signature","hero":2},{"id":3,"type":"ability","ability_type":"signature","hero":1}]
+        """)?
+    assert hero_ability_ids(1, deadlock.data.array(assets)?) == [3, 5]
+}

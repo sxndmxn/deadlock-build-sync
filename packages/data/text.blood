@@ -1,0 +1,17 @@
+namespace deadlock.data
+
+/// Returns the text without Unicode white space at its start and its end.
+pub fn trim_text(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let position: u64 = 0
+    for character in text.chars() {
+        let next = position + std.text.from_scalar(character).len()
+        if !std.text.is_whitespace(character) {
+            if start > position { start = position }
+            end = next
+        }
+        position = next
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}

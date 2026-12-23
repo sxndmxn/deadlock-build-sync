@@ -1,0 +1,24 @@
+namespace deadlock.input
+
+test "reject malformed heroes before selection" {
+    let active = "{\"id\":1,\"player_selectable\":true}"
+    for malformed in [
+        "{\"id\":\"2\",\"player_selectable\":true}",
+        "{\"id\":2,\"player_selectable\":\"false\"}",
+        "{\"id\":2}",
+        "{\"id\":2,\"player_selectable\":false,\"disabled\":1}",
+        "{\"id\":2,\"player_selectable\":true,\"game_mode\":42}",
+        "{\"id\":2,\"player_selectable\":true,\"game_mode\":\"\u{a0}\"}",
+        active.clone(),
+    ] {
+        assert (try select_active_heroes(deadlock.data.parse_json("[$active,$malformed]")?)).is_err()
+    }
+    let rows = deadlock.data.parse_json("""
+        [$active,{"id":2,"player_selectable":false},{"id":3,"player_selectable":true,"in_development":true},
+        {"id":4,"player_selectable":true,"disabled":true},{"id":5,"player_selectable":true,"game_mode":"brawl"},
+        {"id":6,"player_selectable":true,"game_mode":"Normal"}]
+        """)?
+    assert select_active_heroes(rows)?.keys_cloned() == [1, 6]
+    let empty = try select_active_heroes(deadlock.data.parse_json("[]")?)
+    assert empty is .Err(problem) && problem.message == "Active hero list is empty"
+}

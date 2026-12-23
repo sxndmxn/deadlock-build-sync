@@ -1,0 +1,114 @@
+namespace deadlock.steam
+
+/// The optional type flag and extension byte in the source version.
+@derive(Copy, Eq)
+pub struct Kv3Flag {
+    pub value: Option<u8> = .None
+    pub extension: Option<u8> = .None
+}
+
+/// Reads one type tag and its optional bytes.
+pub fn read_type(mut input: BinaryCursor, bytes: [u8], version: u8) -> (u8, Kv3Flag) fails { deadlock.data.Error } {
+    let tag = input.read_byte(bytes)?
+    let flag = Kv3Flag {}
+    if tag & 0x80 != 0 { flag.value = .Some(input.read_byte(bytes)?) }
+    if version >= 3 && tag & 0x40 != 0 { flag.extension = .Some(input.read_byte(bytes)?) }
+    let mask: u8 = if version >= 3 { 0x3f } else { 0x7f }
+    (tag & mask, flag)
+}
+
+/// Writes one type tag and its optional bytes.
+pub fn Kv3Flag.write_type(flag: Kv3Flag, mut bytes: std.bytes.Bytes, tag: u8) {
+    let first = tag
+    if flag.value.is_some() { first |= 0x80 }
+    if flag.extension.is_some() { first |= 0x40 }
+    bytes.push_byte(first)
+    if flag.value is .Some(value) { bytes.push_byte(value) }
+    if flag.extension is .Some(extension) { bytes.push_byte(extension) }
+}
+
+/// A floating point number keeps its bits.
+@derive(Eq)
+pub enum Kv3Kind {
+    Null
+    Boolean { value: bool }
+    Signed { value: i64 }
+    Unsigned { value: u64 }
+    Float32 { bits: u32 }
+    Float64 { bits: u64 }
+    String { value: str }
+    Blob { bytes: Vec<u8> }
+    Array { values: Vec<Kv3Value> }
+    Object { members: Vec<(str, Kv3Value)> }
+}
+
+@derive(Eq)
+pub struct Kv3Value {
+    pub flag: Kv3Flag = Kv3Flag {}
+    pub kind: Kv3Kind
+    pub tag: u8
+    pub element_type: Option<(u8, Kv3Flag)> = .None
+}
+
+pub fn Kv3Value.new(move kind: Kv3Kind) -> Kv3Value {
+    let tag: u8 = match kind {
+        .Null => 1,
+        .Boolean(value) => if value { 13 } else { 14 },
+        .Signed(value) => if value == 0 { 15 } else if value == 1 { 16 } else { 3 },
+        .Unsigned(_) => 4,
+        .Float32(_) => 19,
+        .Float64(_) => 5,
+        .String(_) => 6,
+        .Blob(_) => 7,
+        .Array(_) => 8,
+        .Object(_) => 9,
+    }
+    Kv3Value { tag, kind: move kind }
+}
+
+pub fn Kv3Value.object(value: Kv3Value) -> [(str, Kv3Value)] fails { deadlock.data.Error } {
+    match value.kind {
+        .Object(members) => members.view_of(),
+        _ => fail deadlock.data.Error.new("KV3 value must be an object"),
+    }
+}
+
+pub fn Kv3Value.array(value: Kv3Value) -> [Kv3Value] fails { deadlock.data.Error } {
+    match value.kind {
+        .Array(values) => values.view_of(),
+        _ => fail deadlock.data.Error.new("KV3 value must be an array"),
+    }
+}
+
+pub fn Kv3Value.blob(value: Kv3Value) -> [u8] fails { deadlock.data.Error } {
+    match value.kind {
+        .Blob(bytes) => bytes.view_of(),
+        _ => fail deadlock.data.Error.new("KV3 value must be a binary blob"),
+    }
+}
+
+/// Finds the first member with the name.
+pub fn Kv3Value.field(value: Kv3Value, name: str) -> view Kv3Value fails { deadlock.data.Error } {
+    let members = value.object()?
+    for index in 0..members.len() {
+        if members[index].0 == name { return members[index].1 }
+    }
+    fail deadlock.data.Error.new("KV3 object has no $name field")
+}
+
+@derive(Eq)
+pub struct Kv3Document {
+    pub version: u8
+    pub format: [u8; 16]
+    pub root: Kv3Value
+    pub trailing_zero_bytes: u8 = 0
+}
+
+pub const GENERIC_FORMAT: [u8; 16] = [
+    0x7c, 0x16, 0x12, 0x74, 0xe9, 0x06, 0x98, 0x46, 0xaf, 0xf2, 0xe6, 0x3e, 0xb5, 0x90, 0x37, 0xe7,
+]
+pub const TRAILER: u32 = 0xffee_dd00
+
+pub fn Kv3Document.generic(move root: Kv3Value) -> Kv3Document {
+    Kv3Document { version: 4, format: GENERIC_FORMAT, root: move root }
+}

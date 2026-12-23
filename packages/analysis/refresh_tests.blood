@@ -1,0 +1,30 @@
+namespace deadlock.analysis
+
+test "the rank reset limits the start of a capture and of a resume" {
+    let reset = deadlock.data.parse_timestamp(RANK_RESET_AT)?
+    for (requested, expected) in [(reset - 1, reset), (reset, reset), (reset + 1, reset + 1)] {
+        let start = cohort_start(requested)?
+        assert start == expected
+        validate_resume_times(deadlock.data.format_timestamp(start)?, "2026-08-01", .Some(requested), .None)?
+        assert (try validate_resume_times(RANK_RESET_AT, "2026-08-01", .Some(requested), .None)).is_ok() == (requested <= reset)
+    }
+}
+
+priv fn create_run(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let run = std.path.join(std.path.join(root, "results"), name)
+    std.sys.Fs.make_dir_all(std.path.join(run, "raw"))?
+    run
+}
+
+test "a recent run and a named run stay" {
+    provide { std.sys.Host } {
+        let temporary = std.r#test.TempDir.with_prefix("refresh")?
+        let root = temporary.path().clone()
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let recent = create_run(root, "20260101T000000Z")?
+        let named = create_run(root, "review")?
+        assert !remove_unlocked_run(recent)?
+        assert is_automatic_run_id("20260101T000000Z") && !is_automatic_run_id("review")
+        assert std.sys.Fs.exists(recent)? && std.sys.Fs.exists(named)?
+    }
+}

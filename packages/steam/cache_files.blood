@@ -1,0 +1,130 @@
+namespace deadlock.steam
+
+/// File data that `std.sys.Fs` does not give.
+///
+/// The program provides `SystemFileMetadata` inside `provide { std.os.Libc, NewName }`. A test can replace the layer.
+pub service FileMetadata {
+    /// Returns the number of hard links of the open file.
+    fn link_count(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
+    /// Sets the permission bits of the open file.
+    fn set_mode(fd: std.os.Fd, mode: u32) fails { std.sys.IoError };
+    /// Returns the user ID of the owner of the path. It follows symbolic links.
+    fn owner(path: str) -> u32 fails { std.sys.IoError };
+    /// Renames a file to a path that has no file, in one step. It never replaces a file.
+    fn rename_new(from: str, to: str) fails { std.sys.IoError };
+}
+
+/// The current directory for relative paths.
+const CURRENT_DIRECTORY: i32 = -100
+const RENAME_NOREPLACE: u32 = 1
+
+/// The system call of `rename_new`. A program can provide it only in `main` or in a test.
+pub extern service NewName {
+    fn renameat2(old_directory: i32, old_path: std.ffi.CStr, new_directory: i32, new_path: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+priv fn rename_without_replacement(from: str, to: str) needs { NewName } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let _ = NewName.renameat2(
+            CURRENT_DIRECTORY, std.ffi.CStr.from_str(from)?, CURRENT_DIRECTORY, std.ffi.CStr.from_str(to)?, RENAME_NOREPLACE,
+        )?
+    }
+}
+
+pub layer SystemFileMetadata: FileMetadata needs { std.os.Libc, NewName } {
+    fn link_count(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        match (try fd.fstat()) {
+            .Ok(metadata) => std.sys.stat_nlink(metadata),
+            .Err(problem) => fail std.sys.io_of(problem.code, ""),
+        }
+    }
+    fn set_mode(fd: std.os.Fd, mode: u32) fails { std.sys.IoError } {
+        let result = try std.os.fchmod(fd.borrow().raw_fd(), mode)
+        if result.err() is .Some(problem) { fail std.sys.io_of(problem.code, "") }
+    }
+    fn owner(path: str) -> u32 fails { std.sys.IoError } {
+        match (try std.os.stat_bytes(path)) {
+            .Ok(metadata) => std.sys.stat_uid(metadata),
+            .Err(problem) => fail std.sys.io_of(problem.code, path),
+        }
+    }
+    fn rename_new(from: str, to: str) fails { std.sys.IoError } {
+        try { rename_without_replacement(from, to)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, to),
+            std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, to),
+        }
+    }
+}
+
+pub fn read_limited(path: str, maximum: u64) -> Vec<u8> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while bytes.len() <= maximum {
+            if std.sys.Fs.read_some(fd, mut bytes)? == 0 { break }
+        }
+    } catch { problem => fail deadlock.data.io_error(problem) }
+    if bytes.len() > maximum { fail deadlock.data.Error.new("File $path exceeds the $maximum byte limit") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Returns the metadata of the path. It follows symbolic links.
+priv fn follow_metadata(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// Returns true when the path, or the target of its link, is a regular file.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try follow_metadata(path)) {
+        .Ok(metadata) => metadata.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// Returns true when the path, or the target of its link, is a directory.
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    match (try follow_metadata(path)) {
+        .Ok(metadata) => metadata.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Returns false only when the path, or the target of its link, does not exist.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { deadlock.data.Error } {
+    match (try follow_metadata(path)) {
+        .Ok(_) => true,
+        .Err(problem) if problem.kind is .NotFound => false,
+        .Err(problem) => fail deadlock.data.io_error(problem),
+    }
+}
+
+/// Returns true for a regular file. It does not follow a symbolic link.
+priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let metadata = try { std.sys.Fs.stat(path)? } catch { problem => fail deadlock.data.io_error(problem) }
+    metadata.kind is .File
+}
+
+/// Returns the absolute path without symbolic links. The path must exist.
+priv fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = follow_metadata(path)?
+    std.sys.Fs.resolve(path)?
+}
+
+/// Creates the directory and the missing directories above it. Each new directory is private.
+priv fn create_private_directories(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    let first = try std.sys.Fs.create_dir_mode(path, 0o700)
+    if first.is_ok() { return }
+    if first.err() is .Some(problem) {
+        if !(problem.kind is .NotFound) {
+            if is_directory(path) { return }
+            fail problem
+        }
+    }
+    let parent = try { std.path.parent(path)? } catch { _ => fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    create_private_directories(parent)?
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        problem => { if !is_directory(path) { fail problem } }
+    }
+}

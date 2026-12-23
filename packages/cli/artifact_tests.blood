@@ -1,0 +1,283 @@
+namespace deadlock.cli
+
+priv const RETAINED: str = ".deadlock-artifacts.reference"
+
+/// Returns the refusal text of an artifact write, or an empty text after a success.
+priv fn write_refusal(path: str, catalog: deadlock.guides.HeroBuildCatalog) -> str needs { std.sys.Fs, std.sys.Random } {
+    error_text(try write_build_artifacts(path, catalog))
+}
+
+/// Writes the journal of an interrupted installation to `artifacts`.
+priv fn write_reference_journal(root: str, had_previous: bool) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    write_json_text(std.path.join(root, ".artifacts.transaction.json"),
+        "{\"schema_version\":1,\"destination\":\"artifacts\",\"directory\":\"$RETAINED\",\"had_previous\":$had_previous}")?
+}
+
+/// Creates the retained directory with staged artifacts.
+priv fn write_retained_artifacts(root: str, catalog: deadlock.guides.HeroBuildCatalog)
+    needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error, std.sys.IoError } {
+    let retained = std.path.join(root, RETAINED)
+    std.sys.Fs.create_dir(retained)?
+    write_build_artifacts(std.path.join(retained, "new"), catalog)?
+    std.sys.Fs.remove(std.path.join(retained, ".new.lock"))?
+}
+
+test "recovery completes each phase of an interrupted replacement" {
+    provide { std.sys.Host } {
+        let catalog = reference_catalog()?
+        let invalid = catalog.clone()
+        invalid.heroes = []
+        for phase in ["prepared", "previous_moved", "installed"] {
+            let root = std.test.TempDir.with_prefix("artifacts")?
+            defer root.close_quiet()
+            let destination = std.path.join(root.path(), "artifacts")
+            let retained = std.path.join(root.path(), RETAINED)
+            write_build_artifacts(destination, catalog)?
+            let manifest = std.path.join(destination, MANIFEST_FILE)
+            std.sys.Fs.remove(manifest)?
+            write_retained_artifacts(root.path(), catalog)?
+            write_reference_journal(root.path(), true)?
+            if phase != "prepared" { std.sys.Fs.rename(destination, std.path.join(retained, "previous"))? }
+            if phase == "installed" { std.sys.Fs.rename(std.path.join(retained, "new"), destination)? }
+            assert write_refusal(destination, invalid).contains("Hero build catalog has no builds")
+            assert is_file(manifest)? == (phase == "installed")
+            assert !path_exists(retained)?
+            assert !path_exists(std.path.join(root.path(), ".artifacts.transaction.json"))?
+            assert write_refusal(destination, invalid).contains("Hero build catalog has no builds")
+        }
+    }
+}
+
+test "recovery completes an interrupted first installation" {
+    provide { std.sys.Host } {
+        let catalog = reference_catalog()?
+        let invalid = catalog.clone()
+        invalid.heroes = []
+        for installed in [false, true] {
+            let root = std.test.TempDir.with_prefix("artifacts")?
+            defer root.close_quiet()
+            let destination = std.path.join(root.path(), "artifacts")
+            let retained = std.path.join(root.path(), RETAINED)
+            write_retained_artifacts(root.path(), catalog)?
+            write_reference_journal(root.path(), false)?
+            if installed { std.sys.Fs.rename(std.path.join(retained, "new"), destination)? }
+            assert write_refusal(destination, invalid).contains("Hero build catalog has no builds")
+            assert path_exists(destination)? == installed
+            assert !path_exists(retained)?
+            assert !path_exists(std.path.join(root.path(), ".artifacts.transaction.json"))?
+            assert !installed || is_file(std.path.join(destination, MANIFEST_FILE))?
+        }
+    }
+}
+
+/// Runs the build command with a home and a state directory below the root. Returns its error text.
+priv fn run_build_command(root: str, artifacts: str) -> str
+    needs { deadlock.duckdb.Native, std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.Malformed } {
+    provide { deadlock.data.Trace.Off, deadlock.steam.SystemFileMetadata } {
+        provide { ReferenceApi([]), StoppedProcesses, std.sys.Env.Fixed(reference_environment(root)?) } {
+            let text = error_text(try run_program(["build", "--api-base-url", "invalid", "--artifacts", artifacts.clone()]))
+            describe_differences(text)
+        }
+    }
+}
+
+/// A directory with other files and no catalog is user data. Installation refuses it.
+test "a directory with user data is refused before extraction" {
+    provide { std.sys.Host, std.os.Libc, deadlock.duckdb.Native, std.tasks.PoolTasks } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let catalog = reference_catalog()?
+        let destination = std.path.join(root.path(), "documents")
+        let notes = std.path.join(destination, "notes.txt")
+        std.sys.Fs.create_dir(destination)?
+        std.sys.write_text(notes, "user data")?
+        let expected = "has other files and no hero-builds.json"
+        assert write_refusal(destination, catalog).contains(expected)
+        assert run_build_command(root.path(), destination)?.contains(expected)
+        assert !path_exists(std.path.join(root.path(), "state"))?
+        assert std.sys.Fs.read_text(notes)? == "user data"
+        let empty = std.path.join(root.path(), "empty")
+        std.sys.Fs.create_dir(empty)?
+        write_build_artifacts(empty, catalog)?
+    }
+}
+
+test "one lock protects an artifact directory" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let catalog = reference_catalog()?
+        let destination = std.path.join(root.path(), "artifacts")
+        {
+            let lock = std.sys.Fs.open(std.path.join(root.path(), ".artifacts.lock"), .CreateNew)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            assert write_refusal(destination, catalog).contains("Cannot lock the artifact directory")
+            std.sys.Fs.lock(lock, .Unlock)?
+        }
+        write_build_artifacts(destination, catalog)?
+    }
+}
+
+test "a journal with a directory outside the parent is refused" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let journal = std.path.join(root.path(), ".artifacts.transaction.json")
+        write_json_text(journal, r#"{"schema_version":1,"destination":"artifacts","directory":"../outside","had_previous":true}"#)?
+        assert write_refusal(std.path.join(root.path(), "artifacts"), reference_catalog()?).contains("invalid identity")
+        assert path_exists(journal)?
+    }
+}
+
+test "the destination is not a recovery directory" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let destination = std.path.join(root.path(), RETAINED)
+        let marker = std.path.join(destination, "marker")
+        std.sys.Fs.create_dir(destination)?
+        std.sys.write_text(marker, "previous")?
+        write_json_text(std.path.join(root.path(), ".$RETAINED.transaction.json"),
+            "{\"schema_version\":1,\"destination\":\"$RETAINED\",\"directory\":\"$RETAINED\",\"had_previous\":true}")?
+        assert write_refusal(destination, reference_catalog()?).contains("invalid identity")
+        assert std.sys.Fs.read_text(marker)? == "previous"
+    }
+}
+
+test "a journal that denies an existing previous directory is refused" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let previous = std.path.join(std.path.join(root.path(), RETAINED), "previous")
+        let marker = std.path.join(previous, "marker")
+        std.sys.Fs.make_dir_all(previous)?
+        std.sys.write_text(marker, "previous")?
+        write_reference_journal(root.path(), false)?
+        assert write_refusal(std.path.join(root.path(), "artifacts"), reference_catalog()?).contains("contradicts the previous directory")
+        assert path_exists(std.path.join(root.path(), ".artifacts.transaction.json"))?
+        assert std.sys.Fs.read_text(marker)? == "previous"
+    }
+}
+
+test "a replacement keeps edited and unknown files" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let catalog = reference_catalog()?
+        let destination = std.path.join(root.path(), "artifacts")
+        std.sys.Fs.create_dir(destination)?
+        write_build_artifacts(destination, catalog)?
+        write_build_artifacts(destination, catalog)?
+        let builds = std.path.join(destination, "builds")
+        let guide = std.path.join(builds, std.sys.Fs.list(builds)?[0].name)
+        let obsolete = std.path.join(destination, "obsolete")
+        std.sys.write_text(guide, "edited")?
+        std.sys.write_text(obsolete, "preserve")?
+        std.sys.write_text(std.path.join(builds, "extra"), "preserve")?
+        let refusal = write_refusal(destination, catalog)
+        assert refusal.contains("obsolete") && refusal.contains("builds/extra") && refusal.contains(guide)
+        assert std.sys.Fs.read_text(guide)? == "edited"
+        assert std.sys.Fs.read_text(obsolete)? == "preserve"
+    }
+}
+
+test "a replacement keeps symbolic links and invalid catalogs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let catalog = reference_catalog()?
+        let path = std.path.join(root.path(), "artifacts")
+        write_build_artifacts(path, catalog)?
+        let link = std.path.join(path, "builds/link")
+        std.os.symlink(root.path(), link)?
+        assert write_refusal(path, catalog).contains("builds/link")
+        assert file_kind(link)? is .Some(kind) && kind is .Symlink
+        std.sys.Fs.remove(link)?
+        let invalid = std.path.join(path, CATALOG_FILE)
+        std.sys.write_text(invalid, "invalid")?
+        assert write_refusal(path, catalog).contains(CATALOG_FILE)
+        assert std.sys.Fs.read_text(invalid)? == "invalid"
+    }
+}
+
+test "recovery keeps both artifact sets when the destination reappears" {
+    provide { std.sys.Host, deadlock.data.Trace.Off, ReferenceApi([]) } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let catalog = reference_catalog()?
+        let destination = std.path.join(root.path(), "artifacts")
+        let retained = std.path.join(root.path(), RETAINED)
+        let journal = std.path.join(root.path(), ".artifacts.transaction.json")
+        let previous = std.path.join(retained, "previous")
+        let staged = std.path.join(retained, "new")
+        write_build_artifacts(destination, catalog)?
+        write_retained_artifacts(root.path(), catalog)?
+        std.sys.Fs.rename(destination, previous)?
+        std.sys.Fs.create_dir(destination)?
+        let digest = deadlock.data.file_sha256(std.path.join(staged, CATALOG_FILE))?
+        for version in [1u64, 2] {
+            write_json_text(journal, """
+                {"schema_version":$version,"destination":"artifacts","had_previous":true,"directory":"$RETAINED",
+                "catalog_sha256":"$digest","previous_sha256":"$digest"}
+                """)?
+            let report = build_freshness_report(destination, REFERENCE_URL, .Err(deadlock.data.Error.new("No temporary cache")))
+            assert report.exit_code == 1
+            for path in [previous.clone(), staged.clone()] {
+                assert report.stages[0].detail.contains(path)
+                assert is_file(std.path.join(path, CATALOG_FILE))?
+            }
+            assert is_file(journal)?
+            assert list_names(destination)?.is_empty()
+        }
+        std.sys.Fs.remove_tree(destination)?
+        std.sys.Fs.rename(staged, destination)?
+        let path = std.path.join(destination, CATALOG_FILE)
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "$text ")?
+        assert write_refusal(destination, catalog).contains("Cannot verify artifact recovery")
+        assert std.sys.Fs.read_text(path)? == "$text "
+        assert is_file(std.path.join(previous, CATALOG_FILE))?
+        std.sys.write_text(path, text)?
+        write_build_artifacts(destination, catalog)?
+        assert !path_exists(retained)?
+        assert ReferenceLog.differences().is_empty()
+    }
+}
+
+test "a link to an existing or missing directory is refused before generation" {
+    provide { std.sys.Host, std.os.Libc, deadlock.duckdb.Native, std.tasks.PoolTasks } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let catalog = reference_catalog()?
+        let link = std.path.join(root.path(), "artifacts")
+        let target = std.path.join(root.path(), "archive")
+        std.os.symlink(target, link)?
+        for exists in [false, true] {
+            if exists { write_build_artifacts(target, catalog)? }
+            assert write_refusal("$link/", catalog).contains("symbolic link")
+            let refusal = run_build_command(root.path(), link)?
+            assert refusal.contains("symbolic link") && refusal.contains(link) && refusal.contains(target)
+            assert file_kind(link)? is .Some(kind) && kind is .Symlink
+            assert is_file(std.path.join(target, CATALOG_FILE))? == exists
+            assert !path_exists(std.path.join(root.path(), "state"))?
+        }
+    }
+}
+
+test "a replacement accepts unchanged guides of the previous renderer" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("artifacts")?
+        defer root.close_quiet()
+        let catalog = reference_catalog()?
+        let path = std.path.join(root.path(), "artifacts")
+        write_build_artifacts(path, catalog)?
+        let guide = std.path.join(path, "builds/reference-hero.md")
+        let old = catalog.render_legacy_build_markdown(catalog.heroes[0])?
+        assert std.sys.Fs.read_text(guide)? != old
+        std.sys.write_text(guide, old)?
+        std.sys.Fs.remove(std.path.join(path, MANIFEST_FILE))?
+        write_build_artifacts(path, catalog)?
+        assert std.sys.Fs.read_text(guide)?.contains("unavailable")
+    }
+}

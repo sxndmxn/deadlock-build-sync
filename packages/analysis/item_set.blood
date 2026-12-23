@@ -1,0 +1,91 @@
+namespace deadlock.analysis
+
+/// Distinct item identifiers in ascending order.
+@derive(Eq)
+pub struct ItemSet {
+    pub ids: Vec<u64> = []
+}
+
+pub fn ItemSet.from_ids(ids: [u64]) -> ItemSet {
+    let set = ItemSet {}
+    for id in ids { set.insert(id) }
+    set
+}
+
+/// Returns the first position whose identifier is not smaller.
+priv fn find_position(ids: [u64], id: u64) -> u64 {
+    let low: u64 = 0
+    let high = ids.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if ids[middle] < id { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+pub fn ItemSet.contains(set: ItemSet, id: u64) -> bool {
+    let position = find_position(set.ids, id)
+    position < set.ids.len() && set.ids[position] == id
+}
+
+/// Adds an identifier. The result is false when the set already has it.
+pub fn ItemSet.insert(mut set: ItemSet, id: u64) -> bool {
+    let position = find_position(set.ids, id)
+    if position < set.ids.len() && set.ids[position] == id { return false }
+    set.ids.insert(position, id) ?? ()
+    true
+}
+
+/// Removes an identifier. The result is false when the set does not have it.
+pub fn ItemSet.remove(mut set: ItemSet, id: u64) -> bool {
+    let position = find_position(set.ids, id)
+    if position >= set.ids.len() || set.ids[position] != id { return false }
+    let kept: Vec<u64> = []
+    for index in 0..set.ids.len() {
+        if index != position { kept.push(set.ids[index]) }
+    }
+    set.ids = move kept
+    true
+}
+
+pub fn ItemSet.len(set: ItemSet) -> u64 { set.ids.len() }
+
+/// Returns the identifiers of the first set that the second set lacks.
+pub fn ItemSet.difference(first: ItemSet, second: ItemSet) -> ItemSet {
+    let ids: Vec<u64> = []
+    for id in first.ids {
+        if !second.contains(id) { ids.push(id) }
+    }
+    ItemSet { ids }
+}
+
+pub fn ItemSet.intersection(first: ItemSet, second: ItemSet) -> ItemSet {
+    let ids: Vec<u64> = []
+    for id in first.ids {
+        if second.contains(id) { ids.push(id) }
+    }
+    ItemSet { ids }
+}
+
+pub fn ItemSet.union(first: ItemSet, second: ItemSet) -> ItemSet {
+    let result = first.clone()
+    for id in second.ids { result.insert(id) }
+    result
+}
+
+/// Compares two numbers in the total order of IEEE 754: negative zero precedes positive zero.
+pub fn compare_floats(first: f64, second: f64) -> std.Ordering { order_key(first).cmp(order_key(second)) }
+
+priv fn order_key(value: f64) -> u64 {
+    let bits = value.to_bits()
+    let sign: u64 = 0x8000_0000_0000_0000
+    if bits & sign == 0 { bits | sign } else { std.u64.MAX - bits }
+}
+
+/// Returns true when the list has the identifier.
+pub fn has_id(ids: [u64], id: u64) -> bool {
+    for other in ids {
+        if other == id { return true }
+    }
+    false
+}

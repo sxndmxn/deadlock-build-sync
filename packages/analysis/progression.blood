@@ -1,0 +1,49 @@
+namespace deadlock.analysis
+
+priv fn read_threshold(value: deadlock.data.Json, name: str) -> u64 fails { deadlock.data.Error } {
+    limited_integer(value, name, 4_294_967_295)?
+}
+
+/// Reads the investment bonuses, the level thresholds, and the observed upgrade times of each hero.
+///
+/// Fails for malformed hero assets.
+pub fn read_progressions(heroes: deadlock.data.Json, inputs: ApiInputs, imbues: std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>)
+    -> std.BTreeMap<u64, HeroProgression> fails { deadlock.data.Error } {
+    let result: std.BTreeMap<u64, HeroProgression> = std.BTreeMap.new()
+    for hero in deadlock.data.array(heroes)? {
+        let id = deadlock.data.integer(hero, "id")?
+        let progression = HeroProgression {}
+        for slot in SLOTS {
+            let thresholds: Vec<(u64, f64)> = []
+            if hero.get("cost_bonuses") is .Some(bonuses) && bonuses.get(slot) is .Some(member) && member is .List(rows) {
+                for row in rows {
+                    let bonus: Option<f64> = if row.get("bonus") is .Some(value) { value.as_f64() } else { .None }
+                    let .Some(value) = bonus else { fail deadlock.data.Error.new("Investment bonus must be numeric") }
+                    thresholds.push((read_threshold(row, "gold_threshold")?, value))
+                }
+            }
+            thresholds.sort_by { first, second => first.0.cmp(second.0) }
+            progression.bonuses.push(move thresholds)
+        }
+        if hero.get("level_info") is .Some(info) && info is .Object(levels) {
+            for level in levels { progression.levels.push(read_threshold(level.value, "required_gold")?) }
+            progression.levels.sort()
+        }
+        let rows = inputs.ability_rows(AbilityRequest { hero_id: id })
+        if deadlock.guides.select_ability_path(rows)? is .Some(path) {
+            let times: std.BTreeMap<u64, Vec<f64>> = std.BTreeMap.new()
+            for index in 0..std.num.min(path.ability_ids.len(), path.average_upgrade_times_s.len()) {
+                let upgrades = times.get_cloned(path.ability_ids[index]) ?? []
+                upgrades.push(path.average_upgrade_times_s[index])
+                times.insert(path.ability_ids[index], move upgrades)
+            }
+            imbues.for_each { key, target =>
+                if key.0 == id && (try target.validate()).is_ok() && times.get_cloned(target.ability_id) is .Some(upgrades) {
+                    progression.upgrades.insert(key.1, upgrades)
+                }
+            }
+        }
+        result.insert(id, move progression)
+    }
+    result
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "deadlock.analysis"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "deadlock.data" }
+        Dep { name: "deadlock.guides", caps: [.Fs, .Random] }
+        Dep { name: "deadlock.input" }
+        Dep { name: "deadlock.duckdb", allow_ffi: true }
+    ]
+    // The tests provide the DuckDB library.
+    ffi: Ffi {}
+}

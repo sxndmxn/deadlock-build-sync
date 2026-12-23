@@ -1,0 +1,9 @@
+Package {
+    name: "deadlock.steam"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "deadlock.data" }
+        Dep { name: "deadlock.guides", caps: [.Fs, .Random] }
+    ]
+    ffi: Ffi { symbols: ["renameat2"] }
+}

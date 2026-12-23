@@ -2,8 +2,9 @@
 
 This log records experiments on the build method.
 Each entry states a hypothesis, the method, the result, and the decision.
-The research binary repeats experiments on extracted runs.
-Run `cargo run --release -p deadlock-analysis --bin research -- --help` to list its commands.
+The research program repeats experiments on extracted runs.
+Run `blood run --release deadlock.research.main -- --help` to list its commands.
+The `cargo` commands in the entries are records of the earlier Rust version.
 
 Unless an entry states otherwise, the data is run `20261012T233433Z`.
 This run uses the patch of 2026-10-09, Ritualist I to Eternus V, 41 heroes, and 270,708 player matches.

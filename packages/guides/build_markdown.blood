@@ -1,0 +1,106 @@
+namespace deadlock.guides
+
+/// Renders one hero build and its supporting evidence as Markdown.
+///
+/// Invalid item purchase counts are an error.
+pub fn render_build_markdown(build: HeroBuild, catalog: HeroBuildCatalog) -> str fails { deadlock.data.Error } {
+    render_guide(build, catalog, .Current)?
+}
+
+/// Reconstructs an earlier guide only to check for user changes before replacement.
+///
+/// Invalid build data is an error.
+pub fn HeroBuildCatalog.render_legacy_build_markdown(catalog: HeroBuildCatalog, build: HeroBuild) -> str fails { deadlock.data.Error } {
+    render_guide(build, catalog, .Legacy)?
+}
+
+priv fn write_line(mut text: str, line: str) {
+    text.push(line)
+    text.push("\n")
+}
+
+priv fn write_optional_line(mut text: str, line: Option<str>) {
+    if line is .Some(sentence) { write_line(mut text, sentence) }
+}
+
+priv fn render_guide(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat) -> str fails { deadlock.data.Error } {
+    let text = "# ${format_title(build, catalog, format)}\n\n"
+    write_evaluation(mut text, build, catalog, format)?
+    if build.ability_focus is .Some(focus) { write_line(mut text, "Ability focus: ${focus.name}.") }
+    write_optional_line(mut text, ability_order(build))
+    write_optional_line(mut text, variant_note(build)?)
+    text.push("\nItem rates use all selected ranked matches for this hero, regardless of build or purchase time.\n")
+    text.push("Win rate shows wins / buyer matches. Pick rate shows buyer matches / hero matches.\n")
+    text.push("Each player match counts once per item. These rates do not measure the complete build or prove an item causes wins.\n\n")
+    text.push("## $MAIN_CORE_PANEL (buy from left to right)\n\n")
+    write_items(mut text, build.core)?
+    for panel in build.counters {
+        text.push("\n## ${panel.target.panel_name()} (from mid game, when ${panel.target.condition()})\n\n")
+        write_counter_evidence(mut text, catalog, panel.target)
+        write_items(mut text, panel.items)?
+    }
+    text.push("\n## Situational items\n\n")
+    write_items(mut text, build.situational)?
+    text
+}
+
+/// Writes the first evidence of the target.
+priv fn write_counter_evidence(mut text: str, catalog: HeroBuildCatalog, target: CounterTarget) {
+    for evidence in catalog.counter_evidence {
+        if evidence.target != target { continue }
+        for phase in evidence.phases {
+            text.push("Counter test at ${phase.phase_s / 60} min: ${signed_fixed(phase.coefficient, 3)} ± ${fixed(phase.standard_error, 3)}")
+            text.push(" log-odds per item and standard deviation of the enemy ${target.label()} condition (n=${phase.observations}).\n")
+        }
+        text.push("\n")
+        return
+    }
+}
+
+priv fn write_evaluation(
+    mut text: str, build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat,
+) fails { deadlock.data.Error } {
+    let evaluation = build.evaluation
+    write_line(mut text, evidence(build, catalog)?)
+    if evaluation.core_record is .Some(record) {
+        write_line(mut text, record.describe())
+        write_line(mut text, "The star marks the recommended build. Similar purchases can count for several builds.")
+    }
+    if format is .Current && evaluation.standard_error <= 0.0 {
+        write_line(mut text, "Agreement coefficient unavailable for ${evaluation.observations} held-out observations.")
+    } else {
+        write_line(mut text, "Agreement coefficient ${signed_fixed(evaluation.agreement_coefficient, 2)} ± ${fixed(evaluation.standard_error, 2)} on ${evaluation.observations} held-out observations.")
+    }
+    if evaluation.hero_estimate is .Some(hero) {
+        write_line(mut text, "The label uses the test pooled with comparable builds of all heroes. This build alone: ${signed_fixed(hero.agreement_coefficient, 2)} ± ${fixed(hero.standard_error, 2)}.")
+    }
+    text.push("Matches: ${catalog.cohort.since} to ${catalog.cohort.as_of}, ${rank_label(catalog)?}, client ${catalog.client_version}.\n\n")
+    write_line(mut text, play_around(build)?)
+    write_optional_line(mut text, main_comparison(build, catalog, format))
+    if format.contrast(build) is .Some(contrast) {
+        text.push("Contrast with the main build: ${signed_fixed(contrast.coefficient, 2)} ± ${fixed(contrast.standard_error, 2)} log-odds")
+        text.push(" (about ${signed_fixed(format.win_points(contrast.coefficient), 1)} percentage points, z = ${fixed(contrast.z(), 1)})")
+        text.push(" on ${contrast.observations} held-out observations.\n")
+        if format.is_better(contrast) {
+            text.push("The value of a build that tests better is biased high, because the test selects the build with it.\n")
+        }
+    }
+    if win_rate(build, format) is .Some(sentence) {
+        write_line(mut text, sentence)
+        text.push("The difference compares players with all CORE items of the phase and players with none, in the held-out test. It is an association, not a cause.\n")
+    }
+    if format is .Current && (evaluation.standard_error > 0.0 || supported_contrast(build).is_some()) {
+        text.push("The model calculates each win rate difference from a 50% baseline.\n")
+    }
+}
+
+priv fn write_items(mut text: str, items: Vec<BuildItem>) fails { deadlock.data.Error } {
+    text.push("| Item | Tier | Cost | Selection phase | Item win rate (wins/buyers) | Pick rate (buyers/hero matches) | Soul window | Effect | Median net worth | Target net worth |\n")
+    text.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+    for item in items {
+        let (win_rate, pick_rate) = item.describe_rates()?
+        let target: str = if item.target_net_worth is .Some(value) { "$value" } else { "—" }
+        text.push("| ${item.name} | ${item.tier} | ${item.cost} | ${phase_label(item.phase_s)} | $win_rate | $pick_rate")
+        text.push(" | ${format_soul_window(item.soul_window)} | ${signed_fixed(item.effect, 3)} | ${item.median_net_worth} | $target |\n")
+    }
+}

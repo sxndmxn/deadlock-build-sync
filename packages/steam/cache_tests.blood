@@ -1,0 +1,653 @@
+namespace deadlock.steam
+
+test "invalid backups are not restored" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let fingerprints: Vec<Option<deadlock.data.Json>> = [
+            .None, .Some(.Null), .Some(.Unsigned(7)), .Some(.Text("invalid")), .Some(.Text(std.text.repeat("0", 64))),
+        ]
+        for index in 0..fingerprints.len() {
+            check_invalid_backup(create_directory(root.path(), "$index")?, fingerprints[index])?
+        }
+    } } }
+}
+
+priv fn check_invalid_backup(root: str, fingerprint: Option<deadlock.data.Json>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError } {
+    let location = create_location(root)?
+    let original = std.sys.Fs.read(location.cache_path)?
+    let state = std.path.join(root, "state")
+    let backups = backup_directory(state, location)
+    let backup = std.path.join(backups, "reference")
+    std.sys.Fs.make_dir_all(backup)?
+    std.sys.Fs.write(std.path.join(backup, CACHE_FILENAME), original)?
+    let manifest = deadlock.data.Json.object([
+        ("account_id", .Unsigned(7)),
+        ("cache_path", .Text(std.sys.Fs.resolve(location.cache_path)?)),
+        ("created_at", .Text("2026-01-01T00:00:00Z")),
+    ])
+    if fingerprint is .Some(value) { manifest.set("cache_sha256", value.clone()) }
+    deadlock.data.atomic_write_json(manifest_path(backup), manifest)?
+    provide { ReferenceProcesses(0) } {
+        assert (try restore_latest(location, state)).is_err()
+        assert (try restore_backup(location, state, .Some("reference"))).is_err()
+    }
+    assert std.sys.Fs.read(location.cache_path)? == original
+    assert std.sys.Fs.list(backups)?.len() == 1
+}
+
+test "an installation keeps other values and makes a private backup" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata, ReferenceProcesses(0) } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let original = read_cache(location.cache_path)?
+        let request = create_request(create_snapshot())?
+        let update = prepare_cache_update(original, request)?
+        let state = std.path.join(root.path(), "state")
+        let result = install_cache_update(location, update, state)?
+        let .Some(backup) = result.backup_directory else { fail deadlock.data.Error.new("Missing backup") }
+        assert result.changed && result.created == 1 && result.updated == 0 && result.removed == 0
+        assert read_cache(std.path.join(backup, CACHE_FILENAME))?.bytes() == original.bytes()
+        for directory in [backup.clone(), backup_directory(state, location), std.path.join(state, "backups")] {
+            assert std.sys.Fs.stat(directory)?.mode & 0o777 == 0o700
+        }
+        let entries = std.sys.Fs.list(backup)?
+        assert entries.len() == 3
+        for entry in entries { assert std.sys.Fs.stat(std.path.join(backup, entry.name))?.mode & 0o777 == 0o600 }
+        let installed = read_cache(location.cache_path)?
+        assert is_file(std.path.join(state, "locks/7.lock"))
+        assert !std.sys.Fs.exists(std.path.join(root.path(), ".deadlock-build-sync.lock"))?
+        assert update.build_ids().len() == 1
+        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(1)
+        // The directory keeps no temporary file.
+        assert std.sys.Fs.list(root.path())?.len() == 2
+        for section in ["Favorites", "LastUsedBuilds", "SavedLastUsed"] {
+            assert original.document().root.field(section)? == installed.document().root.field(section)?
+        }
+        let previous = original.document().root.field("Unpublished")?.array()?
+        let current = installed.document().root.field("Unpublished")?.array()?
+        assert current.len() == previous.len() + 1 && current[..previous.len()] == previous
+        let repeated = install_cache_update(location, prepare_cache_update(installed, request)?, state)?
+        assert !repeated.changed && repeated.backup_directory.is_none()
+        assert read_cache(location.cache_path)?.bytes() == installed.bytes()
+    } } }
+}
+
+test "the manifest records the operation" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        std.sys.Fs.make_dir_all(location.app_directory)?
+        std.sys.Fs.write(location.remote_cache_path(), std.bytes.of_str("remote"))?
+        let backup = install_reference(location, "reference snapshot", std.path.join(root.path(), "state"))?
+        let record = deadlock.data.read_json(manifest_path(backup))?
+        let deadlock.data.Json.Object(members) = record else { fail deadlock.data.Error.new("Invalid manifest") }
+        let names = std.text.join([member.key.clone() for member in members], " ")
+        assert names == "account_id builds cache_path cache_path_encoding cache_sha256 created_at displaced_path operation remote_cache_sha256 replacement_sha256 snapshot snapshot_id state"
+        assert recorded(backup, "remote_cache_sha256")? == deadlock.data.sha256("remote")
+        assert std.sys.Fs.read_text(std.path.join(backup, REMOTE_CACHE_FILENAME))? == "remote"
+        assert recorded(backup, "replacement_sha256")? == read_cache(location.cache_path)?.fingerprint()
+        let builds = deadlock.data.compact_json(deadlock.data.field(record, "builds")?).to_str()?
+        assert builds == "[{\"build_fingerprint\":\"${deadlock.data.sha256("reference build")}\",\"build_id\":1,\"hero_id\":1,\"path_id\":\"reference\"}]"
+    } } }
+}
+
+test "a creation time has zero, three, six, or nine digits" {
+    assert creation_text(1_767_225_600_000_000_000)? == "2026-01-01T00:00:00+00:00"
+    assert creation_text(1_767_225_600_120_000_000)? == "2026-01-01T00:00:00.120+00:00"
+    assert creation_text(1_767_225_600_000_120_000)? == "2026-01-01T00:00:00.000120+00:00"
+    assert creation_text(1_767_225_600_000_000_001)? == "2026-01-01T00:00:00.000000001+00:00"
+}
+
+test "process and digest checks stop a write" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        check_write_guard(create_directory(root.path(), "1")?, 1)?
+        check_write_guard(create_directory(root.path(), "2")?, 2)?
+    } } }
+}
+
+priv fn check_write_guard(root: str, reject_at: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError } {
+    let location = create_location(root)?
+    let original = std.sys.Fs.read(location.cache_path)?
+    let update = prepare_reference_update(location, "reference snapshot")?
+    let state = std.path.join(root, "state")
+    let refused = provide { ReferenceProcesses(reject_at) } { try install_cache_update(location, update, state) }
+    assert refused.is_err()
+    assert std.sys.Fs.read(location.cache_path)? == original
+    // A rejection before the write leaves no backup. A rejection at the write leaves the
+    // backup of the original only: no recovery backup, so the write did not happen.
+    let backups = backup_directory(state, location)
+    let count: u64 = if is_directory(backups) { std.sys.Fs.list(backups)?.len() } else { 0 }
+    assert count == reject_at - 1
+    let concurrent = encode_kv3(Kv3Document.generic(Kv3Value.new(.Object([("reference", Kv3Value.new(.Unsigned(2)))]))))?
+    std.sys.Fs.write(location.cache_path, concurrent)?
+    provide { ReferenceProcesses(0) } { assert (try install_cache_update(location, update, state)).is_err() }
+    assert std.sys.Fs.read(location.cache_path)? == concurrent
+}
+
+test "a restore keeps the replaced cache" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let original = std.sys.Fs.read(location.cache_path)?
+        let state = std.path.join(root.path(), "state")
+        let _ = install_reference(location, "reference snapshot", state)?
+        let installed = std.sys.Fs.read(location.cache_path)?
+        let rejected = prepare_reference_update(location, "other snapshot")?
+        provide { ReferenceProcesses(2) } { assert (try install_cache_update(location, rejected, state)).is_err() }
+        assert std.sys.Fs.read(location.cache_path)? == installed
+        provide { ReferenceProcesses(2) } { assert (try restore_latest(location, state)).is_err() }
+        assert std.sys.Fs.read(location.cache_path)? == installed
+        let backups = backup_directory(state, location)
+        let aborted: u64 = 0
+        for entry in std.sys.Fs.list(backups)? {
+            let path = std.path.join(backups, entry.name)
+            if recorded(path, "operation")? == "restore" {
+                assert recorded(path, "state")? == "aborted"
+                aborted += 1
+            }
+        }
+        assert aborted == 1
+        let corrupt = std.path.join(backups, "broken")
+        std.sys.Fs.create_dir_mode(corrupt, 0o755)?
+        std.sys.Fs.write(manifest_path(corrupt), std.bytes.of_str("{"))?
+        std.sys.Fs.write(std.path.join(corrupt, CACHE_FILENAME), installed)?
+        provide { ReferenceProcesses(0) } {
+            let restored = restore_latest(location, state)?
+            assert std.sys.Fs.read(location.cache_path)? == original
+            let .Some(recovery) = restored.recovery_backup_directory else { fail deadlock.data.Error.new("Missing recovery backup") }
+            assert std.sys.Fs.read(std.path.join(recovery, CACHE_FILENAME))? == installed
+            let repeated = restore_latest(location, state)?
+            assert repeated.recovery_backup_directory.is_none() && repeated.source_directory == restored.source_directory
+            assert std.sys.Fs.read(location.cache_path)? == original
+            std.sys.Fs.remove(location.cache_path)?
+            assert restore_latest(location, state)?.recovery_backup_directory.is_none()
+            assert std.sys.Fs.read(location.cache_path)? == original
+        }
+    } } }
+}
+
+test "a recovery completes an interrupted installation and selects a legacy backup" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata, ReferenceProcesses(0) } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let state = std.path.join(root.path(), "state")
+        let original = std.sys.Fs.read(location.cache_path)?
+        let backup = install_reference(location, "reference snapshot", state)?
+        let path = manifest_path(backup)
+        let record = deadlock.data.read_json(path)?
+        record.set("state", .Text("pending"))
+        deadlock.data.atomic_write_json(path, record)?
+        let installed = std.sys.Fs.read(location.cache_path)?
+        std.sys.Fs.write(location.cache_path, std.bytes.of_str("other"))?
+        assert message_of(try restore_latest(location, state)) == "Cannot verify the interrupted replacement in $backup"
+        assert std.sys.Fs.read_text(location.cache_path)? == "other"
+        std.sys.Fs.write(location.cache_path, installed)?
+        let _ = restore_latest(location, state)?
+        assert recorded(backup, "state")? == "committed"
+        assert std.sys.Fs.read(location.cache_path)? == original
+        for name in ["state", "operation", "replacement_sha256", "cache_path_encoding", "displaced_path"] { record.remove(name) }
+        deadlock.data.atomic_write_json(path, record)?
+        std.sys.Fs.write(location.cache_path, installed)?
+        assert (try restore_latest(location, state)).is_err()
+        for identifier in ["../outside", "", ".", "..", "/", "a/"] {
+            assert message_of(try restore_backup(location, state, .Some(identifier.clone()))) == "Specify one backup directory name"
+        }
+        let _ = restore_backup(location, state, directory_name(backup))?
+        assert std.sys.Fs.read(location.cache_path)? == original
+    } } }
+}
+
+test "a build with invalid text keeps its local ID" {
+    provide { std.sys.Host } {
+        for identifier in [1u8, 0, 17] {
+            let document = create_cache_document(create_snapshot())?
+            let values = document.root.field(UNPUBLISHED)?.array()?.to_vec()
+            values.push(Kv3Value.new(.Blob(wrap_hero_build([42, 1, 255, 8, identifier, 24, 7])?)))
+            replace_unpublished(mut document, move values)?
+            let cache = SteamCache.from_bytes(encode_kv3(document)?)?
+            let result = try prepare_cache_update(cache, create_request(create_snapshot())?)
+            if identifier == 1 {
+                assert result?.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(2)
+            } else {
+                assert result.is_err()
+                assert (try compare_managed_builds(cache, 7, std.BTreeMap.new())).is_err()
+            }
+        }
+    }
+}
+
+test "a write keeps concurrent changes before and after the last cache check" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        // Inspection 2 precedes the digest check. Inspection 3 follows it.
+        check_concurrent_change(create_directory(root.path(), "1")?, false, 2)?
+        check_concurrent_change(create_directory(root.path(), "2")?, false, 3)?
+        check_concurrent_change(create_directory(root.path(), "3")?, true, 2)?
+        check_concurrent_change(create_directory(root.path(), "4")?, true, 3)?
+    } } }
+}
+
+priv fn check_concurrent_change(root: str, restore: bool, inspection: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError } {
+    let location = create_location(root)?
+    let state = std.path.join(root, "state")
+    let original = std.sys.Fs.read(location.cache_path)?
+    let first = install_reference(location, "initial", state)?
+    let previous = std.sys.Fs.read(location.cache_path)?
+    let update = prepare_reference_update(location, "second")?
+    let desired = if restore { original.clone() } else { update.replacement().bytes().to_vec() }
+    let version = prepare_reference_update(location, "concurrent")?.replacement().bytes().to_vec()
+    assert version != previous && version != desired
+    let failure = provide { ConcurrentWriter(location.cache_path.clone(), .Some(version.clone()), inspection) } {
+        if restore { message_of(try restore_latest(location, state)) } else { message_of(try install_cache_update(location, update, state)) }
+    }
+    assert failure != ""
+    let backups = backup_directory(state, location)
+    let backup = ""
+    for entry in std.sys.Fs.list(backups)? {
+        let path = std.path.join(backups, entry.name)
+        if path != first { backup = path }
+    }
+    assert std.sys.Fs.read(std.path.join(backup, CACHE_FILENAME))? == previous
+    if inspection == 3 {
+        assert recorded(backup, "state")? == "pending"
+        let retained = std.path.join(root, recorded(backup, "exchange_file")?)
+        assert failure.contains(retained) && failure.contains(location.cache_path) && failure.contains(backup)
+        for _ in 0..2 {
+            assert std.sys.Fs.read(location.cache_path)? == desired
+            assert std.sys.Fs.read(retained)? == version
+            provide { ReferenceProcesses(0) } { assert (try restore_latest(location, state)).is_err() }
+        }
+        return
+    }
+    assert recorded(backup, "state")? == "aborted"
+    assert std.sys.Fs.read(location.cache_path)? == version
+    let _ = install_reference(location, "later", state)?
+    provide { ReferenceProcesses(0) } {
+        let _ = restore_latest(location, state)?
+        assert std.sys.Fs.read(location.cache_path)? == version
+        let _ = restore_backup(location, state, directory_name(first))?
+        assert std.sys.Fs.read(location.cache_path)? == original
+    }
+}
+
+test "a restore recreates a cache that disappeared during a cancelled restore" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let state = std.path.join(root.path(), "state")
+        let original = std.sys.Fs.read(location.cache_path)?
+        let _ = install_reference(location, "initial", state)?
+        provide { ConcurrentWriter(location.cache_path.clone(), .None, 2) } { assert (try restore_latest(location, state)).is_err() }
+        assert !std.sys.Fs.exists(location.cache_path)?
+        provide { ReferenceProcesses(0) } { let _ = restore_latest(location, state)? }
+        assert std.sys.Fs.read(location.cache_path)? == original
+    } } }
+}
+
+test "a missing cache is created only when its path stays free" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let state = std.path.join(root.path(), "state")
+        let _ = install_reference(location, "initial", state)?
+        std.sys.Fs.remove(location.cache_path)?
+        // Another process creates the cache during the last process check.
+        provide { ConcurrentWriter(location.cache_path.clone(), .Some([1, 2, 3]), 2) } {
+            assert message_of(try restore_latest(location, state)) == "File exists (os error 17)"
+        }
+        assert std.sys.Fs.read(location.cache_path)? == [1, 2, 3]
+        assert std.sys.Fs.list(root.path())?.len() == 2
+    } } }
+}
+
+test "a recovery completes or cancels an interrupted exchange" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        check_interrupted_exchange(create_directory(root.path(), "1")?, false)?
+        check_interrupted_exchange(create_directory(root.path(), "2")?, true)?
+    } } }
+}
+
+priv fn hard_link(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+priv fn check_interrupted_exchange(root: str, exchanged: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError, std.Malformed } {
+    let location = create_location(root)?
+    let state = std.path.join(root, "state")
+    let original = std.sys.Fs.read(location.cache_path)?
+    let first = install_reference(location, "initial", state)?
+    let installed = std.sys.Fs.read(location.cache_path)?
+    let record = deadlock.data.read_json(manifest_path(first))?
+    let name = ".cached_hero_builds.reference.tmp"
+    record.set("state", .Text("pending"))
+    let retained = std.path.join(root, name)
+    record.set("exchange_file", .Text(name))
+    let saved = std.path.join(first, "displaced-cache.kv3")
+    if exchanged {
+        // The process created the backup link just before the interruption.
+        hard_link(saved, retained)?
+    } else {
+        std.sys.Fs.write(retained, installed)?
+        std.sys.Fs.write(location.cache_path, original)?
+    }
+    deadlock.data.atomic_write_json(manifest_path(first), record)?
+    provide { ReferenceProcesses(0) } {
+        if exchanged {
+            std.sys.Fs.remove(saved)?
+            std.sys.Fs.write(saved, std.bytes.of_str("independent data"))?
+            assert (try restore_latest(location, state)).is_err()
+            assert std.sys.Fs.read_text(saved)? == "independent data"
+            assert std.sys.Fs.read(retained)? == original
+            assert recorded(first, "state")? == "pending"
+            std.sys.Fs.remove(saved)?
+            hard_link(retained, saved)?
+        }
+        assert (try restore_latest(location, state)).is_ok() == exchanged
+    }
+    assert recorded(first, "state")? == (if exchanged { "committed" } else { "aborted" })
+    assert !std.sys.Fs.exists(retained)?
+    assert std.sys.Fs.read(location.cache_path)? == original
+}
+
+test "an exchange file name must be a name that the tool writes" {
+    let location = CacheLocation { account_id: 7, cache_path: "/steam/.cached_hero_builds.a.tmp", app_directory: "/steam" }
+    for name in ["", "a.tmp", ".cached_hero_builds.a", ".cached_hero_builds.a/b.tmp", ".cached_hero_builds./../x.tmp", ".cached_hero_builds.\0.tmp"] {
+        assert message_of(try exchange_path(location, .Text(name.clone()))) == "Invalid cache exchange file name"
+    }
+    assert message_of(try exchange_path(location, .Null)) == "Invalid cache exchange file name"
+    assert message_of(try exchange_path(location, .Text(".cached_hero_builds.a.tmp"))) == "The exchange file cannot be the cache"
+    assert exchange_path(location, .Text(".cached_hero_builds.b.tmp"))? == "/steam/.cached_hero_builds.b.tmp"
+}
+
+test "a path that is not UTF-8 is refused" {
+    let path = std.path.OsPath.from_bytes(b"/steam/x\xff")
+    assert message_of(try require_utf8_path(path)) == "The cache and state paths must use UTF-8 for backup and restore"
+    assert require_utf8_path(std.path.OsPath.from_str("/steam"))? == "/steam"
+}
+
+test "a legacy path with a replacement character is ambiguous" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata, ReferenceProcesses(0) } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let directory = std.path.join(root.path(), "cache-\u{fffd}")
+        std.sys.Fs.create_dir_mode(directory, 0o755)?
+        let location = create_location(directory)?
+        let original = std.sys.Fs.read(location.cache_path)?
+        let state = std.path.join(root.path(), "state")
+        let backup = install_reference(location, "initial", state)?
+        let installed = std.sys.Fs.read(location.cache_path)?
+        let record = deadlock.data.read_json(manifest_path(backup))?
+        assert recorded(backup, "cache_path_encoding")? == "utf-8"
+        let legacy = record.clone()
+        legacy.remove("cache_path_encoding")
+        deadlock.data.atomic_write_json(manifest_path(backup), legacy)?
+        assert (try restore_backup(location, state, directory_name(backup))).is_err()
+        assert std.sys.Fs.read(location.cache_path)? == installed
+        deadlock.data.atomic_write_json(manifest_path(backup), record)?
+        let _ = restore_backup(location, state, directory_name(backup))?
+        assert std.sys.Fs.read(location.cache_path)? == original
+    } } }
+}
+
+test "late writes through an open descriptor stay in the displaced file" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        check_late_write(create_directory(root.path(), "1")?, false)?
+        check_late_write(create_directory(root.path(), "2")?, true)?
+    } } }
+}
+
+priv fn check_late_write(root: str, restore: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError } {
+    let location = create_location(root)?
+    if restore { let _ = install_reference(location, "initial", std.path.join(root, "state"))? }
+    let writer = std.sys.Fs.open(location.cache_path, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move writer)
+    check_displaced_file(root, location, restore, writer)?
+}
+
+priv fn check_displaced_file(root: str, location: CacheLocation, restore: bool, writer: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError } {
+    let state = std.path.join(root, "state")
+    let before = std.sys.Fs.read(location.cache_path)?
+    let concurrent = prepare_reference_update(location, "late write")?.replacement().bytes().to_vec()
+    let backup = if restore {
+        restore_reference(location, state)?.recovery_backup_directory ?? ""
+    } else {
+        install_reference(location, "initial", state)?
+    }
+    let installed = std.sys.Fs.read(location.cache_path)?
+    let displaced = recorded(backup, "displaced_path")?
+    assert displaced == std.path.join(backup, "displaced-cache.kv3")
+    assert std.sys.Fs.stat(displaced)?.mode & 0o777 == 0o600
+    std.sys.Fs.truncate(writer, 0)?
+    std.sys.Fs.write_all(writer, concurrent)?
+    std.sys.Fs.sync(writer, .Stable)?
+    assert std.sys.Fs.read(displaced)? == concurrent
+    assert std.sys.Fs.read(std.path.join(backup, CACHE_FILENAME))? == before
+    assert std.sys.Fs.read(location.cache_path)? == installed
+}
+
+test "a cache with other hard links keeps its permissions" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let other = std.path.join(root.path(), "other")
+        hard_link(location.cache_path, other)?
+        std.sys.Fs.remove(location.cache_path)?
+        change_mode(other, 0o640)?
+        hard_link(other, location.cache_path)?
+        let mode = std.sys.Fs.stat(other)?.mode
+        assert mode & 0o777 == 0o640
+        let backup = install_reference(location, "initial", std.path.join(root.path(), "state"))?
+        assert std.sys.Fs.stat(std.path.join(backup, "displaced-cache.kv3"))?.mode == mode
+        // The new cache has the mode of the old cache.
+        assert std.sys.Fs.stat(location.cache_path)?.mode == mode
+    } } }
+}
+
+test "a backup of a path that now links to another cache is refused" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata, ReferenceProcesses(0) } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let state = std.path.join(root.path(), "state")
+        let location = create_location(root.path())?
+        let backup = install_reference(location, "initial", state)?
+        let installed = std.sys.Fs.read(location.cache_path)?
+        let manifest = BackupManifest.read(backup)?
+        assert manifest.cache_path == std.sys.Fs.resolve(location.cache_path)?
+        assert manifest.matches(location)?
+        let other = location.clone()
+        other.cache_path = std.path.join(root.path(), "other.kv3")
+        std.sys.Fs.rename(location.cache_path, other.cache_path)?
+        std.sys.Fs.symlink(other.cache_path, location.cache_path)?
+        assert !manifest.matches(other)?
+        assert !manifest.matches(location)?
+        assert (try restore_backup(other, state, directory_name(backup))).is_err()
+        assert (try restore_latest(other, state)).is_err()
+        assert std.sys.Fs.read(other.cache_path)? == installed
+    } } }
+}
+
+test "the exchange file stays when the backup is on another device" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata, ReferenceProcesses(0) } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let state = std.test.TempDir.new_in("/dev/shm", "steam")?
+        defer state.close_quiet()
+        assert std.sys.Fs.stat(state.path())?.dev != std.sys.Fs.stat(root.path())?.dev
+        let location = create_location(root.path())?
+        let original = std.sys.Fs.read(location.cache_path)?
+        let backup = install_reference(location, "initial", state.path())?
+        let displaced = recorded(backup, "displaced_path")?
+        assert std.path.parent(displaced)? == root.path()
+        assert std.sys.Fs.read(displaced)? == original
+        assert recorded(backup, "state")? == "committed"
+        let _ = restore_latest(location, state.path())?
+        assert std.sys.Fs.read(location.cache_path)? == original
+        assert std.sys.Fs.read(displaced)? == original
+    } } }
+}
+
+test "one lock protects the cache of an account" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata, ReferenceProcesses(0) } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let state = std.path.join(root.path(), "state")
+        let update = prepare_reference_update(location, "initial")?
+        {
+            let lock = lock_cache(location, state)?
+            defer std.sys.Fs.close_quiet(move lock)
+            assert message_of(try install_cache_update(location, update, state))
+                == "Cannot lock the Steam cache: lock acquisition failed because the operation would block"
+        }
+        assert install_cache_update(location, update, state)?.changed
+        let other = location.clone()
+        other.account_id = 8
+        assert message_of(try install_cache_update(other, update, state)) == "Cache update account does not match the destination"
+    } } }
+}
+
+test "three variants of one hero have separate local IDs" {
+    provide { std.sys.Host } {
+        let cache = SteamCache.from_bytes(encode_kv3(create_cache_document(create_snapshot())?)?)?
+        let variants: Vec<str> = ["1-main", "1-ability-102", "1-ability-103"]
+        let request = create_variant_request(variants, "Reference build")?
+        let update = prepare_cache_update(cache, request)?
+        assert update.created() == 3
+        let identifiers = [update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: path.clone() }) ?? 0 for path in variants]
+        assert identifiers == [1, 2, 3]
+        let installed = SteamCache.from_bytes(update.replacement().bytes().to_vec())?
+        let expected = create_expected(request)
+        assert compare_managed_builds(installed, 7, expected)? == ManagedBuildComparison { is_current: true, retained_heroes: 1 }
+        let _ = expected.remove(BuildKey { hero_id: 1, path_id: "1-ability-102" })
+        assert !compare_managed_builds(installed, 7, expected)?.is_current
+        assert compare_managed_builds(installed, 7, std.BTreeMap.new())? == ManagedBuildComparison { is_current: true, retained_heroes: 2 }
+        let repeated = prepare_cache_update(installed, request)?
+        assert repeated.replacement().bytes() == installed.bytes() && repeated.updated() == 0
+
+        let renamed = create_variant_request(["1-ability-103", "1-ability-102"], "Reference build")?
+        let changed = create_variant_request(["1-main"], "Changed title")?
+        renamed.builds.append_move(std.mem.take(mut changed.builds))
+        let update = prepare_cache_update(installed, renamed)?
+        assert update.created() == 0 && update.updated() == 1 && update.removed() == 0
+        for index in 0..3 {
+            assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: variants[index].clone() }) == .Some(index + 1)
+        }
+        let remaining = create_variant_request(["1-main", "1-ability-103"], "Reference build")?
+        let update = prepare_cache_update(installed, remaining)?
+        assert update.removed() == 1 && update.created() == 0 && update.updated() == 0
+        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "1-ability-103" }) == .Some(3)
+        assert compare_managed_builds(update.replacement(), 7, create_expected(remaining))?.is_current
+    }
+}
+
+priv fn create_variant_request(paths: Vec<str>, name: str) -> CacheUpdateRequest fails { deadlock.data.Error } {
+    let snapshot = create_snapshot()
+    let request = create_request(snapshot)?
+    request.builds = []
+    for path_id in paths {
+        let content = create_content(1, path_id, snapshot)
+        content.name = name.clone()
+        request.builds.push(manage(deadlock.guides.BuildPresentation.new(move content)?, snapshot)?)
+    }
+    request
+}
+
+priv fn create_expected(request: CacheUpdateRequest) -> std.BTreeMap<BuildKey, deadlock.guides.BuildPresentation> {
+    let expected: std.BTreeMap<BuildKey, deadlock.guides.BuildPresentation> = std.BTreeMap.new()
+    for build in request.builds { expected.insert(build.key.clone(), build.presentation.clone()) }
+    expected
+}
+
+test "a request must agree with its snapshot and heroes" {
+    let snapshot = create_snapshot()
+    assert (try validate_request(create_request(snapshot)?)).is_ok()
+    let empty = create_request(snapshot)?
+    empty.account_id = 0
+    assert message_of(try validate_request(empty)) == "Cache update requires builds, expected hero coverage, and a positive account ID"
+    let repeated = create_request(snapshot)?
+    repeated.builds.push(manage(create_presentation(1, snapshot)?, snapshot)?)
+    assert message_of(try validate_request(repeated)) == "Cache update contains duplicate hero and build path pairs"
+    let uncovered = create_request(snapshot)?
+    let _ = uncovered.expected_hero_ids.insert(2)
+    assert message_of(try validate_request(uncovered)) == "Generated guides do not match the required hero coverage"
+    let other = create_request(snapshot)?
+    other.snapshot.snapshot_id = deadlock.data.sha256("other")
+    assert message_of(try validate_request(other)) == "Build identity does not match the installation snapshot"
+    let identity = BuildIdentity { snapshot_id: deadlock.data.sha256("other"), build_fingerprint: deadlock.data.sha256("build") }
+    assert message_of(try ManagedBuild.new(create_presentation(1, snapshot)?, identity)) == "Build description does not match the build snapshot"
+}
+
+test "a legacy build of the hero is removed and an unreadable build stays" {
+    provide { std.sys.Host } {
+        let snapshot = create_snapshot()
+        let presentation = create_presentation(1, snapshot)?
+        let legacy = decode_hero_build(encode_hero_build(presentation, 5, 7, 1)?)?
+        legacy.description = .Some("${deadlock.guides.LEGACY_MANAGED_MARKER}\nBuild path: 1-main.")
+        let document = create_cache_document(snapshot)?
+        let values = document.root.field(UNPUBLISHED)?.array()?.to_vec()
+        values.push(Kv3Value.new(.Blob(std.bytes.Bytes.into_vec(legacy.encode()))))
+        // The packed tags are malformed.
+        values.push(Kv3Value.new(.Blob([8, 6, 24, 7, 90, 1, 255])))
+        replace_unpublished(mut document, move values)?
+        let cache = SteamCache.from_bytes(encode_kv3(document)?)?
+        let scan = ManagedScan.scan(cache, 7)?
+        assert scan.unreadable() == 1 && scan.positions()?.len() == 1
+        let update = prepare_cache_update(cache, create_request(snapshot)?)?
+        assert update.removed() == 1 && update.created() == 1
+        // The build with ID 6 keeps its ID. The removed build does not keep ID 5.
+        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(1)
+        let current = update.replacement().document().root.field(UNPUBLISHED)?.array()?
+        assert current.len() == 4 && current[2] == Kv3Value.new(.Blob([8, 6, 24, 7, 90, 1, 255]))
+    }
+}
+
+test "a typed section keeps its layout when it can" {
+    provide { std.sys.Host } {
+        let snapshot = create_snapshot()
+        for count in [2u64, 255] {
+            let flag = Kv3Flag { value: .Some(2) }
+            let document = create_cache_document(snapshot)?
+            document.version = 5
+            document.trailing_zero_bytes = 0
+            let values: Vec<Kv3Value> = []
+            for _ in 0..count { values.push(Kv3Value { flag, tag: 7, kind: .Blob([8, 1, 24, 9]) }) }
+            replace_unpublished(mut document, move values)?
+            let .Object(members) = document.root.kind else { fail deadlock.data.Error.new("Missing sections") }
+            let changed = members.clone()
+            changed[3].1.tag = 25
+            changed[3].1.element_type = .Some((7, flag))
+            document.root.kind = .Object(move changed)
+            let update = prepare_cache_update(SteamCache.from_bytes(encode_kv3(document)?)?, create_request(snapshot)?)?
+            let section = update.replacement().document().root.field(UNPUBLISHED)?
+            assert section.tag == (if count == 2 { 25 } else { 10 })
+            assert section.array()?[count].flag == flag
+        }
+    }
+}

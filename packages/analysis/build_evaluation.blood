@@ -1,0 +1,444 @@
+namespace deadlock.analysis
+
+const AGREEMENT_COLUMN: u64 = 5
+const EVALUATION_WIDTH: u64 = 10
+const MINIMUM_TEST_OBSERVATIONS: u64 = 200
+const EVALUATION_PENALTY: f64 = 1.0
+const CONTRAST_COLUMN: u64 = 7
+/// A test match counts in the CORE record when the player owns this cost share of the planned CORE.
+const CORE_RECORD_SHARE: f64 = 0.5
+const CONTRAST_WIDTH: u64 = 12
+
+/// The held-out test of one build. Its influences are the score sums of each match.
+pub struct BuildTest {
+    pub hero_id: u64
+    /// The key item of an additional build. A main build has none.
+    pub key_item: Option<u64>
+    pub evaluation: deadlock.guides.BuildEvaluation
+    pub contrast: Option<deadlock.guides.BuildContrast> = .None
+    pub influences: std.BTreeMap<u64, f64>
+}
+
+/// Model rows with the match of each row.
+priv struct EvaluationRows {
+    rows: Vec<FeatureRow> = []
+    matches: Vec<u64> = []
+}
+
+/// The agreement test and the score sums of each match.
+pub struct AgreementFit {
+    pub evaluation: deadlock.guides.BuildEvaluation
+    pub influences: std.BTreeMap<u64, f64>
+}
+
+/// Tests a build on held-out states of one hero.
+///
+/// Agreement is the cost share of the phase set that the player owns.
+/// The model adjusts for relative net worth, team lead, rank, and landmark.
+/// The agreement coefficient is the log-odds change from no agreement to full agreement.
+/// The standard error treats each match as one cluster, because the landmarks of one player
+/// share one match result.
+///
+/// Fails when the model cannot be fitted.
+pub fn evaluate_build(states: [LandmarkState], selected: [u64], phase_sets: [PhaseSet], catalog: ItemCatalog) -> AgreementFit
+    fails { deadlock.data.Error } {
+    let samples = EvaluationRows {}
+    // Count one result for each test match at the mid game landmark.
+    let results: std.BTreeMap<u64, bool> = std.BTreeMap.new()
+    for position in selected {
+        let state: LandmarkState = states[position]
+        let .Some(agreement) = measure_agreement(state, phase_sets, catalog) else { continue }
+        let .Some(row) = agreement_row(state, agreement) else { continue }
+        if state.is_test() && state.landmark_s == PHASES[1] && agreement >= CORE_RECORD_SHARE { results.insert(state.match_id, state.won) }
+        samples.rows.push(row)
+        samples.matches.push(state.match_id)
+    }
+    let fit = fit_agreement(samples, EVALUATION_WIDTH)?
+    let wins: u64 = 0
+    results.for_each { _, won => if won { wins += 1 } }
+    fit.evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins, matches: results.len() })
+    fit
+}
+
+/// Tests given agreements of held-out states of one hero, as `evaluate_build` does.
+///
+/// Fails when the model cannot be fitted.
+pub fn evaluate_agreements(states: [LandmarkState], samples: [(u64, f64)]) -> deadlock.guides.BuildEvaluation
+    fails { deadlock.data.Error } {
+    let rows = EvaluationRows {}
+    for (position, agreement) in samples {
+        if agreement_row(states[position], agreement) is .Some(row) {
+            rows.rows.push(row)
+            rows.matches.push(states[position].match_id)
+        }
+    }
+    fit_agreement(rows, EVALUATION_WIDTH)?.evaluation
+}
+
+/// The held-out states of one build, for a pooled test.
+pub struct PooledBuild {
+    pub selected: Vec<u64>
+    pub phase_sets: Vec<PhaseSet>
+}
+
+/// Tests several builds with one model, for example one build per hero.
+///
+/// Each state uses the phase sets of its own build. One indicator for each build and landmark
+/// keeps differences between builds out of the agreement coefficient.
+///
+/// Fails when the model cannot be fitted.
+pub fn evaluate_pooled_builds(states: [LandmarkState], builds: [PooledBuild], catalog: ItemCatalog) -> deadlock.guides.BuildEvaluation
+    fails { deadlock.data.Error } {
+    let groups: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new()
+    let samples = EvaluationRows {}
+    for index in 0..builds.len() {
+        for position in builds[index].selected {
+            let .Some(agreement) = measure_agreement(states[position], builds[index].phase_sets, catalog) else { continue }
+            let .Some(row) = agreement_row(states[position], agreement) else { continue }
+            let key = (index, states[position].landmark_s)
+            let group = groups.get_cloned(key) ?? groups.len()
+            groups.insert(key, group)
+            let pooled = row.clone()
+            if group > 0 { pooled.features.push((EVALUATION_WIDTH + group - 1, 1.0)) }
+            samples.rows.push(move pooled)
+            samples.matches.push(states[position].match_id)
+        }
+    }
+    let extra = if groups.is_empty() { 0 } else { groups.len() - 1 }
+    fit_agreement(samples, EVALUATION_WIDTH + extra)?.evaluation
+}
+
+priv fn fit_agreement(samples: EvaluationRows, width: u64) -> AgreementFit
+    fails { deadlock.data.Error } {
+    let observations = samples.rows.len()
+    if observations < MINIMUM_TEST_OBSERVATIONS || !has_independent_variation(samples.rows, width, AGREEMENT_COLUMN) {
+        return AgreementFit {
+            evaluation: deadlock.guides.BuildEvaluation {
+                agreement_coefficient: 0.0, standard_error: 0.0, observations, confidence: .Limited, hero_estimate: .None,
+            },
+            influences: std.BTreeMap.new(),
+        }
+    }
+    let prior = std.Vec.filled<f64>(width, 0.0)
+    let penalty = std.Vec.filled<f64>(width, EVALUATION_PENALTY)
+    let fit = fit_ridge_logistic(samples.rows, prior, penalty)?
+    let coefficient = fit.coefficients[AGREEMENT_COLUMN]
+    let influences = fit.match_influences(AGREEMENT_COLUMN, samples.rows, samples.matches)?
+    let standard_error = influence_error(influences)
+    AgreementFit {
+        evaluation: deadlock.guides.BuildEvaluation {
+            agreement_coefficient: coefficient,
+            standard_error,
+            observations,
+            confidence: deadlock.guides.Confidence.classify(coefficient, standard_error),
+            hero_estimate: .None,
+        },
+        influences: move influences,
+    }
+}
+
+/// Returns the cost share of the build's latest phase set that the player owns at the state.
+///
+/// The value is missing outside the test landmarks or before the first phase set.
+pub fn measure_agreement(state: LandmarkState, phase_sets: [PhaseSet], catalog: ItemCatalog) -> Option<f64> {
+    if landmark_position(state.landmark_s) is .None { return .None }
+    let .Some(latest) = latest_phase_set(phase_sets, state.landmark_s) else { return .None }
+    owned_share(phase_sets[latest].items, ItemSet.from_ids(state.item_ids), catalog)
+}
+
+/// Returns the cost share of the items that the player owns, or nothing for items without a cost.
+priv fn owned_share(items: ItemSet, owned: ItemSet, catalog: ItemCatalog) -> Option<f64> {
+    let cost = catalog.cost(items)
+    if cost == 0 { return .None }
+    .Some(catalog.cost(items.intersection(owned)).to_f64() / cost.to_f64())
+}
+
+priv fn agreement_row(state: LandmarkState, agreement: f64) -> Option<FeatureRow> {
+    let .Some(position) = landmark_position(state.landmark_s) else { return .None }
+    let features = covariate_features(state)
+    features.push((AGREEMENT_COLUMN, agreement))
+    if position > 0 { features.push((AGREEMENT_COLUMN + position, 1.0)) }
+    .Some(FeatureRow { features: move features, label: state.label() })
+}
+
+/// One test state with its contrast values.
+@derive(Copy)
+pub struct ContrastSample {
+    /// The position of the state.
+    pub state: u64
+    /// The owned cost share of the shared items.
+    pub shared: f64
+    /// The mean of the main-only and variant-only shares.
+    pub mean: f64
+    /// Half of the variant-only share minus the main-only share.
+    pub difference: f64
+}
+
+/// Tests an additional build against the main build of its hero on held-out states (E39, E41).
+///
+/// At each test state, the items of the two latest phase sets are shared, main-only, or
+/// variant-only. The model uses the owned cost share of each part with the covariates and the
+/// landmark terms of the build test. The coefficient of half the difference is the contrast:
+/// the log-odds change when the player owns the variant-only items instead of the main-only
+/// items. The standard error treats each match as one cluster. The result is missing when the
+/// test has fewer than 200 states or 20 distinct matches per side, or the controls explain the difference.
+///
+/// Fails when the model cannot be fitted.
+pub fn evaluate_contrast(states: [LandmarkState], selected: [u64], main: [PhaseSet], variant: [PhaseSet], catalog: ItemCatalog)
+    -> Option<deadlock.guides.BuildContrast> fails { deadlock.data.Error } {
+    fit_contrast(states, measure_contrast_samples(states, selected, main, variant, catalog))?
+}
+
+/// Returns the contrast values of each state at a test landmark where both builds have own items.
+pub fn measure_contrast_samples(states: [LandmarkState], selected: [u64], main: [PhaseSet], variant: [PhaseSet], catalog: ItemCatalog) -> Vec<ContrastSample> {
+    let samples: Vec<ContrastSample> = []
+    for position in selected {
+        let landmark = states[position].landmark_s
+        if landmark_position(landmark) is .None { continue }
+        let .Some(main_index) = latest_phase_set(main, landmark) else { continue }
+        let .Some(variant_index) = latest_phase_set(variant, landmark) else { continue }
+        let owned = ItemSet.from_ids(states[position].item_ids)
+        let main_items: ItemSet = main[main_index].items
+        let variant_items: ItemSet = variant[variant_index].items
+        let .Some(main_only) = owned_share(main_items.difference(variant_items), owned, catalog) else { continue }
+        let .Some(variant_only) = owned_share(variant_items.difference(main_items), owned, catalog) else { continue }
+        samples.push(ContrastSample {
+            state: position,
+            shared: owned_share(main_items.intersection(variant_items), owned, catalog) ?? 0.0,
+            mean: (main_only + variant_only) / 2.0,
+            difference: (variant_only - main_only) / 2.0,
+        })
+    }
+    samples
+}
+
+/// Counts the matches on each side. The result is missing when a match has more than five states.
+pub fn count_match_support(states: [LandmarkState], samples: [ContrastSample]) -> Option<deadlock.guides.ContrastSupport> {
+    let differences: std.BTreeMap<u64, f64> = std.BTreeMap.new()
+    let counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for sample in samples {
+        let id = states[sample.state].match_id
+        let count = (counts.get_cloned(id) ?? 0) + 1
+        if count > EVALUATION_LANDMARKS.len() { return .None }
+        counts.insert(id, count)
+        add_influence(mut differences, id, sample.difference)
+    }
+    // The sum and mean have the same sign. Ties support neither build.
+    let main_matches: u64 = 0
+    let variant_matches: u64 = 0
+    differences.for_each { _, value =>
+        if value < -1e-12 { main_matches += 1 }
+        if value > 1e-12 { variant_matches += 1 }
+    }
+    .Some(deadlock.guides.ContrastSupport { main_matches, variant_matches })
+}
+
+/// Returns the group of a row: its last indicator after the target, or 0.
+///
+/// The final indicator identifies the most specific group (landmark, or build and landmark).
+/// All columns from 1 through the target precede the indicators in each evaluation row.
+priv fn row_group(row: FeatureRow, target: u64) -> u64 {
+    let last = row.features[row.features.len() - 1].0
+    if last > target { last } else { 0 }
+}
+
+/// Removes the intercept and the group indicators by centering each column within each group.
+priv fn center_column(rows: [FeatureRow], width: u64, target: u64, column: u64) -> Vec<f64> {
+    // Measure offsets from the first value to preserve small differences near a nonzero mean.
+    let origins = std.Vec.filled<f64>(width, 0.0)
+    let means = std.Vec.filled<f64>(width, 0.0)
+    let counts = std.Vec.filled<f64>(width, 0.0)
+    for row in rows {
+        let value = row.features[column].1
+        let group = row_group(row, target)
+        if counts[group] == 0.0 { origins[group] = value }
+        counts[group] += 1.0
+        means[group] += (value - origins[group] - means[group]) / counts[group]
+    }
+    let centered: Vec<f64> = []
+    for row in rows {
+        let group = row_group(row, target)
+        centered.push(row.features[column].1 - origins[group] - means[group])
+    }
+    centered
+}
+
+priv fn column_norm(column: [f64]) -> f64 {
+    let total = -0.0
+    for value in column { total += value * value }
+    std.f64.sqrt(total)
+}
+
+/// Uses two passes of modified Gram-Schmidt to remove the orthonormal controls.
+priv fn remove_controls(mut column: [f64], basis: [Vec<f64>]) {
+    for _ in 0..2 {
+        for index in 0..basis.len() {
+            let control: [f64] = basis[index]
+            let projection = -0.0
+            for row in 0..column.len() { projection += column[row] * control[row] }
+            for row in 0..column.len() { column[row] = std.f64.fma(control[row], -projection, column[row]) }
+        }
+    }
+}
+
+/// Returns true when the products of two pairs and their rounding errors are equal.
+priv fn is_equal_product(left: f64, right: f64, other_left: f64, other_right: f64) -> bool {
+    let first = left * right
+    let second = other_left * other_right
+    first == second && std.f64.fma(left, right, -first) == std.f64.fma(other_left, other_right, -second)
+}
+
+/// A known affine copy of an earlier control cannot add a direction to the model.
+/// Compares the products and their rounding errors without division.
+priv fn is_affine_copy(rows: [FeatureRow], column: u64) -> bool {
+    if rows.is_empty() { return false }
+    let origin: [(u64, f64)] = rows[0].features
+    let second = rows.len()
+    for index in 0..rows.len() {
+        if rows[index].features[column].1 - origin[column].1 != 0.0 {
+            second = index
+            break
+        }
+    }
+    if second == rows.len() { return true }
+    let scale = rows[second].features[column].1 - origin[column].1
+    for previous in 1..column {
+        let other_scale = rows[second].features[previous].1 - origin[previous].1
+        if other_scale == 0.0 { continue }
+        let equal = for row in rows {
+            if !is_equal_product(row.features[column].1 - origin[column].1, other_scale, row.features[previous].1 - origin[previous].1, scale) { break false }
+        } else { true }
+        if equal { return true }
+    }
+    false
+}
+
+/// Tests the target before the ridge penalty can hide dependence on the controls.
+/// Normalizes each nonconstant column so the rank tolerance is independent of the units.
+pub fn has_independent_variation(rows: [FeatureRow], width: u64, target: u64) -> bool {
+    let tolerance: f64 = 1e-8
+    let basis: Vec<Vec<f64>> = []
+    for index in 1..=target {
+        let column = center_column(rows, width, target, index)
+        let norm = column_norm(column)
+        if !norm.is_finite() { return false }
+        if norm == 0.0 { continue }
+        for value in mut column { value = value / norm }
+        remove_controls(mut column, basis)
+        let residual = column_norm(column)
+        if index == target { return residual > tolerance }
+        if residual <= tolerance {
+            // A small residual can explain the entire target. Reject an uncertain control rank.
+            if !is_affine_copy(rows, index) { return false }
+            continue
+        }
+        for value in mut column { value = value / residual }
+        basis.push(move column)
+    }
+    false
+}
+
+/// Fits the contrast model, or returns nothing when the states are too few.
+///
+/// Fails when the model cannot be fitted.
+pub fn fit_contrast(states: [LandmarkState], samples: [ContrastSample]) -> Option<deadlock.guides.BuildContrast>
+    fails { deadlock.data.Error } {
+    let observations = samples.len()
+    let .Some(support) = count_match_support(states, samples) else { return .None }
+    if !support.is_sufficient(observations) { return .None }
+    let rows: Vec<FeatureRow> = []
+    let matches: Vec<u64> = []
+    for sample in samples {
+        let state: LandmarkState = states[sample.state]
+        let features = covariate_features(state)
+        features.push((AGREEMENT_COLUMN, sample.shared))
+        features.push((AGREEMENT_COLUMN + 1, sample.mean))
+        features.push((CONTRAST_COLUMN, sample.difference))
+        if landmark_position(state.landmark_s) is .Some(position) && position > 0 {
+            features.push((CONTRAST_COLUMN + position, 1.0))
+        }
+        rows.push(FeatureRow { features: move features, label: state.label() })
+        matches.push(state.match_id)
+    }
+    if !has_independent_variation(rows, CONTRAST_WIDTH, CONTRAST_COLUMN) { return .None }
+    let prior = std.Vec.filled<f64>(CONTRAST_WIDTH, 0.0)
+    let penalty = std.Vec.filled<f64>(CONTRAST_WIDTH, EVALUATION_PENALTY)
+    let fit = fit_ridge_logistic(rows, prior, penalty)?
+    let coefficient = fit.coefficients[CONTRAST_COLUMN]
+    let standard_error = fit.clustered_standard_error(CONTRAST_COLUMN, rows, matches)?
+    if !coefficient.is_finite() || !standard_error.is_finite() || standard_error <= 0.0 { return .None }
+    .Some(deadlock.guides.BuildContrast { coefficient, standard_error, observations, support: .Some(support) })
+}
+
+/// Pulls the held-out coefficient of each tested build toward the mean of comparable builds.
+///
+/// Split-half tests showed that the differences between heroes are mostly noise (E17 in
+/// `docs/research-log.md`). The pull depends on the variance between builds beyond the noise:
+/// a build keeps more of its own result when that variance is large or its own error is small.
+/// Untested builds and pools with fewer than three tested builds do not change.
+///
+/// The pool contains the additional builds, or the main builds.
+pub fn shrink_evaluations(mut tests: Vec<BuildTest>, additional: bool) {
+    let tested: Vec<u64> = []
+    for index in 0..tests.len() {
+        if tests[index].key_item.is_some() == additional && tests[index].evaluation.standard_error > 0.0 { tested.push(index) }
+    }
+    if tested.len() < 3 { return }
+    let count = tested.len().to_f64()
+    let total = -0.0
+    for index in tested { total += tests[index].evaluation.agreement_coefficient }
+    let mean = total / count
+    let spread = -0.0
+    let total_variance = -0.0
+    let sums: std.BTreeMap<u64, f64> = std.BTreeMap.new()
+    for index in tested {
+        let distance = tests[index].evaluation.agreement_coefficient - mean
+        spread += distance * distance
+        let error = tests[index].evaluation.standard_error
+        total_variance += error * error
+        add_match_scores(mut sums, tests[index].influences, 1.0)
+    }
+    let noise = total_variance - sum_squares(sums) / count
+    let between = std.f64.max((spread - noise) / (count - 1.0), 0.0)
+    let weights: Vec<f64> = []
+    let weight_sum = -0.0
+    for index in tested {
+        let error = tests[index].evaluation.standard_error
+        let weight = 1.0 / std.f64.fma(error, error, between)
+        weights.push(weight)
+        weight_sum += weight
+    }
+    let pooled: f64 = 0.0
+    let squared_weights: f64 = 0.0
+    let pooled_sums: std.BTreeMap<u64, f64> = std.BTreeMap.new()
+    for order in 0..tested.len() {
+        let fraction = weights[order] / weight_sum
+        pooled += fraction * tests[tested[order]].evaluation.agreement_coefficient
+        squared_weights += fraction * fraction
+        add_match_scores(mut pooled_sums, tests[tested[order]].influences, fraction)
+    }
+    let pooled_variance = sum_squares(pooled_sums)
+    for order in 0..tested.len() {
+        let index = tested[order]
+        let coefficient = tests[index].evaluation.agreement_coefficient
+        let error = tests[index].evaluation.standard_error
+        let variance = error * error
+        let fraction = weights[order] / weight_sum
+        let pull = variance / (variance + between)
+        let covariance = -0.0
+        tests[index].influences.for_each { id, score => covariance += (pooled_sums.get_cloned(id) ?? 0.0) * score }
+        let kept = 1.0 - pull
+        let sampling = std.f64.fma(2.0 * pull * kept, covariance, std.f64.fma(kept * kept, variance, pull * pull * pooled_variance))
+        let heterogeneity = pull * pull * between * (std.f64.fma(2.0, -fraction, 1.0) + squared_weights)
+        let shrunk = std.f64.fma(coefficient - pooled, kept, pooled)
+        let shrunk_error = std.f64.sqrt(std.f64.max(sampling + heterogeneity, 0.0))
+        tests[index].evaluation.hero_estimate = .Some(deadlock.guides.HeroEstimate { agreement_coefficient: coefficient, standard_error: error })
+        tests[index].evaluation.agreement_coefficient = shrunk
+        tests[index].evaluation.standard_error = shrunk_error
+        tests[index].evaluation.confidence = deadlock.guides.Confidence.classify(shrunk, shrunk_error)
+    }
+}
+
+priv fn add_match_scores(mut total: std.BTreeMap<u64, f64>, scores: std.BTreeMap<u64, f64>, weight: f64) {
+    scores.for_each { id, score => add_influence(mut total, id, weight * score) }
+}

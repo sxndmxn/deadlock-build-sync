@@ -1,0 +1,106 @@
+namespace deadlock.steam
+
+const MAXIMUM_PROCESS_BYTES: u64 = 1_048_576
+
+/// Fails when Deadlock is running or its process state is unknown.
+pub service ProcessInspection {
+    fn require_stopped() fails { deadlock.data.Error };
+}
+
+pub layer LinuxProcesses: ProcessInspection needs { std.sys.Fs, FileMetadata } {
+    fn require_stopped() fails { deadlock.data.Error } { require_deadlock_stopped()? }
+}
+
+/// Fails when process inspection fails or Deadlock is running.
+pub fn require_deadlock_stopped() needs { std.sys.Fs, FileMetadata } fails { deadlock.data.Error } {
+    check_process_directory("/proc")?
+}
+
+priv fn is_process_name(name: str) -> bool {
+    let bytes: [u8] = name
+    for byte in bytes { if !std.text.is_ascii_digit(byte) { return false } }
+    !name.is_empty()
+}
+
+priv fn check_process_directory(root: str) needs { std.sys.Fs, FileMetadata } fails { deadlock.data.Error } {
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        problem => fail deadlock.data.io_error(problem).context("Cannot check running processes")
+    }
+    for entry in entries {
+        if is_process_name(entry.name) { check_command(root, entry.name)? }
+    }
+}
+
+/// Reads at most the size limit. Longer data is not an error.
+priv fn read_process_field(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    while bytes.len() < MAXIMUM_PROCESS_BYTES {
+        if std.sys.Fs.read_some(fd, mut bytes)? == 0 { break }
+    }
+    bytes.truncate(std.num.min(bytes.len(), MAXIMUM_PROCESS_BYTES))
+    bytes
+}
+
+priv fn check_command(root: str, process: str) needs { std.sys.Fs, FileMetadata } fails { deadlock.data.Error } {
+    let directory = std.path.join(root, process)
+    for field in ["comm", "cmdline"] {
+        let path = std.path.join(directory, field)
+        let bytes = try { read_process_field(path)? } catch {
+            problem => {
+                if can_ignore_process_error(root, process, problem.kind)? { return }
+                fail deadlock.data.Error.new("Cannot read $path. ${deadlock.data.io_error(problem).message}")
+            }
+        }
+        let end: u64 = 0
+        while end < bytes.len() && bytes.view_of()[end] != 0 { end += 1 }
+        if is_deadlock_executable(std.text.from_utf8_lossy(bytes.view_of()[..end])) {
+            fail deadlock.data.Error.new("Deadlock is running. Close Deadlock before you change the Steam cache")
+        }
+    }
+}
+
+priv fn can_ignore_process_error(root: str, process: str, kind: std.sys.IoKind) -> bool needs { std.sys.Fs, FileMetadata } fails { deadlock.data.Error } {
+    let directory = std.path.join(root, process)
+    if kind is .NotFound { return !path_exists(directory)? }
+    if !(kind is .Denied) { return false }
+    let (uid, bytes) = try {
+        (FileMetadata.owner(std.path.join(root, "self"))?, std.sys.Fs.read(std.path.join(directory, "status"))?)
+    } catch { problem => fail deadlock.data.io_error(problem) }
+    // A process can have different real, effective, saved, and file system user IDs.
+    for line in std.text.from_utf8_lossy(bytes).split("\n") {
+        if !line.starts_with("Uid:") { continue }
+        let count: u64 = 0
+        let rest = line["Uid:".len()..].clone()
+        while true {
+            let word = first_word(rest).clone()
+            if word.is_empty() { break }
+            let .Some(owner) = parse_account(word) else { return false }
+            if owner == uid { return false }
+            count += 1
+            rest = trim_start(rest)[word.len()..].clone()
+        }
+        return count == 4
+    }
+    false
+}
+
+priv fn is_game(path: str) -> bool {
+    let bytes: [u8] = path
+    let start = bytes.len()
+    while start > 0 && bytes[start - 1] != '/' && bytes[start - 1] != '\\' { start -= 1 }
+    let name = path[start..]
+    std.text.eq_ignore_ascii_case(name, "deadlock") || std.text.eq_ignore_ascii_case(name, "deadlock.exe")
+}
+
+priv fn is_deadlock_executable(text: str) -> bool {
+    let command = trim_end(text)
+    if command.starts_with("\"") {
+        let end = command.find_from("\"", 1) ?? 0
+        return end > 0 && is_game(command[1..end])
+    }
+    // Wine can store the executable and its flags in one argument.
+    let end = command.find(" -") ?? command.len()
+    is_game(command[..end]) || is_game(first_word(command))
+}

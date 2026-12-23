@@ -1,0 +1,118 @@
+/// Inventory features from ranked ownership and the pinned hero assets.
+namespace deadlock.analysis
+
+const SLOTS: [str; 3] = ["weapon", "vitality", "spirit"]
+// Each pair adds one coefficient to every hero fit.
+const MAXIMUM_PAIRS: u64 = 32
+
+pub struct HeroProgression {
+    /// The net worth thresholds and bonuses of each slot, in ascending order.
+    pub bonuses: Vec<Vec<(u64, f64)>> = []
+    pub levels: Vec<u64> = []
+    /// Each supported imbue item uses the upgrade times of its observed target.
+    pub upgrades: std.BTreeMap<u64, Vec<f64>> = std.BTreeMap.new()
+}
+
+@derive(Copy)
+priv struct PairCount {
+    first: u64
+    second: u64
+    count: u64
+}
+
+pub struct InventoryDesign {
+    priv items: u64 = 0
+    priv pairs: Vec<(u64, u64)> = []
+}
+
+pub fn InventoryDesign.from_states(states: [LandmarkState], selected: [u64], catalog: ItemCatalog) -> InventoryDesign {
+    let counts: Map<(u64, u64), u64> = Map.new()
+    for position in selected {
+        let items: [u64] = states[position].item_ids
+        for index in 0..items.len() {
+            for other in index + 1..items.len() {
+                let pair = (std.num.min(items[index], items[other]), std.num.max(items[index], items[other]))
+                counts.insert(pair, (counts.lookup(pair) ?? 0) + 1)
+            }
+        }
+    }
+    let common: Vec<PairCount> = []
+    counts.for_each { pair, count =>
+        if count >= MINIMUM_OBSERVATIONS { common.push(PairCount { first: pair.0, second: pair.1, count }) }
+    }
+    common.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) } else if a.first != b.first { a.first.cmp(b.first) } else { a.second.cmp(b.second) }
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for index in 0..std.num.min(common.len(), MAXIMUM_PAIRS) { pairs.push((common[index].first, common[index].second)) }
+    InventoryDesign { items: catalog.items.len(), pairs: move pairs }
+}
+
+pub fn InventoryDesign.width(design: InventoryDesign) -> u64 { design.items + design.pairs.len() + SLOTS.len() + 3 }
+
+pub fn InventoryDesign.add_features(design: InventoryDesign, state: LandmarkState, catalog: ItemCatalog, mut row: Vec<(u64, f64)>, offset: u64) {
+    design.visit_features(state.hero_id, state.landmark_s, state.net_worth, state.item_ids, catalog) { index, value =>
+        row.push((offset + index, value))
+    }
+}
+
+priv fn InventoryDesign.visit_features(design: InventoryDesign, hero: u64, phase: u64, worth: u64, items: [u64], catalog: ItemCatalog, add: (u64, f64) -> ()) {
+    let timing = relative_net_worth(worth, phase)
+    let progression = catalog.progression.get_view(hero)
+    let spend: [u64; 3] = [0, 0, 0]
+    let upgrades: u64 = 0
+    let expensive: f64 = 0.0
+    for id in items {
+        let .Some(column) = catalog.column(id) else { continue }
+        add(column, timing)
+        for slot in 0..SLOTS.len() {
+            if SLOTS[slot] == catalog.items[column].slot { spend[slot] += catalog.items[column].cost }
+        }
+        if catalog.items[column].tier >= EXPENSIVE_TIER { expensive += 1.0 }
+        if progression is .Some(growth) && growth.upgrades.get_view(id) is .Some(times) {
+            for index in 0..times.len() {
+                if times[index] <= phase.to_f64() { upgrades += 1 }
+            }
+        }
+    }
+    for index in 0..design.pairs.len() {
+        let (first, second) = design.pairs[index]
+        if has_id(items, first) && has_id(items, second) { add(design.items + index, 1.0) }
+    }
+    let start = design.items + design.pairs.len()
+    let .Some(growth) = progression else { return }
+    for index in 0..growth.bonuses.len() {
+        let bonus: Option<f64> = .None
+        for (threshold, value) in growth.bonuses[index] {
+            if threshold <= spend[index] { bonus = .Some(value) }
+        }
+        if bonus is .Some(value) { add(start + index, value / 100.0) }
+    }
+    let reached: u64 = 0
+    for threshold in growth.levels {
+        if threshold <= worth { reached += 1 }
+    }
+    let level = reached.to_f64() / 10.0
+    add(start + 3, upgrades.to_f64() / 4.0)
+    add(start + 4, level)
+    add(start + 5, level * expensive)
+}
+
+pub fn InventoryDesign.effects(design: InventoryDesign, move coefficients: Vec<f64>, net_worth: u64) -> InventoryEffects {
+    InventoryEffects { design: design.clone(), coefficients: move coefficients, net_worth }
+}
+
+pub struct InventoryEffects {
+    priv design: InventoryDesign = InventoryDesign {}
+    priv coefficients: Vec<f64> = []
+    pub net_worth: u64 = 0
+}
+
+pub fn InventoryEffects.score(effects: InventoryEffects, hero: u64, phase: u64, items: ItemSet, catalog: ItemCatalog) -> f64 {
+    if effects.coefficients.is_empty() { return 0.0 }
+    let score = 0.0
+    effects.design.visit_features(hero, phase, effects.net_worth, items.ids, catalog) { index, value =>
+        score += effects.coefficients[index] * value
+    }
+    score
+}

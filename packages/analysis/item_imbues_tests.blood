@@ -1,0 +1,86 @@
+namespace deadlock.analysis
+
+priv const IMBUE_ASSETS: str = r#"[
+    {"id":10,"type":"upgrade","imbue":"imbue_active"},
+    {"id":16,"type":"upgrade"},
+    {"id":17,"type":"upgrade","imbue":"imbue_active_non_ult"},
+    {"id":101,"type":"ability","ability_type":"signature","hero":1},
+    {"id":102,"type":"ability","ability_type":"signature","heroes":[1]},
+    {"id":104,"type":"ability","ability_type":"ultimate","hero":1}
+]"#
+
+/// Purchase groups: hero, item, ability, count, rank, calibration, ordinal.
+priv const IMBUE_PURCHASES: str = r#"
+    CREATE TABLE match_folds (match_id UBIGINT, fold VARCHAR);
+    CREATE TABLE purchases AS
+    SELECT hero_id::UBIGINT AS hero_id, item_id::UBIGINT AS item_id, ability::UBIGINT AS imbued_ability_id,
+        badge::UINTEGER AS average_badge, calibration, ordinal::UBIGINT AS item_purchase_ordinal, 1::UBIGINT AS match_id
+    FROM (VALUES
+        (1, 10, 101, 30, 61, false, 1), (1, 10, 102, 10, 115, false, 1), (1, 10, 102, 100, 60, false, 1),
+        (1, 10, 102, 100, 116, false, 1), (1, 10, 102, 100, 80, true, 1), (1, 10, 102, 100, 80, false, 2),
+        (1, 10, 0, 100, 80, false, 1), (1, 16, 101, 30, 80, false, 1), (1, 17, 102, 20, 80, false, 1),
+        (1, 17, 101, 10, 80, false, 1), (2, 10, 201, 25, 80, false, 1)
+    ) AS t(hero_id, item_id, ability, copies, badge, calibration, ordinal), range(copies) AS copy(i)"#
+
+priv fn read_imbue_assets(text: str) -> Vec<deadlock.data.Json> fails { deadlock.data.Error } {
+    deadlock.data.array(deadlock.data.parse_json(text)?)?.to_vec()
+}
+
+/// Returns the target that the selection attaches to an item of the build.
+priv fn attached_target(build: deadlock.guides.HeroBuild, targets: std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>, assets: [deadlock.data.Json], item_id: u64)
+    -> Option<deadlock.guides.ImbueTarget> fails { deadlock.data.Error } {
+    let selected = build.clone()
+    attach_item_imbues(mut selected, targets, assets)
+    let found = false
+    let target: Option<deadlock.guides.ImbueTarget> = .None
+    selected.for_each_item { item =>
+        if item.item_id == item_id {
+            found = true
+            target = item.imbue_target
+        }
+    }
+    if !found { fail deadlock.data.Error.new("The fixture item is missing") }
+    target
+}
+
+test "imbue targets need matching purchases and current assets" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 64, threads: 1 })?
+        defer AnalysisDatabase.close(move database)
+        database.run(IMBUE_PURCHASES)?
+        let targets = read_imbues(database, bind_parameters([("minimum_badge", .Unsigned(61)), ("maximum_badge", .Unsigned(115))]), false)?
+        let build = read_catalog_fixture()?.heroes[0].clone()
+        let assets = read_imbue_assets(IMBUE_ASSETS)?
+        let selected = build.clone()
+        for index in 0..selected.core.len() { selected.core[index].imbue_target = .None }
+        for index in 0..selected.situational.len() { selected.situational[index].imbue_target = .None }
+        attach_item_imbues(mut selected, targets, assets)
+        assert selected.to_json() == build.to_json()
+        let .Some(other_hero) = targets.get_cloned((2, 10)) else { fail deadlock.data.Error.new("The target of the second hero is missing") }
+        assert other_hero.ability_id == 201
+
+        let rejected: Vec<(u64, u64, u64)> = [(101, 19, 19), (101, 20, 40), (101, 21, 20), (0, 30, 40), (999, 30, 40)]
+        for (ability_id, matches, observations) in rejected {
+            let changed = targets.clone()
+            changed.insert((1, 10), deadlock.guides.ImbueTarget { ability_id, matches, observations })
+            assert attached_target(build, changed, assets, 10)?.is_none()
+        }
+        let without_abilities = build.clone()
+        without_abilities.ability_ids.clear()
+        assert attached_target(without_abilities, targets, assets, 10)?.is_none()
+
+        let changes: Vec<(str, str)> = [
+            ("{\"id\":101,\"type\":\"ability\",\"ability_type\":\"signature\",\"hero\":1}", "{\"id\":101,\"type\":\"ability\",\"ability_type\":\"signature\",\"hero\":2}"),
+            ("{\"id\":101,\"type\":\"ability\"", "{\"id\":101,\"type\":\"upgrade\""),
+            ("\"imbue\":\"imbue_active\"", "\"imbue\":\"unknown\""),
+            ("\"id\":101", "\"id\":999"),
+        ]
+        for (before, after) in changes {
+            assert IMBUE_ASSETS.contains(before)
+            assert attached_target(build, targets, read_imbue_assets(IMBUE_ASSETS.replace(before, after))?, 10)?.is_none()
+        }
+        let ultimate = targets.clone()
+        ultimate.insert((1, 17), deadlock.guides.ImbueTarget { ability_id: 104, matches: 30, observations: 40 })
+        assert attached_target(build, ultimate, assets, 17)?.is_none()
+    }
+}

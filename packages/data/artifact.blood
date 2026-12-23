@@ -1,0 +1,114 @@
+namespace deadlock.data
+
+const MAXIMUM_JSON_BYTES: u64 = 536_870_912
+const STATE_DIRECTORY_NAME: str = "deadlock-build-sync"
+
+priv fn is_absolute(path: str) -> bool { path.starts_with("/") }
+
+/// Reads a path from the environment. A variable that is not set gives an empty text.
+priv fn path_variable(name: str) -> str needs { std.sys.Env } fails { Error } {
+    let .Some(bytes) = std.sys.Env.var_bytes(name) else { return "" }
+    try { bytes.to_str()? } catch { _ => fail Error.new("$name must use UTF-8") }
+}
+
+pub fn home_directory() -> str needs { std.sys.Env } fails { Error } {
+    let home = path_variable("HOME")?
+    if !is_absolute(home) { fail Error.new("Cannot determine the user home directory") }
+    home
+}
+
+pub fn state_directory() -> str needs { std.sys.Env } fails { Error } {
+    let state = path_variable("XDG_STATE_HOME")?
+    if !state.is_empty() {
+        if !is_absolute(state) { fail Error.new("XDG_STATE_HOME must be an absolute path") }
+        return std.path.join(state, STATE_DIRECTORY_NAME)
+    }
+    let home = try { home_directory()? } catch { _ => fail Error.new("Cannot determine the user state directory") }
+    std.path.join(home, ".local/state/$STATE_DIRECTORY_NAME")
+}
+
+/// Reads a regular file that does not exceed the size limit.
+pub fn read_limited(path: str, maximum: u64, message: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { problem => fail io_error(problem) }
+    defer std.sys.Fs.close_quiet(move fd)
+    while bytes.len() <= maximum {
+        let count = try { std.sys.Fs.read_some(fd, mut bytes)? } catch { problem => fail io_error(problem) }
+        if count == 0 { return bytes }
+    }
+    fail Error.new(message)
+}
+
+pub fn read_json(path: str) -> Json needs { std.sys.Fs } fails { Error } {
+    let bytes = read_limited(path, MAXIMUM_JSON_BYTES, "JSON file exceeds the size limit: $path")?
+    try { parse_json(bytes)? } catch { problem => fail problem.context(path) }
+}
+
+pub fn atomic_write_json(path: str, value: Json) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let bytes = canonical_json(value)
+    bytes.push_byte('\n')
+    atomic_write(path, bytes)?
+}
+
+/// A random name part for a temporary file.
+pub fn random_suffix() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch { _ => fail Error.new("The system has no random bytes") }
+    std.text.to_hex(bytes)
+}
+
+/// Writes a new private file, synchronizes it, and compares it with the source.
+pub fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { problem => fail io_error(problem) }
+}
+
+/// Synchronizes a directory. `sync_dir_os` hides the error of a file system that cannot do this.
+pub fn synchronize_directory(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { problem => fail io_error(problem) }
+}
+
+pub fn parent_directory(path: str) -> str {
+    let parent = std.path.parent(path) ?? "."
+    if parent.is_empty() { "." } else { parent }
+}
+
+/// Replaces a file atomically after a complete synchronized write.
+pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let parent = parent_directory(path)
+    try { std.sys.Fs.make_dir_all(parent)? } catch { problem => fail io_error(problem) }
+    let temporary = std.path.join(parent, ".deadlock-artifact.${random_suffix()?}")
+    try {
+        write_new_file(temporary, bytes)?
+        let written = try { std.sys.Fs.read(temporary)? } catch { problem => fail io_error(problem) }
+        if written.view_of() != bytes { fail Error.new("Temporary artifact differs from its source") }
+        try { std.sys.Fs.rename(temporary, path)? } catch { problem => fail io_error(problem) }
+    } catch {
+        problem => {
+            std.sys.Fs.remove(temporary) ?? ()
+            fail problem
+        }
+    }
+    synchronize_directory(parent)?
+}
+
+pub fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let digest = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.with_capacity(1_048_576)
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while std.sys.Fs.read_some(fd, mut buffer)? != 0 {
+            digest.update(buffer)
+            buffer.clear()
+        }
+    } catch { problem => fail io_error(problem) }
+    digest_text(mut digest)
+}

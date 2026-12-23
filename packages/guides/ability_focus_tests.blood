@@ -1,0 +1,191 @@
+namespace deadlock.guides
+
+priv fn focus_assets() -> Vec<deadlock.data.Json> fails { deadlock.data.Error } {
+    let document = deadlock.data.parse_json("""
+        [{"id":10,"type":"upgrade","imbue":"imbue_active","properties":{"TechDamagePercent":{"value":"50"}}},
+        {"id":16,"type":"upgrade"},
+        {"id":17,"type":"upgrade","imbue":"imbue_modifier_value","properties":{"CooldownReduction":{"value":18}}},
+        {"id":101,"type":"ability","hero":1,"name":"Reference ability"},
+        {"id":102,"type":"ability","heroes":[1],"name":"Focus ability"}]
+        """)?
+    deadlock.data.array(document)?.to_vec()
+}
+
+/// The fixture with a CORE item that improves another ability than the upgrade order.
+priv fn focus_catalog() -> HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = read_fixture("imbue-catalog.json")?
+    retarget_imbue(mut catalog.heroes[0].core[0], 102)?
+    assign_build_focus(mut catalog.heroes[0], focus_assets()?)?
+    catalog
+}
+
+priv fn retarget_imbue(mut item: BuildItem, ability_id: u64) fails { deadlock.data.Error } {
+    let .Some(target) = item.imbue_target else { fail deadlock.data.Error.new("Reference target is missing") }
+    item.imbue_target = .Some(ImbueTarget { ability_id, ..target })
+}
+
+priv fn focus_id(build: HeroBuild) -> Option<u64> { if build.ability_focus is .Some(focus) { .Some(focus.ability_id) } else { .None } }
+
+/// Returns true when the ability panel holds the upgrade order of the build.
+priv fn has_ability_order(content: PresentationContent, build: HeroBuild) -> bool {
+    if build.ability_ids.is_empty() { return false }
+    if content.abilities is .Some(abilities) { abilities.ability_ids == build.ability_ids } else { false }
+}
+
+test "a focus stays the same after a second selection and a file round trip" {
+    provide { std.sys.Host } {
+        let catalog = focus_catalog()?
+        assert focus_id(catalog.heroes[0]) == .Some(102)
+        let selected = catalog.heroes[0].clone()
+        assign_build_focus(mut catalog.heroes[0], focus_assets()?)?
+        assert catalog.heroes[0] == selected
+        catalog.validate()?
+        let temporary = std.r#test.TempDir.with_prefix("guides")?
+        let path = std.path.join(temporary.path(), "hero-builds.json")
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        catalog.write(path)?
+        assert HeroBuildCatalog.read(path)? == catalog
+    }
+}
+
+test "a presentation separates the ability focus, the upgrade order, and the hero name" {
+    provide { std.sys.Host } {
+        let catalog = focus_catalog()?
+        let build = catalog.heroes[0].clone()
+        let presentation = build_hero_presentation(build, catalog, deadlock.data.sha256("focus reference"), "Player")?
+        let content = presentation.content()
+        // The title and the icon state the focus. The ability panel states the upgrade order.
+        assert content.name == "Player | Focus ability + Reference core item"
+        assert content.tag_ids[0] == 102
+        assert has_ability_order(content, build)
+        assert build.key_ability_name == .Some("Reference ability")
+        assert content.description.contains("POWER SPIKE: Reference core item at ")
+        assert content.description.contains("Play around Focus ability with Reference core item")
+        assert content.description.contains("max Reference ability first")
+        assert !content.name.contains(build.hero_name)
+    }
+}
+
+test "an unclear focus uses the ability upgrade title and icon" {
+    provide { std.sys.Host } {
+        let build = focus_catalog()?.heroes[0].clone()
+        let cases: Vec<(str, str)> = [
+            ("properties", r#"{"TechDamagePercent":{"value":50},"AmmoReloadPercent":{"value":"100"}}"#),
+            ("properties", r#"{"TechDamagePercent":{"value":50},"WeaponPowerPerStack":{"value":20}}"#),
+            ("properties", r#"{"TechDamagePercent":{"value":"0"}}"#),
+            ("properties", r#"{"TechDamagePercent":{"value":"NaN"}}"#),
+            ("properties", "{}"),
+            ("imbue", r#""unknown""#),
+        ]
+        for (field, value) in cases {
+            let assets = focus_assets()?
+            assets[0].set(field, deadlock.data.parse_json(value)?)
+            let selected = build.clone()
+            assign_build_focus(mut selected, assets)?
+            assert focus_id(selected).is_none()
+            assert selected.title == "Reference ability + Reference core item" && selected.tag_ids[0] == 101
+        }
+        let assets = focus_assets()?
+        assets[4].set("heroes", .List([.Unsigned(2)]))
+        let selected = build.clone()
+        assign_build_focus(mut selected, assets)?
+        assert focus_id(selected).is_none()
+    }
+}
+
+test "an upgrade title does not claim a focus" {
+    provide { std.sys.Host } {
+        let catalog = focus_catalog()?
+        let build = catalog.heroes[0].clone()
+        for item in mut build.core { item.imbue_target = .None }
+        assign_build_focus(mut build, focus_assets()?)?
+        assert focus_id(build).is_none()
+        let presentation = build_hero_presentation(build, catalog, deadlock.data.sha256("upgrade title"), "Player")?
+        let content = presentation.content()
+        assert content.name == "Player | Reference ability + Reference core item"
+        assert has_ability_order(content, build)
+        assert content.description.contains("POWER SPIKE: Reference core item at ")
+        assert content.description.contains("Play around Reference ability with Reference core item")
+        assert content.description.contains("max Reference ability first")
+        assert !content.name.contains(build.hero_name)
+        for has_complete_order in [false, true] {
+            let unsupported = build.clone()
+            if has_complete_order { unsupported.key_ability_name = .None } else { unsupported.ability_ids = [] }
+            assign_build_focus(mut unsupported, focus_assets()?)?
+            assert unsupported.title == "Reference core item"
+        }
+    }
+}
+
+test "the key item, the ability order, or two CORE items support a focus" {
+    provide { std.sys.Host } {
+        let build = focus_catalog()?.heroes[0].clone()
+        let assets = focus_assets()?
+        let selected = build.clone()
+        selected.key_item_id = 16
+        assign_build_focus(mut selected, assets)?
+        assert focus_id(selected).is_none()
+        selected.ability_ids = [if id == 101 { 102 } else if id == 102 { 101 } else { id } for id in build.ability_ids]
+        assign_build_focus(mut selected, assets)?
+        assert focus_id(selected) == .Some(102)
+        selected.ability_ids = build.ability_ids.clone()
+        selected.core.push(selected.situational.remove(0)?)
+        assign_build_focus(mut selected, assets)?
+        assert focus_id(selected) == .Some(102)
+        retarget_imbue(mut selected.core[2], 101)?
+        assign_build_focus(mut selected, assets)?
+        assert focus_id(selected).is_none()
+    }
+}
+
+test "a build name has at most 50 characters" {
+    provide { std.sys.Host } {
+        let catalog = focus_catalog()?
+        let assets = focus_assets()?
+        assets[4].set("name", .Text("Ability"))
+        for (length, uses_ability) in [(40u64, true), (41u64, false)] {
+            let build = catalog.heroes[0].clone()
+            build.core[0].name = std.text.repeat("é", length)
+            assign_build_focus(mut build, assets)?
+            let presentation = build_hero_presentation(build, catalog, deadlock.data.sha256("title reference"), "Player")?
+            let name = presentation.content().name.clone()
+            assert name.char_count() <= 50
+            assert name.contains("Ability +") == uses_ability
+        }
+        // A long persona drops out of the name. The build name stands alone within the limit.
+        let build = catalog.heroes[0].clone()
+        let presentation = build_hero_presentation(build, catalog, deadlock.data.sha256("title reference"), std.text.repeat("P", 45))?
+        let name = presentation.content().name.clone()
+        assert name.char_count() <= 50 && !name.contains("|") && name == build.title
+    }
+}
+
+test "a catalog refuses an unsupported focus and the schema without a focus" {
+    provide { std.sys.Host } {
+        let catalog = focus_catalog()?
+        let cases: Vec<Vec<u64>> = [[], [10, 10], [16], [17], [999]]
+        for ids in cases {
+            let invalid = catalog.clone()
+            let .Some(focus) = invalid.heroes[0].ability_focus else { fail deadlock.data.Error.new("Reference focus is missing") }
+            invalid.heroes[0].ability_focus = .Some(AbilityFocus { ability_id: focus.ability_id, name: focus.name.clone(), supporting_item_ids: ids.clone() })
+            assert (try invalid.validate()).is_err()
+        }
+        let old = catalog.clone()
+        old.schema_version = 4
+        assert (try old.validate()).is_err()
+    }
+}
+
+priv fn order_row(order: str, matches: u64) -> deadlock.data.Json fails { deadlock.data.Error } {
+    deadlock.data.parse_json("{\"abilities\":[$order],\"wins\":0,\"losses\":$matches,\"matches\":$matches}")?
+}
+
+test "only complete orders count for the most supported order" {
+    let prefix = "1,1,1,1,2,2,2,2"
+    let first = "1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4"
+    let second = "2,2,2,2,1,1,1,1,3,3,3,3,4,4,4,4"
+    let rows: Vec<deadlock.data.Json> = [order_row(prefix, 100)?, order_row(first, 6)?, order_row(second, 4)?, order_row(second, 5)?]
+    let .Some(path) = select_ability_path(rows)? else { fail deadlock.data.Error.new("Missing complete ability order") }
+    assert path.ability_ids == [2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 3, 3, 4, 4, 4, 4]
+    assert path.matches == 9
+}

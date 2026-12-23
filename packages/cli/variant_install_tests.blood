@@ -1,0 +1,242 @@
+namespace deadlock.cli
+
+/// The reference catalog with two additional builds of the same hero.
+priv fn variant_catalog() -> deadlock.guides.HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = current_reference_catalog()?
+    let second = catalog.heroes[0].clone()
+    second.variant_id = .Some("ability-102")
+    second.title = "Second ability build"
+    // The key item of the main build becomes a situational item of the second build.
+    let key: u64 = if second.core[0].item_id == second.key_item_id { 0 } else { 1 }
+    let core = second.core[key].clone()
+    second.core[key] = std.mem.replace(mut second.situational[0], move core)
+    second.key_item_id = second.core[key].item_id
+    second.tag_ids[1] = second.key_item_id
+    set_purchase_targets(mut second)
+    let third = catalog.heroes[0].clone()
+    third.variant_id = .Some("early-item-16")
+    third.title = "Early item build"
+    catalog.heroes.push(move second)
+    catalog.heroes.push(move third)
+    catalog.validate()?
+    catalog
+}
+
+test "the artifacts have the counter panels and their evidence" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("variants")?
+        defer root.close_quiet()
+        let catalog = current_reference_catalog()?
+        let weapon = catalog.heroes[0].situational[0].clone()
+        let anti_heal = weapon.clone()
+        anti_heal.item_id = 18
+        anti_heal.name = "Reference anti-heal"
+        catalog.heroes[0].counters = [
+            deadlock.guides.CounterPanel { target: .Weapon, items: [move weapon] },
+            deadlock.guides.CounterPanel { target: .Sustain, items: [move anti_heal] },
+        ]
+        catalog.counter_evidence = [
+            deadlock.guides.CounterEvidence { target: .Weapon, phases: [
+                deadlock.guides.CounterPhase { phase_s: 1200, coefficient: 0.036, standard_error: 0.008, observations: 1000 },
+                deadlock.guides.CounterPhase { phase_s: 1800, coefficient: 0.052, standard_error: 0.009, observations: 800 },
+            ] },
+            deadlock.guides.CounterEvidence { target: .Sustain, phases: [
+                deadlock.guides.CounterPhase { phase_s: 1800, coefficient: 0.041, standard_error: 0.012, observations: 800 },
+            ] },
+        ]
+        let directory = std.path.join(root.path(), "artifacts")
+        write_build_artifacts(directory, catalog)?
+        let markdown = std.sys.Fs.read_text(std.path.join(directory, "builds/reference-hero.md"))?
+        for text in ["## VS WEAPON", "Counter test at 30 min: +0.052", "## VS SUSTAIN", "Counter test at 30 min: +0.041", "Reference anti-heal"] {
+            assert markdown.contains(text)
+        }
+        let presentation = deadlock.guides.build_hero_presentation(catalog.heroes[0], catalog, "snapshot", "Reference")?
+        assert !deadlock.steam.encode_hero_build(presentation, 1, 7, 1)?.is_empty()
+    }
+}
+
+test "the artifacts have each variant of a hero" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("variants")?
+        defer root.close_quiet()
+        let catalog = variant_catalog()?
+        let directory = std.path.join(root.path(), "artifacts")
+        write_build_artifacts(directory, catalog)?
+        assert deadlock.guides.HeroBuildCatalog.read(std.path.join(directory, CATALOG_FILE))? == catalog
+        let markdown = std.sys.Fs.read_text(std.path.join(directory, "builds/reference-hero.md"))?
+        assert markdown.contains("52.5% (21/40) | 40.0% (40/100)")
+        let titles = [line[2..].clone() for line in markdown.split("\n") if line.starts_with("# ")]
+        assert titles == ["BEST Reference build", "Second ability build", "Early item build"]
+    }
+}
+
+priv fn visible_name(catalog: deadlock.guides.HeroBuildCatalog, index: u64) -> str fails { deadlock.data.Error } {
+    deadlock.guides.build_hero_presentation(catalog.heroes[index], catalog, "snapshot", "Reference")?.content().name.clone()
+}
+
+test "each title shows the observed CORE win rate" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        let wins: [u64; 3] = [55, 72, 0]
+        for index in 0..3 {
+            catalog.heroes[index].evaluation.observations = 200
+            catalog.heroes[index].evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins: wins[index], matches: 99 })
+        }
+        catalog.validate()?
+        assert deadlock.guides.HeroBuildCatalog.from_json(catalog.to_json())? == catalog
+        assert visible_name(catalog, 0)? == "Reference | ★ 55.6% WR Reference build"
+        assert visible_name(catalog, 1)? == "Reference | 72.7% WR Second ability build"
+        assert visible_name(catalog, 2)? == "Reference | 0.0% WR Early item build"
+        let presentation = deadlock.guides.build_hero_presentation(catalog.heroes[0], catalog, "snapshot", "Reference")?
+        assert presentation.content().description.contains("55.6% WR (55/99 test matches won)")
+        assert deadlock.guides.render_build_markdown(catalog.heroes[1], catalog)?.contains("72.7% WR (72/99 test matches won)")
+        let main_text = deadlock.guides.render_build_markdown(catalog.heroes[0], catalog)?
+        assert main_text.contains("No additional build of this hero tested better") && !main_text.contains("BEST")
+        catalog.heroes.truncate(1)
+        catalog.heroes[0].title = std.text.repeat("長", 50)
+        assert visible_name(catalog, 0)? == "Reference | ★ 55.6% WR Reference core item"
+        catalog.heroes[0].evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins: 0, matches: 0 })
+        assert visible_name(catalog, 0)? == "Reference | ★ WR N/A Reference core item"
+        assert deadlock.guides.render_build_markdown(catalog.heroes[0], catalog)?.contains("Win rate unavailable")
+    }
+}
+
+test "impossible CORE records are invalid" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        let cases: Vec<(u64, u64, u64)> = [(3, 2, 50), (1, 0, 50), (1, 101, 200), (1, 2, 1)]
+        for (wins, matches, observations) in cases {
+            catalog.heroes[0].evaluation.observations = observations
+            catalog.heroes[0].evaluation.core_record = .Some(deadlock.guides.CoreRecord { wins, matches })
+            let result = try catalog.validate()
+            assert result is .Err(problem) && problem.message.contains("inconsistent CORE wins or matches")
+        }
+    }
+}
+
+priv fn reference_snapshot() -> deadlock.steam.BuildSnapshot {
+    deadlock.steam.BuildSnapshot {
+        snapshot_id: deadlock.data.sha256("reference snapshot"),
+        document: deadlock.data.Json.object([("method", .Text("reference"))]),
+    }
+}
+
+/// A cache with one build of another tool in three sections, and one managed build of hero 2.
+priv fn reference_cache() -> Vec<u8> fails { deadlock.data.Error } {
+    let user_build = wrapped_reference_build(1, 17)?
+    let marker = std.bytes.of_str(deadlock.guides.MANAGED_MARKER)
+    for start in 0..user_build.len() - marker.len() {
+        if user_build.view_of()[start..start + marker.len()] != marker.view_of() { continue }
+        for at in start..start + marker.len() { user_build[at] = ' ' }
+        break
+    }
+    let user_value = deadlock.steam.Kv3Value.new(.Blob(move user_build))
+    let unrelated = deadlock.steam.Kv3Value.new(.Blob(wrapped_reference_build(2, 18)?))
+    deadlock.steam.encode_kv3(deadlock.steam.Kv3Document.generic(deadlock.steam.Kv3Value.new(.Object([
+        ("Favorites", deadlock.steam.Kv3Value.new(.Array([user_value.clone()]))),
+        ("SavedLastUsed", deadlock.steam.Kv3Value.new(.Array([user_value.clone()]))),
+        ("LastUsedBuilds", deadlock.steam.Kv3Value.new(.Unsigned(1000))),
+        ("Unpublished", deadlock.steam.Kv3Value.new(.Array([user_value.clone(), move unrelated]))),
+    ]))))?
+}
+
+priv fn wrapped_reference_build(hero_id: u64, build_id: u64) -> Vec<u8> fails { deadlock.data.Error } {
+    let categories: Vec<deadlock.guides.PresentationCategory> = []
+    for name in ["MAIN CORE", "TIER 1", "TIER 2", "TIER 3", "TIER 4"] {
+        let items: Vec<deadlock.guides.PresentationItem> = []
+        if categories.is_empty() {
+            items.push(deadlock.guides.PresentationItem {
+                item_id: 1, name: "Reference item", annotation: "", required_flex_slots: .None, sell_priority: .None, imbue_target_ability_id: .None,
+            })
+        }
+        categories.push(deadlock.guides.PresentationCategory {
+            name: name.clone(), description: "", width: 100.0, height: 100.0, optional: !categories.is_empty(), items: move items,
+        })
+    }
+    let trailer = deadlock.guides.ManagedTrailer {
+        path_id: "reference", patch_title: "Reference patch", snapshot_id: reference_snapshot().snapshot_id.clone(),
+    }
+    let presentation = deadlock.guides.BuildPresentation.new(deadlock.guides.PresentationContent {
+        hero_id, name: "Reference build", tag_ids: [1, 2, 3], categories: move categories, description: trailer.render(), abilities: .None,
+    })?
+    deadlock.steam.wrap_hero_build(deadlock.steam.encode_hero_build(presentation, build_id, 7, 1)?)?
+}
+
+priv fn prepare_variants(original: deadlock.steam.SteamCache, catalog: deadlock.guides.HeroBuildCatalog) -> deadlock.steam.CacheUpdate
+    needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    catalog.validate()?
+    let snapshot = reference_snapshot()
+    let builds: Vec<deadlock.steam.ManagedBuild> = []
+    for build in catalog.heroes { builds.push(create_managed_build(build, catalog, snapshot, "Reference")?) }
+    let heroes: std.BTreeSet<u64> = std.BTreeSet.new()
+    heroes.insert(1)
+    deadlock.steam.prepare_cache_update(original, deadlock.steam.CacheUpdateRequest {
+        builds: move builds, account_id: 7, timestamp: 1, snapshot: move snapshot, expected_hero_ids: move heroes,
+    })?
+}
+
+priv fn build_key(path_id: str) -> deadlock.steam.BuildKey { deadlock.steam.BuildKey { hero_id: 1, path_id: path_id.clone() } }
+
+/// Returns whether the managed builds of the cache are exactly the variants with the paths.
+priv fn matches_variants(cache: deadlock.steam.SteamCache, catalog: deadlock.guides.HeroBuildCatalog, omitted: str) -> bool fails { deadlock.data.Error } {
+    let expected: std.BTreeMap<deadlock.steam.BuildKey, deadlock.guides.BuildPresentation> = std.BTreeMap.new()
+    for build in catalog.heroes {
+        if build.path_id() == omitted { continue }
+        expected.insert(build_key(build.path_id()), deadlock.guides.build_hero_presentation(build, catalog, reference_snapshot().snapshot_id, "Reference")?)
+    }
+    deadlock.steam.compare_managed_builds(cache, 7, expected)?.is_current
+}
+
+test "an installation from artifacts keeps the build IDs of the variants" {
+    provide { std.sys.Host, std.os.Libc, deadlock.steam.SystemFileMetadata, StoppedProcesses } {
+        let root = std.test.TempDir.with_prefix("variants")?
+        defer root.close_quiet()
+        let location = deadlock.steam.CacheLocation {
+            account_id: 7, cache_path: std.path.join(root.path(), "cache.kv3"), app_directory: std.path.join(root.path(), "app"),
+        }
+        std.sys.Fs.write(location.cache_path, reference_cache()?)?
+        let original = deadlock.steam.read_cache(location.cache_path)?
+        let directory = std.path.join(root.path(), "artifacts")
+        let state = std.path.join(root.path(), "state")
+        let catalog = variant_catalog()?
+        write_build_artifacts(directory, catalog)?
+        let first = deadlock.guides.HeroBuildCatalog.read(std.path.join(directory, CATALOG_FILE))?
+        let update = prepare_variants(original, first)?
+        assert update.created() == 3
+        let paths: Vec<str> = ["1-main", "1-ability-102", "1-early-item-16"]
+        let identifiers = [update.build_ids().get_cloned(build_key(path)) ?? 0 for path in paths]
+        assert update.build_ids().len() == 3 && !identifiers.contains(0)
+        assert identifiers[0] != identifiers[1] && identifiers[0] != identifiers[2] && identifiers[1] != identifiers[2]
+        let result = deadlock.steam.install_cache_update(location, update, state)?
+        let .Some(backup) = result.backup_directory else { fail deadlock.data.Error.new("Variant installation has no backup") }
+        assert std.sys.Fs.read(std.path.join(backup, "cached_hero_builds.kv3"))?.view_of() == original.bytes()
+        let installed = deadlock.steam.read_cache(location.cache_path)?
+        assert matches_variants(installed, catalog, "")?
+        assert !matches_variants(installed, catalog, "1-ability-102")?
+
+        write_build_artifacts(directory, catalog)?
+        let second = deadlock.guides.HeroBuildCatalog.read(std.path.join(directory, CATALOG_FILE))?
+        assert second == first
+        let repeated = deadlock.steam.install_cache_update(location, prepare_variants(installed, second)?, state)?
+        assert !repeated.changed && repeated.backup_directory.is_none()
+        assert deadlock.steam.read_cache(location.cache_path)?.bytes() == installed.bytes()
+
+        // A new title or catalog order keeps the build IDs.
+        let renamed = catalog.clone()
+        renamed.heroes.reverse()
+        renamed.heroes[0].title = "Changed title"
+        let changed = prepare_variants(installed, renamed)?
+        assert [changed.build_ids().get_cloned(build_key(path)) ?? 0 for path in paths] == identifiers
+        assert changed.build_ids().len() == 3 && changed.created() == 0 && changed.updated() == 1
+
+        // The removal of one variant does not change the other variants.
+        let remaining = catalog.clone()
+        let _ = remaining.heroes.remove(1)?
+        let reduced = prepare_variants(installed, remaining)?
+        assert reduced.removed() == 1 && reduced.created() == 0 && reduced.updated() == 0
+        assert reduced.build_ids().len() == 2
+        assert reduced.build_ids().get_cloned(build_key(paths[0])) == .Some(identifiers[0])
+        assert reduced.build_ids().get_cloned(build_key(paths[2])) == .Some(identifiers[2])
+        assert matches_variants(reduced.replacement(), remaining, "")?
+    }
+}

@@ -1,0 +1,55 @@
+namespace deadlock.research
+
+priv fn create_test_state(id: u64) -> deadlock.analysis.LandmarkState {
+    deadlock.analysis.LandmarkState {
+        match_id: id,
+        player_slot: 0,
+        hero_id: 1,
+        team_id: 0,
+        fold: "test",
+        landmark_s: 1800,
+        won: id % 100 < if id < 100 { 60 } else { 40 },
+        average_badge: 80,
+        net_worth: 36_000,
+        owned_cost: 36_000,
+        team_lead: 0.0,
+        item_ids: [],
+        enemy_inventory: 0,
+        enemy_spirit_share: 0.0,
+    }
+}
+
+test "equivalent scoring rules fail before the run loads" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
+        let paths = deadlock.analysis.RunPaths { run: "", raw: "", cache: "" }
+        let first = deadlock.analysis.ItemScoring.parse("1")?
+        let second = deadlock.analysis.ItemScoring.parse("1.0:0")?
+        let message = try {
+            compare_scoring_pair(paths, deadlock.analysis.ExtractionResources {}, first, second)?
+            ""
+        } catch { problem => problem.message }
+        assert message.contains("different scoring rules")
+    }
+}
+
+test "the alternative needs variation beyond the base and the controls" {
+    let states: Vec<deadlock.analysis.LandmarkState> = []
+    let identical: Vec<AgreementSample> = []
+    let dependent: Vec<AgreementSample> = []
+    let independent: Vec<AgreementSample> = []
+    for id in 0..200 {
+        let state = create_test_state(id)
+        state.hero_id = 1 + id % 2
+        state.team_lead = (if id % 4 < 2 { 1.0 } else { 0.0 }) / 600_001.0
+        let base = if id < 100 { 1.0 } else { 0.0 }
+        let by_hero = std.f64.fma(0.5, base, 0.25 * if state.hero_id == 2 { 1.0 } else { 0.0 })
+        identical.push(AgreementSample { state: id, base, alternative: base })
+        dependent.push(AgreementSample { state: id, base, alternative: std.f64.fma(state.team_lead, 100_000.0, by_hero) })
+        independent.push(AgreementSample { state: id, base, alternative: if id % 8 < 4 { 1.0 } else { 0.0 } })
+        states.push(move state)
+    }
+    assert (try fit_agreement_pair(states, identical, 2)).is_err()
+    assert (try fit_agreement_pair(states, dependent, 2)).is_err()
+    assert (try fit_agreement_pair(states, independent[..199], 2)).is_err()
+    assert fit_agreement_pair(states, independent, 2)?.observations == 200
+}

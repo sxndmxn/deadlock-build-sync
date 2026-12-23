@@ -14,11 +14,6 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  CARGO_BUILD_JOBS: 4
-  CARGO_INCREMENTAL: 0
-  CARGO_TERM_COLOR: always
-
 jobs:
   vision:
     runs-on: ubuntu-latest
@@ -39,34 +34,35 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain
+      - name: Install the libcurl headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libcurl4-openssl-dev
 
       - name: Cache verification tools
         id: tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin/cargo-deny
-            ~/.cargo/bin/arch-lint
+            ~/.blood
             ~/.cargo/bin/jaq
-            ~/.cargo/bin/rg
-          key: cli-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml', 'rust-toolchain.toml', 'scripts/check_repository.sh') }}
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'scripts/check_repository.sh') }}
 
-      - name: Cache build dependencies and compiled targets
+      - name: Cache the DuckDB static libraries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-          restore-keys: |
-            target-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            packages/duckdb/native/lib
+            packages/duckdb/native/include
+          key: duckdb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build_duckdb.sh') }}
 
       - name: Install verification tools
         if: steps.tools.outputs.cache-hit != 'true'
         run: bash scripts/check_repository.sh --install-tools
+
+      - name: Add the tools to the search path
+        run: |
+          printf '%s\n' "$HOME/.blood/bin" "$HOME/.cargo/bin" >>"$GITHUB_PATH"
 
       - name: Install the SQL tool runner
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0

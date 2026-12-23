@@ -1,0 +1,31 @@
+namespace deadlock.analysis
+
+test "states include calibration inventories and share them within a team" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 128, threads: 1 })?
+        defer AnalysisDatabase.close(move db)
+        let empty = bind_parameters([])
+        db.execute(r##"CREATE TABLE player_matches AS SELECT 10 AS match_id, i AS player_slot,
+        (i//6)::INTEGER AS team_id,i+1 AS hero_id,i=11 AS calibration,i<6 AS won,
+        80 AS average_badge,2000 AS duration_s FROM range(12) AS t(i);
+        CREATE TABLE match_folds AS SELECT m AS match_id,'development' AS fold FROM (VALUES (10),(1)) AS t(m);
+        CREATE TABLE player_snapshots AS SELECT 10 AS match_id,i AS player_slot,900 AS stat_time,10000 AS net_worth FROM range(12) AS t(i);
+        CREATE TABLE team_snapshots AS SELECT 10 AS match_id,i AS team_id,900 AS stat_time,60000 AS team_net_worth FROM range(2) AS t(i);
+        CREATE TABLE item_assets AS SELECT 42 AS item_id,'spirit' AS slot,3000 AS cost;
+        CREATE TABLE purchases AS SELECT m AS match_id,s AS player_slot,s+1 AS hero_id,s=11 AS calibration,1 AS item_purchase_ordinal,42 AS item_id,
+        80 AS average_badge, 0 AS imbued_ability_id, n AS own_net_worth_at_buy, 500 AS buy_time,0 AS sold_time
+        FROM (VALUES (10,11,9000),(10,0,5000),(1,0,15000)) AS t(m,s,n)"##, empty)?
+        let parameters = bind_parameters([("minimum_badge", .Unsigned(60)), ("maximum_badge", .Unsigned(110)), ("landmark_seconds", .Text("[900]"))])
+        let table = load_landmark_states(db, parameters)?
+        assert table.rows.len() == 11
+        assert table.inventories[table.rows[0].enemy_inventory] == [42]
+        assert table.rows[0].enemy_inventory == table.rows[1].enemy_inventory
+        assert table.rows[0].owned_cost == 3000
+        db.execute("INSERT INTO item_assets VALUES (43, 'weapon', 2000)", empty)?
+        db.execute("INSERT INTO purchases SELECT 1, i, i+1, false, 1, item, 80, 0, 5000, 500, 0 FROM range(6,11) AS player(i) CROSS JOIN range(42,44) AS asset(item)", empty)?
+        // The sixth hero has no development purchases.
+        assert std.f64.abs(load_landmark_states(db, parameters)?.rows[0].enemy_spirit_share - 0.60) < 1e-10
+        db.execute("INSERT INTO purchases VALUES (1, 11, 12, false, 1, 43, 80, 0, 5000, 500, 0)", empty)?
+        assert std.f64.abs(load_landmark_states(db, parameters)?.rows[0].enemy_spirit_share - 0.50) < 1e-10
+    }
+}

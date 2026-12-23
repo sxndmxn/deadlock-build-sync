@@ -1,0 +1,17 @@
+/// Match snapshot times and their uses in build analysis.
+namespace deadlock.analysis
+
+/// Assembly uses one snapshot in each build phase.
+pub const PHASES: [u64; 3] = [540, 1200, 1800]
+/// Counter and variant selection use the two later phases.
+pub const LATE_PHASES: [u64; 2] = [1200, 1800]
+/// Evaluation also uses the snapshots between assembly phases.
+pub const EVALUATION_LANDMARKS: [u64; 5] = [540, 900, 1200, 1500, 1800]
+
+/// Returns the position of a landmark in the evaluation landmarks.
+pub fn landmark_position(landmark_s: u64) -> Option<u64> {
+    for index in 0..EVALUATION_LANDMARKS.len() {
+        if EVALUATION_LANDMARKS[index] == landmark_s { return .Some(index) }
+    }
+    .None
+}

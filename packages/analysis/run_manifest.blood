@@ -1,0 +1,229 @@
+/// The manifest of an analysis run: the cohort, the captured sources, and the extraction counts.
+namespace deadlock.analysis
+
+pub const MANIFEST_SCHEMA_VERSION: u64 = 3
+
+/// `manifest.json` in the run directory.
+pub struct RunManifest {
+    pub schema_version: u64
+    pub run_id: str
+    pub api_origin: str
+    pub database_sha256: Option<str>
+    pub api_sha256: std.BTreeMap<str, str>
+    pub method: str
+    pub rules: Option<deadlock.guides.BuildRules>
+    pub completed: bool
+    pub ability_start: i64
+    pub development_end: Option<i64>
+    pub cohort: CohortRecord
+    pub sources: SourceRecord
+    /// The extraction counts. A run without them did not complete its extraction.
+    pub extraction: Option<ExtractionRecord>
+    /// The fingerprint of the extraction SQL. Runs before this field have none.
+    pub extraction_sql_sha256: Option<str>
+}
+
+/// The API sources that a run captured in its `raw` directory.
+pub struct SourceRecord {
+    pub client_version: u64
+    pub active_heroes: u64
+    pub shop_items: u64
+    /// The fingerprint of each source file, by file name.
+    pub source_sha256: std.BTreeMap<str, str>
+}
+
+/// The row counts of the extracted tables.
+@derive(Copy)
+pub struct ExtractionRecord {
+    pub player_matches: u64
+    pub match_folds: u64
+    pub purchases: u64
+    pub heroes: u64
+    pub source_snapshot_version: u64
+}
+
+priv fn invalid_run() -> deadlock.data.Error { deadlock.data.Error.new("Cannot verify this analysis run. Use a new --run-id") }
+
+priv fn text_map_json(values: std.BTreeMap<str, str>) -> deadlock.data.Json {
+    let members: Vec<(str, deadlock.data.Json)> = []
+    values.for_each { name, value => members.push((name.clone(), deadlock.data.Json.text(value))) }
+    deadlock.data.Json.object(move members)
+}
+
+priv fn read_text_map(value: deadlock.data.Json, name: str) -> std.BTreeMap<str, str> fails { deadlock.data.Error } {
+    let result: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for member in deadlock.data.object(deadlock.data.field(value, name)?)? {
+        let .Some(text) = member.value.as_text() else { fail deadlock.data.Error.new("Invalid text for ${member.key}") }
+        result.insert(member.key.clone(), text.to_owned())
+    }
+    result
+}
+
+/// Returns the member when it exists and is not null.
+priv fn optional_member(value: deadlock.data.Json, name: str) -> Option<view deadlock.data.Json> {
+    let .Some(member) = value.get(name) else { return .None }
+    if member.is_null() { .None } else { .Some(member) }
+}
+
+priv fn SourceRecord.to_json(record: SourceRecord) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("client_version", .Unsigned(record.client_version)),
+        ("active_heroes", .Unsigned(record.active_heroes)),
+        ("shop_items", .Unsigned(record.shop_items)),
+        ("source_sha256", text_map_json(record.source_sha256)),
+    ])
+}
+
+priv fn SourceRecord.from_json(value: deadlock.data.Json) -> SourceRecord fails { deadlock.data.Error } {
+    SourceRecord {
+        client_version: deadlock.data.integer(value, "client_version")?,
+        active_heroes: deadlock.data.integer(value, "active_heroes")?,
+        shop_items: deadlock.data.integer(value, "shop_items")?,
+        source_sha256: read_text_map(value, "source_sha256")?,
+    }
+}
+
+priv fn ExtractionRecord.to_json(record: ExtractionRecord) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("player_matches", .Unsigned(record.player_matches)),
+        ("match_folds", .Unsigned(record.match_folds)),
+        ("purchases", .Unsigned(record.purchases)),
+        ("heroes", .Unsigned(record.heroes)),
+        ("source_snapshot_version", .Unsigned(record.source_snapshot_version)),
+    ])
+}
+
+priv fn ExtractionRecord.from_json(value: deadlock.data.Json) -> ExtractionRecord fails { deadlock.data.Error } {
+    ExtractionRecord {
+        player_matches: deadlock.data.integer(value, "player_matches")?,
+        match_folds: deadlock.data.integer(value, "match_folds")?,
+        purchases: deadlock.data.integer(value, "purchases")?,
+        heroes: deadlock.data.integer(value, "heroes")?,
+        source_snapshot_version: deadlock.data.integer(value, "source_snapshot_version")?,
+    }
+}
+
+priv fn optional_text_json(value: Option<str>) -> deadlock.data.Json {
+    if value is .Some(text) { deadlock.data.Json.text(text) } else { .Null }
+}
+
+priv fn optional_text(value: deadlock.data.Json, name: str) -> Option<str> fails { deadlock.data.Error } {
+    if optional_member(value, name).is_none() { return .None }
+    .Some(deadlock.data.text(value, name)?.to_owned())
+}
+
+priv fn RunManifest.to_json(manifest: RunManifest) -> deadlock.data.Json {
+    let value = deadlock.data.Json.object([
+        ("schema_version", .Unsigned(manifest.schema_version)),
+        ("run_id", deadlock.data.Json.text(manifest.run_id)),
+        ("api_origin", deadlock.data.Json.text(manifest.api_origin)),
+        ("database_sha256", optional_text_json(manifest.database_sha256)),
+        ("api_sha256", text_map_json(manifest.api_sha256)),
+        ("method", deadlock.data.Json.text(manifest.method)),
+        ("rules", if manifest.rules is .Some(rules) { rules.to_json() } else { .Null }),
+        ("completed", .Bool(manifest.completed)),
+        ("ability_start", deadlock.data.Json.integer(manifest.ability_start)),
+        ("development_end", if manifest.development_end is .Some(end) { deadlock.data.Json.integer(end) } else { .Null }),
+        ("cohort", manifest.cohort.to_json()),
+        ("sources", manifest.sources.to_json()),
+    ])
+    if manifest.extraction is .Some(extraction) { value.set("extraction", extraction.to_json()) }
+    if manifest.extraction_sql_sha256 is .Some(hash) { value.set("extraction_sql_sha256", deadlock.data.Json.text(hash)) }
+    value
+}
+
+priv fn RunManifest.from_json(value: deadlock.data.Json) -> RunManifest fails { deadlock.data.Error } {
+    RunManifest {
+        schema_version: deadlock.data.integer(value, "schema_version")?,
+        run_id: deadlock.data.text(value, "run_id")?.to_owned(),
+        api_origin: deadlock.data.text(value, "api_origin")?.to_owned(),
+        database_sha256: optional_text(value, "database_sha256")?,
+        api_sha256: read_text_map(value, "api_sha256")?,
+        method: deadlock.data.text(value, "method")?.to_owned(),
+        rules: if optional_member(value, "rules") is .Some(rules) { .Some(deadlock.guides.BuildRules.from_json(rules)?) } else { .None },
+        completed: deadlock.data.boolean(value, "completed")?,
+        ability_start: deadlock.data.signed_integer(value, "ability_start")?,
+        development_end: if optional_member(value, "development_end").is_some() {
+            .Some(deadlock.data.signed_integer(value, "development_end")?)
+        } else { .None },
+        cohort: CohortRecord.from_json(deadlock.data.field(value, "cohort")?)?,
+        sources: SourceRecord.from_json(deadlock.data.field(value, "sources")?)?,
+        extraction: if optional_member(value, "extraction") is .Some(extraction) { .Some(ExtractionRecord.from_json(extraction)?) } else { .None },
+        extraction_sql_sha256: optional_text(value, "extraction_sql_sha256")?,
+    }
+}
+
+/// Reads and verifies the manifest of a run with a complete extraction.
+///
+/// Fails when the manifest is missing or malformed, or when a file of the run changed.
+pub fn RunManifest.read(paths: RunPaths) -> RunManifest needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let document = deadlock.data.read_json(paths.manifest())?
+    let .Some(binding) = member_text(document, "input_sha256") else { fail invalid_run() }
+    document.remove("input_sha256")
+    if binding != deadlock.data.fingerprint(document) { fail invalid_run() }
+    let manifest = try { RunManifest.from_json(document)? } catch { _ => fail invalid_run() }
+    let expected_sql = extraction_sql_sha256()
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION
+        || run_name(paths) != manifest.run_id
+        || (manifest.extraction_sql_sha256 ?? "") != expected_sql
+        || manifest.method != deadlock.guides.HERO_BUILD_METHOD
+        || manifest.extraction.is_none() {
+        fail invalid_run()
+    }
+    let has_log = try { std.sys.Fs.exists("${paths.database()}.wal")? } catch { problem => fail deadlock.data.io_error(problem) }
+    if has_log { fail invalid_run() }
+    if (manifest.database_sha256 ?? "") != deadlock.data.file_sha256(paths.database())? { fail invalid_run() }
+    validate_source_fingerprints(paths, manifest.sources)?
+    manifest.verify_api(paths)?
+    manifest
+}
+
+/// Returns the name of the run directory.
+pub fn run_name(paths: RunPaths) -> str { std.path.file_name(paths.run) ?? "" }
+
+priv fn RunManifest.verify_api(manifest: RunManifest, paths: RunPaths) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    for name in [API_INPUTS_FILE, DEVELOPMENT_INPUTS_FILE] {
+        let path = paths.raw_file(name)
+        let valid = if manifest.api_sha256.get_cloned(name) is .Some(hash) {
+            is_regular_file(path) && hash == deadlock.data.file_sha256(path)?
+        } else {
+            let exists = try { std.sys.Fs.exists(path)? } catch { problem => fail deadlock.data.io_error(problem) }
+            !manifest.completed && !exists
+        }
+        if !valid { fail deadlock.data.Error.new("Cannot verify $name. Use a new --run-id") }
+    }
+    if (!manifest.api_sha256.is_empty() && manifest.rules.is_none())
+        || (manifest.api_sha256.contains(DEVELOPMENT_INPUTS_FILE) && manifest.development_end.is_none())
+        || manifest.ability_start < deadlock.data.parse_timestamp(manifest.cohort.since)?
+        || manifest.ability_start > deadlock.data.parse_timestamp(manifest.cohort.as_of)? {
+        fail deadlock.data.Error.new("Incomplete request identity. Use a new --run-id")
+    }
+}
+
+/// Records the request settings. Fails when a resumed run used other settings.
+pub fn RunManifest.bind_requests(mut manifest: RunManifest, origin: str, rules: deadlock.guides.BuildRules, since: i64) fails { deadlock.data.Error } {
+    let same_rules = if manifest.rules is .Some(saved) { saved == rules } else { true }
+    if manifest.api_origin != origin || !same_rules || manifest.ability_start != since {
+        fail deadlock.data.Error.new("Request settings changed. Use a new --run-id")
+    }
+    manifest.rules = .Some(rules)
+}
+
+/// Records the fingerprint of an API record file.
+pub fn RunManifest.checkpoint(mut manifest: RunManifest, paths: RunPaths, name: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    manifest.api_sha256.insert(name.clone(), deadlock.data.file_sha256(paths.raw_file(name))?)
+    manifest.write(paths)?
+}
+
+pub fn RunManifest.write(manifest: RunManifest, paths: RunPaths) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let document = manifest.to_json()
+    let binding = deadlock.data.fingerprint(document)
+    document.set("input_sha256", .Text(binding))
+    deadlock.data.atomic_write_json(paths.manifest(), document)?
+}
+
+/// Fails when the run has no extraction counts.
+pub fn RunManifest.extraction_counts(manifest: RunManifest) -> ExtractionRecord fails { deadlock.data.Error } {
+    let .Some(record) = manifest.extraction else { fail deadlock.data.Error.new("Run manifest has no completed extraction") }
+    record
+}

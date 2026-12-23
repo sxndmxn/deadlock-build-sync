@@ -1,0 +1,19 @@
+namespace deadlock.analysis
+
+test "the matrix budget rejects a large width" {
+    assert (try check_matrix_budget(std.u64.MAX)).is_err()
+    assert (try check_matrix_budget(5793)).is_err()
+    assert (try check_matrix_budget(5792)).is_ok()
+}
+
+test "a fit of large grouped outcomes reaches the optimum" {
+    let rows: Vec<FeatureRow> = []
+    for index in 0..65_536 {
+        rows.push(FeatureRow { features: [(0, 1.0)], label: if index < 49_152 { 1.0 } else { 0.0 } })
+    }
+    let fit = fit_ridge_logistic(rows, [0.0], [1.0])?
+    let intercept = fit.coefficients[0]
+    // At the optimum, the predicted win rate plus the penalty term equals the observed rate.
+    let rate = logistic(intercept) + intercept / 65_536.0
+    assert std.f64.abs(rate - 0.75) < 2e-8
+}

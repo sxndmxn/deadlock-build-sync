@@ -1,0 +1,123 @@
+namespace deadlock.steam
+
+const STEAM_ID64_ACCOUNT_OFFSET: u64 = 76_561_197_960_265_728
+const MAXIMUM_USERS_BYTES: u64 = 8_388_608
+
+/// Returns the persona name of the account in the first Steam directory that has one.
+pub fn local_steam_persona(account_id: u32, roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let identifier = STEAM_ID64_ACCOUNT_OFFSET + account_id.to_u64()
+    for root in roots {
+        let .Some(bytes) = (try read_limited(std.path.join(root, "config/loginusers.vdf"), MAXIMUM_USERS_BYTES)).ok() else { continue }
+        let .Some(document) = (try std.text.from_utf8(bytes)).ok() else { continue }
+        let .Some((start, end)) = find_user(document, identifier) else { continue }
+        let .Some((first, last)) = find_persona(document, start, end) else { continue }
+        let name = decode_name(document[first..last])
+        if !name.is_empty() { return .Some(name) }
+    }
+    .None
+}
+
+priv fn is_space(byte: u8) -> bool { byte == ' ' || byte >= 9 && byte <= 13 }
+
+priv fn skip_spaces(bytes: [u8], start: u64) -> u64 {
+    let at = start
+    while at < bytes.len() && is_space(bytes[at]) { at += 1 }
+    at
+}
+
+/// Finds the body of the first block with this identifier: `"ID" { body }`.
+///
+/// Only white space can precede the closing brace on its line. The first such brace ends the body.
+priv fn find_user(document: str, identifier: u64) -> Option<(u64, u64)> {
+    let bytes: [u8] = document
+    let name = "\"$identifier\""
+    let from: u64 = 0
+    while (try document.find_from(name, from)).ok() is .Some(found) {
+        from = found + name.len()
+        let open = skip_spaces(bytes, from)
+        if open >= bytes.len() || bytes[open] != '{' { continue }
+        let start = open + 1
+        // The first line start in the current white space.
+        let line: Option<u64> = .None
+        for at in start..bytes.len() {
+            if bytes[at] == '\n' {
+                if line.is_none() { line = .Some(at + 1) }
+            } else if bytes[at] == '}' {
+                if line is .Some(end) { return .Some((start, end)) }
+            } else if !is_space(bytes[at]) {
+                line = .None
+            }
+        }
+        // A later block cannot have a closing brace when this block has none.
+        return .None
+    }
+    .None
+}
+
+/// Finds the first complete value of `"PersonaName"` in the range.
+priv fn find_persona(document: str, start: u64, end: u64) -> Option<(u64, u64)> {
+    let bytes: [u8] = document
+    let name = "\"PersonaName\""
+    let from = start
+    while (try document.find_from(name, from)).ok() is .Some(found) {
+        from = found + name.len()
+        if from > end { return .None }
+        let open = skip_spaces(bytes, from)
+        if open >= end || bytes[open] != '"' { continue }
+        let at = open + 1
+        while at < end {
+            if bytes[at] == '"' { return .Some((open + 1, at)) }
+            if bytes[at] == '\\' {
+                at += 1
+                if at < end && bytes[at] == '\n' { break }
+            }
+            at += 1
+        }
+    }
+    .None
+}
+
+priv fn decode_name(value: str) -> str {
+    let output = std.bytes.Bytes.new()
+    let bytes: [u8] = value
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '\\' && at + 1 < bytes.len() && (bytes[at + 1] == '"' || bytes[at + 1] == '\\') { at += 1 }
+        output.push_byte(bytes[at])
+        at += 1
+    }
+    let name = std.text.from_utf8_lossy(output)
+    trim_start(trim_end(name)).to_owned()
+}
+
+/// Returns the text without Unicode white space at its start.
+priv fn trim_start(text: str) -> view str {
+    let at: u64 = 0
+    for character in text.chars() {
+        if !std.text.is_whitespace(character) { break }
+        at += std.text.from_scalar(character).len()
+    }
+    text[at..]
+}
+
+/// Returns the text without Unicode white space at its end.
+priv fn trim_end(text: str) -> view str {
+    let at: u64 = 0
+    let end: u64 = 0
+    for character in text.chars() {
+        at += std.text.from_scalar(character).len()
+        if !std.text.is_whitespace(character) { end = at }
+    }
+    text[..end]
+}
+
+/// Returns the text before the first Unicode white space.
+priv fn first_word(text: str) -> view str {
+    let word = trim_start(text)
+    let at: u64 = 0
+    for character in word.chars() {
+        if std.text.is_whitespace(character) { break }
+        at += std.text.from_scalar(character).len()
+    }
+    word[..at]
+}

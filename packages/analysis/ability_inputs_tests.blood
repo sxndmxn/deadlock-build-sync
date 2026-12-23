@@ -1,0 +1,57 @@
+namespace deadlock.analysis
+
+priv fn rows(text: str) -> Vec<deadlock.data.Json> fails { deadlock.data.Error } { deadlock.data.array(deadlock.data.parse_json(text)?)?.to_vec() }
+
+test "orders with foreign and other abilities are removed" {
+    let request = AbilityRequest { hero_id: 1 }
+    let inputs = ApiInputs.new()
+    inputs.record_orders([(request.clone(), .Succeeded(rows("[{\"abilities\":[1,2,3,4]},{\"abilities\":[1,2,3,5]},{\"abilities\":[1,2,3,6]}]")?))])
+    let assets: Vec<deadlock.data.Json> = []
+    for id in 1..=6 {
+        let hero: u64 = if id == 5 { 2 } else { 1 }
+        let kind = if id == 6 { "passive" } else { "signature" }
+        assets.push(deadlock.data.parse_json("{\"id\":$id,\"hero\":$hero,\"type\":\"ability\",\"ability_type\":\"$kind\"}")?)
+    }
+    inputs.validate_orders(assets)
+    assert inputs.ability_rows(request) == rows("[{\"abilities\":[1,2,3,4]}]")?
+}
+
+test "a resume repeats only the failed requests" {
+    provide { std.sys.Host } {
+        let failed = AbilityRequest { hero_id: 2, item_ids: [42] }
+        let requests: Vec<AbilityRequest> = [AbilityRequest { hero_id: 1 }, failed.clone()]
+        let inputs = ApiInputs.new()
+        inputs.record_orders(collect_orders([(requests[0].clone(), .Ok([])), (failed.clone(), .Err(deadlock.data.Error.new("Request timeout")))])?)
+        let record = inputs.to_json()
+        let resumed = ApiInputs.from_json(record)?
+        assert resumed.failed_heroes(requests).ids == [2]
+        assert resumed.missing_requests(requests, true).is_empty()
+        assert resumed.to_json() == record
+        assert resumed.missing_requests(requests, false) == [failed.clone()]
+        resumed.record_orders(collect_orders([(failed.clone(), .Ok(rows("[{\"matches\":20}]")?))])?)
+        assert resumed.failed_heroes(requests).len() == 0
+        assert resumed.missing_requests(requests, false).is_empty()
+        assert resumed.ability_rows(failed) == rows("[{\"matches\":20}]")?
+        assert (try collect_orders([(failed.clone(), .Err(deadlock.data.Error.new("Request timeout")))])).is_err()
+    }
+}
+
+test "a completed run keeps the public build result" {
+    provide { std.sys.Host } {
+        let inputs = ApiInputs.new()
+        assert inputs.needs_public_builds(false) && !inputs.needs_public_builds(true)
+        inputs.record_public_builds(.Err(deadlock.data.Error.new("Request timeout")))
+        let failed = ApiInputs.from_json(inputs.to_json())?
+        assert failed.public_builds is .Some(.Unavailable)
+        assert failed.needs_public_builds(false) && !failed.needs_public_builds(true)
+        let builds: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+        builds.insert((1, 900))
+        failed.record_public_builds(.Ok(move builds))
+        let saved = ApiInputs.from_json(failed.to_json())?
+        assert !saved.needs_public_builds(false) && saved.to_json() == failed.to_json()
+        assert saved.public_builds is .Some(.Available(pairs)) && pairs.contains((1, 900))
+        for text in ["\"other\"", "{\"available\":[[1]]}", "{\"available\":[[1,-2]]}"] {
+            assert (try ApiInputs.from_json(deadlock.data.parse_json("{\"ability_orders\":[],\"public_builds\":$text}")?)).is_err()
+        }
+    }
+}

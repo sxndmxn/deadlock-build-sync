@@ -1,0 +1,85 @@
+namespace deadlock.steam
+
+/// Gives a fixed owner for each path.
+priv layer FixedOwner(move uid: u32): FileMetadata {
+    fn link_count(_fd: std.os.Fd) -> u64 { 1 }
+    fn set_mode(_fd: std.os.Fd, _mode: u32) {}
+    fn owner(_path: str) -> u32 { uid }
+    fn rename_new(_from: str, _to: str) {}
+}
+
+test "a missing process is not an error, but missing fields are" {
+    provide { std.sys.Host, FixedOwner(1000) } {
+        let root = std.test.TempDir.with_prefix("process")?
+        defer root.close_quiet()
+        assert (try check_command(root.path(), "43")).is_ok()
+        std.sys.Fs.create_dir_mode(root.join("43")?, 0o755)?
+        assert message_of(try check_command(root.path(), "43"))
+            == "Cannot read ${root.path()}/43/comm. No such file or directory (os error 2)"
+    }
+}
+
+test "a permission error is ignored only for a process of another user" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("process")?
+        defer root.close_quiet()
+        std.sys.Fs.create_dir_mode(root.join("44")?, 0o755)?
+        std.sys.Fs.create_dir_mode(root.join("self")?, 0o755)?
+        let uid = FileMetadata.owner(root.join("self")?)?
+        let other = uid ^ 1
+        let cases: Vec<(str, bool)> = [
+            ("Uid: invalid", false),
+            ("Uid: $other $uid $other $other", false),
+            ("Uid: $other $other $other", false),
+            ("Name: x\nUid:\t$other\t$other\t$other\t$other\nGid: 1", true),
+            ("Uid: $other $other $other $other $other", false),
+            ("Name: x", false),
+        ]
+        for item in cases {
+            std.sys.Fs.write(root.join("44/status")?, std.bytes.of_str(item.0))?
+            assert can_ignore_process_error(root.path(), "44", .Denied)? == item.1
+        }
+        assert !can_ignore_process_error(root.path(), "44", .NotFound)?
+        assert can_ignore_process_error(root.path(), "45", .NotFound)?
+        assert !can_ignore_process_error(root.path(), "44", .Other(3))?
+    } } }
+}
+
+test "a process with an unreadable field stops the write" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("process")?
+        defer root.close_quiet()
+        std.sys.Fs.create_dir_mode(root.join("44")?, 0o755)?
+        std.sys.Fs.create_dir_mode(root.join("44/comm")?, 0o755)?
+        assert message_of(try check_process_directory(root.path())).ends_with("/44/comm. Is a directory (os error 21)")
+        assert message_of(try check_process_directory(root.join("missing")?))
+            == "Cannot check running processes: No such file or directory (os error 2)"
+    } } }
+}
+
+priv fn check_process(command: str, arguments: str) -> bool needs { std.sys.Env, std.sys.Fs, FileMetadata } fails { std.sys.IoError } {
+    let root = std.test.TempDir.with_prefix("process")?
+    defer root.close_quiet()
+    std.sys.Fs.create_dir_mode(root.join("41")?, 0o755)?
+    std.sys.Fs.write(root.join("41/comm")?, std.bytes.of_str(command))?
+    std.sys.Fs.write(root.join("41/cmdline")?, std.bytes.of_str(arguments))?
+    (try check_process_directory(root.path())).is_ok()
+}
+
+test "a Proton executable with flags is the game" {
+    provide { std.sys.Host, FixedOwner(1000) } {
+        assert !check_process("MainThrd\n", "S:\\Steam Library\\deadlock.exe -steam -novid\0")?
+        assert !check_process("deadlock\n", "")?
+        assert !check_process("x\n", "\"C:\\Games\\Deadlock.EXE\" -novid\0")?
+        assert !check_process("x\n", "/games/deadlock flag\0")?
+    }
+}
+
+test "a game path in another argument is not the game" {
+    provide { std.sys.Host, FixedOwner(1000) } {
+        assert check_process("editor\n", "/bin/editor\0/home/player/deadlock\0")?
+        assert check_process("deadlock-build-s\n", "/bin/deadlock-build-sync\0install\0")?
+        assert check_process("x\n", "\"deadlock\0")?
+        assert check_process("", "")?
+    }
+}

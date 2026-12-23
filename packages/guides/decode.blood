@@ -1,0 +1,114 @@
+namespace deadlock.guides
+
+/// Describes a JSON value of the wrong type.
+priv fn describe_json(value: deadlock.data.Json) -> str {
+    match value {
+        .Null => "null",
+        .Bool(flag) => "boolean `$flag`",
+        .Unsigned(number) => "integer `$number`",
+        .Signed(number) => "integer `$number`",
+        .Float(number) => "floating point `${number_text(number)}`",
+        .Text(text) => "string ${std.text.fmt_quoted(text)}",
+        .List(_) => "sequence",
+        .Object(_) => "map",
+    }
+}
+
+priv fn wrong_type(value: deadlock.data.Json, expected: str) -> deadlock.data.Error {
+    deadlock.data.Error.new("invalid type: ${describe_json(value)}, expected $expected")
+}
+
+/// Joins the permitted names of a field or a variant.
+priv fn expected_names(names: Vec<str>) -> str {
+    let quoted: Vec<str> = ["`$name`" for name in names]
+    match quoted.len() {
+        1 => "expected ${quoted[0]}",
+        2 => "expected ${quoted[0]} or ${quoted[1]}",
+        _ => "expected one of ${std.text.join(quoted, ", ")}",
+    }
+}
+
+/// Requires an object without unknown fields.
+priv fn check_fields(value: deadlock.data.Json, type_name: str, names: Vec<str>) fails { deadlock.data.Error } {
+    if !value.is_object() { fail wrong_type(value, "struct $type_name") }
+    for member in deadlock.data.object(value)? {
+        if !names.contains(member.key) {
+            fail deadlock.data.Error.new("unknown field `${member.key}`, ${expected_names(names)}")
+        }
+    }
+}
+
+priv fn required(value: deadlock.data.Json, name: str) -> view deadlock.data.Json from { value } fails { deadlock.data.Error } {
+    let .Some(found) = value.get(name) else { fail deadlock.data.Error.new("missing field `$name`") }
+    found
+}
+
+/// Returns `None` for an absent field and for a null field.
+priv fn optional(value: deadlock.data.Json, name: str) -> Option<view deadlock.data.Json> from { value } {
+    let .Some(found) = value.get(name) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+/// Reads an integer that the named Rust type can hold. The type name is part of the error text.
+priv fn decode_unsigned(value: deadlock.data.Json, maximum: u64, type_name: str) -> u64 fails { deadlock.data.Error } {
+    match value {
+        .Unsigned(number) if number <= maximum => number,
+        .Unsigned(_) | .Signed(_) => fail deadlock.data.Error.new("invalid value: ${describe_json(value)}, expected $type_name"),
+        _ => fail wrong_type(value, type_name),
+    }
+}
+
+priv fn decode_u64(value: deadlock.data.Json) -> u64 fails { deadlock.data.Error } {
+    decode_unsigned(value, std.u64.MAX, "u64")?
+}
+
+priv fn decode_u32(value: deadlock.data.Json) -> u64 fails { deadlock.data.Error } {
+    decode_unsigned(value, 4_294_967_295, "u32")?
+}
+
+priv fn decode_i64(value: deadlock.data.Json) -> i64 fails { deadlock.data.Error } {
+    if value.as_i64() is .Some(number) { return number }
+    if value is .Unsigned(_) { fail deadlock.data.Error.new("invalid value: ${describe_json(value)}, expected i64") }
+    fail wrong_type(value, "i64")
+}
+
+priv fn decode_f64(value: deadlock.data.Json) -> f64 fails { deadlock.data.Error } {
+    let .Some(number) = value.as_f64() else { fail wrong_type(value, "f64") }
+    number
+}
+
+priv fn decode_bool(value: deadlock.data.Json) -> bool fails { deadlock.data.Error } {
+    let .Some(flag) = value.as_bool() else { fail wrong_type(value, "a boolean") }
+    flag
+}
+
+priv fn decode_text(value: deadlock.data.Json) -> str fails { deadlock.data.Error } {
+    let .Some(text) = value.as_text() else { fail wrong_type(value, "a string") }
+    text.to_owned()
+}
+
+priv fn decode_list(value: deadlock.data.Json) -> [deadlock.data.Json] from { value } fails { deadlock.data.Error } {
+    if !(value is .List(_)) { fail wrong_type(value, "a sequence") }
+    deadlock.data.array(value)?
+}
+
+priv fn decode_array(value: deadlock.data.Json, length: u64) -> [deadlock.data.Json] from { value } fails { deadlock.data.Error } {
+    if !(value is .List(_)) { fail wrong_type(value, "an array of length $length") }
+    let items = deadlock.data.array(value)?
+    if items.len() < length {
+        fail deadlock.data.Error.new("invalid length ${items.len()}, expected an array of length $length")
+    }
+    if items.len() > length {
+        fail deadlock.data.Error.new("invalid length ${items.len()}, expected fewer elements in array")
+    }
+    items
+}
+
+/// Returns the position of a variant name.
+priv fn decode_variant(value: deadlock.data.Json, names: Vec<str>) -> u64 fails { deadlock.data.Error } {
+    let .Some(text) = value.as_text() else { fail wrong_type(value, "string or map") }
+    for index in 0..names.len() {
+        if names[index] == text { return index }
+    }
+    fail deadlock.data.Error.new("unknown variant `$text`, ${expected_names(names)}")
+}

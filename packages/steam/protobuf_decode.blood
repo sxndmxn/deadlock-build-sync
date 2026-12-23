@@ -1,0 +1,265 @@
+namespace deadlock.steam
+
+/// The messages, groups, and unknown fields can have at most this many levels.
+const MESSAGE_DEPTH_LIMIT: u64 = 100
+
+/// A malformed message. The fields are the path from the inner field to the outer field.
+priv struct MessageError {
+    fields: str = ""
+    reason: str
+}
+
+@derive(Copy)
+priv struct FieldKey {
+    number: u64
+    wire_type: u8
+}
+
+/// The message bytes and the current position. A nested message has the same bytes and its own end.
+@derive(Copy)
+priv struct MessageReader {
+    bytes: [u8]
+    input: BinaryCursor
+}
+
+priv fn message_error(reason: str) -> MessageError { MessageError { reason: reason.clone() } }
+
+/// Adds the name of the field that contains the failure.
+priv fn at_field(problem: MessageError, name: str) -> MessageError {
+    MessageError { fields: "${problem.fields}$name: ", reason: problem.reason.clone() }
+}
+
+priv fn read_message_varint(mut reader: MessageReader) -> u64 fails { MessageError } {
+    try { read_varint(mut reader.input, reader.bytes)? } catch { _ => fail message_error("invalid varint") }
+}
+
+priv fn read_key(mut reader: MessageReader) -> FieldKey fails { MessageError } {
+    let key = read_message_varint(mut reader)?
+    if key > 0xffff_ffff { fail message_error("invalid key value: $key") }
+    if key & 7 > 5 { fail message_error("invalid wire type value: ${key & 7}") }
+    if key >> 3 == 0 { fail message_error("invalid tag value: 0") }
+    FieldKey { number: key >> 3, wire_type: (key & 7).to_u8() }
+}
+
+const WIRE_TYPES: [str; 6] = ["Varint", "SixtyFourBit", "LengthDelimited", "StartGroup", "EndGroup", "ThirtyTwoBit"]
+
+/// `read_key` limits the wire type to 5.
+priv fn check_wire_type(key: FieldKey, expected: u8) fails { MessageError } {
+    if key.wire_type != expected {
+        fail message_error("invalid wire type: ${WIRE_TYPES[key.wire_type % 6]} (expected ${WIRE_TYPES[expected % 6]})")
+    }
+}
+
+priv fn skip_bytes(mut reader: MessageReader, length: u64) -> BinaryCursor fails { MessageError } {
+    try { reader.input.split(length)? } catch { _ => fail message_error("buffer underflow") }
+}
+
+/// Skips an unknown field. A group can contain other fields and groups.
+priv fn skip_field(mut reader: MessageReader, key: FieldKey, levels: u64) fails { MessageError } {
+    if levels == 0 { fail message_error("recursion limit reached") }
+    match key.wire_type {
+        0 => { let _ = read_message_varint(mut reader)? }
+        1 => { let _ = skip_bytes(mut reader, 8)? }
+        2 => {
+            let length = read_message_varint(mut reader)?
+            let _ = skip_bytes(mut reader, length)?
+        }
+        3 => {
+            while true {
+                let inner = read_key(mut reader)?
+                if inner.wire_type == 4 {
+                    if inner.number != key.number { fail message_error("unexpected end group tag") }
+                    break
+                }
+                skip_field(mut reader, inner, levels - 1)?
+            }
+        }
+        5 => { let _ = skip_bytes(mut reader, 4)? }
+        _ => fail message_error("unexpected end group tag"),
+    }
+}
+
+priv fn read_integer_field(mut reader: MessageReader, key: FieldKey, name: str) -> u64 fails { MessageError } {
+    try {
+        check_wire_type(key, 0)?
+        read_message_varint(mut reader)?
+    } catch { problem => fail at_field(problem, name) }
+}
+
+priv fn read_float_field(mut reader: MessageReader, key: FieldKey, name: str) -> f32 fails { MessageError } {
+    try {
+        check_wire_type(key, 5)?
+        let range = skip_bytes(mut reader, 4)?
+        let bits = range.read_u32(reader.bytes) ?? 0
+        std.f32.from_bits(bits)
+    } catch { problem => fail at_field(problem, name) }
+}
+
+priv fn read_text_field(mut reader: MessageReader, key: FieldKey, name: str) -> str fails { MessageError } {
+    try {
+        check_wire_type(key, 2)?
+        let length = read_message_varint(mut reader)?
+        let range = skip_bytes(mut reader, length)?
+        try { read_text(range, reader.bytes)? } catch {
+            _ => fail message_error("invalid string value: data is not UTF-8 encoded")
+        }
+    } catch { problem => fail at_field(problem, name) }
+}
+
+/// Reads the length of a nested message and returns its end.
+priv fn start_message(mut reader: MessageReader, key: FieldKey) -> u64 fails { MessageError } {
+    check_wire_type(key, 2)?
+    let length = read_message_varint(mut reader)?
+    let rest = reader.input
+    if length > rest.remaining() { fail message_error("buffer underflow") }
+    rest.offset + length
+}
+
+priv fn end_message(reader: MessageReader, end: u64) fails { MessageError } {
+    if reader.input.offset != end { fail message_error("delimited length exceeded") }
+}
+
+priv fn decode_item(mut reader: MessageReader, key: FieldKey, name: str) -> ItemModification fails { MessageError } {
+    try {
+        let end = start_message(mut reader, key)?
+        let item = ItemModification {}
+        while reader.input.offset < end {
+            let field = read_key(mut reader)?
+            match field.number {
+                1 => { item.item_id = .Some(read_integer_field(mut reader, field, "ItemModification.item_id")?) }
+                2 => { item.annotation = .Some(read_text_field(mut reader, field, "ItemModification.annotation")?) }
+                3 => { item.required_flex_slots = .Some(read_integer_field(mut reader, field, "ItemModification.required_flex_slots")?.to_u32()) }
+                4 => { item.sell_priority = .Some(read_integer_field(mut reader, field, "ItemModification.sell_priority")?.to_u32()) }
+                5 => { item.imbue_target_ability_id = .Some(read_integer_field(mut reader, field, "ItemModification.imbue_target_ability_id")?) }
+                _ => skip_field(mut reader, field, MESSAGE_DEPTH_LIMIT - 3)?,
+            }
+        }
+        end_message(reader, end)?
+        item
+    } catch { problem => fail at_field(problem, name) }
+}
+
+priv fn decode_category(mut reader: MessageReader, key: FieldKey, name: str) -> Category fails { MessageError } {
+    try {
+        let end = start_message(mut reader, key)?
+        let category = Category {}
+        while reader.input.offset < end {
+            let field = read_key(mut reader)?
+            match field.number {
+                1 => category.items.push(decode_item(mut reader, field, "Category.items")?),
+                2 => { category.name = .Some(read_text_field(mut reader, field, "Category.name")?) }
+                3 => { category.description = .Some(read_text_field(mut reader, field, "Category.description")?) }
+                4 => { category.width = .Some(read_float_field(mut reader, field, "Category.width")?) }
+                5 => { category.height = .Some(read_float_field(mut reader, field, "Category.height")?) }
+                6 => { category.optional = .Some(read_integer_field(mut reader, field, "Category.optional")? != 0) }
+                _ => skip_field(mut reader, field, MESSAGE_DEPTH_LIMIT - 2)?,
+            }
+        }
+        end_message(reader, end)?
+        category
+    } catch { problem => fail at_field(problem, name) }
+}
+
+priv fn decode_purchase(mut reader: MessageReader, key: FieldKey, name: str) -> AbilityPurchase fails { MessageError } {
+    try {
+        let end = start_message(mut reader, key)?
+        let purchase = AbilityPurchase {}
+        while reader.input.offset < end {
+            let field = read_key(mut reader)?
+            match field.number {
+                1 => { purchase.ability_id = .Some(read_integer_field(mut reader, field, "AbilityPurchase.ability_id")?) }
+                2 => { purchase.currency_type = .Some(read_integer_field(mut reader, field, "AbilityPurchase.currency_type")?.to_u32()) }
+                3 => { purchase.delta = .Some(read_integer_field(mut reader, field, "AbilityPurchase.delta")?.to_i64()) }
+                4 => { purchase.annotation = .Some(read_text_field(mut reader, field, "AbilityPurchase.annotation")?) }
+                _ => skip_field(mut reader, field, MESSAGE_DEPTH_LIMIT - 3)?,
+            }
+        }
+        end_message(reader, end)?
+        purchase
+    } catch { problem => fail at_field(problem, name) }
+}
+
+/// Adds the fields to a message. A repeated message continues the previous one.
+priv fn merge_abilities(mut abilities: AbilityOrder, mut reader: MessageReader, key: FieldKey, name: str) fails { MessageError } {
+    try {
+        let end = start_message(mut reader, key)?
+        while reader.input.offset < end {
+            let field = read_key(mut reader)?
+            match field.number {
+                1 => abilities.purchases.push(decode_purchase(mut reader, field, "AbilityOrder.purchases")?),
+                _ => skip_field(mut reader, field, MESSAGE_DEPTH_LIMIT - 2)?,
+            }
+        }
+        end_message(reader, end)?
+    } catch { problem => fail at_field(problem, name) }
+}
+
+priv fn merge_details(mut details: Details, mut reader: MessageReader, key: FieldKey, name: str) fails { MessageError } {
+    try {
+        let end = start_message(mut reader, key)?
+        while reader.input.offset < end {
+            let field = read_key(mut reader)?
+            match field.number {
+                1 => details.categories.push(decode_category(mut reader, field, "Details.categories")?),
+                2 => {
+                    let abilities = std.mem.take(mut details.abilities) ?? AbilityOrder {}
+                    merge_abilities(mut abilities, mut reader, field, "Details.abilities")?
+                    details.abilities = .Some(move abilities)
+                }
+                _ => skip_field(mut reader, field, MESSAGE_DEPTH_LIMIT - 1)?,
+            }
+        }
+        end_message(reader, end)?
+    } catch { problem => fail at_field(problem, name) }
+}
+
+/// Reads tags in the packed form or in the form with one field for each tag.
+priv fn read_tags(mut tags: Vec<u64>, mut reader: MessageReader, key: FieldKey, name: str) fails { MessageError } {
+    if key.wire_type != 2 {
+        tags.push(read_integer_field(mut reader, key, name)?)
+        return
+    }
+    try {
+        let end = start_message(mut reader, key)?
+        while reader.input.offset < end { tags.push(read_message_varint(mut reader)?) }
+        end_message(reader, end)?
+    } catch { problem => fail at_field(problem, name) }
+}
+
+priv fn decode_message(bytes: [u8]) -> HeroBuild fails { MessageError } {
+    let reader = MessageReader { bytes, input: BinaryCursor.new(bytes) }
+    let build = HeroBuild {}
+    while reader.input.remaining() > 0 {
+        let field = read_key(mut reader)?
+        match field.number {
+            1 => { build.build_id = .Some(read_integer_field(mut reader, field, "HeroBuild.build_id")?) }
+            2 => { build.hero_id = .Some(read_integer_field(mut reader, field, "HeroBuild.hero_id")?) }
+            3 => { build.author_account_id = .Some(read_integer_field(mut reader, field, "HeroBuild.author_account_id")?) }
+            4 => { build.timestamp = .Some(read_integer_field(mut reader, field, "HeroBuild.timestamp")?) }
+            5 => { build.name = .Some(read_text_field(mut reader, field, "HeroBuild.name")?) }
+            6 => { build.description = .Some(read_text_field(mut reader, field, "HeroBuild.description")?) }
+            7 => { build.update_timestamp = .Some(read_integer_field(mut reader, field, "HeroBuild.update_timestamp")?) }
+            8 => { build.version = .Some(read_integer_field(mut reader, field, "HeroBuild.version")?) }
+            9 => { build.source_build_id = .Some(read_integer_field(mut reader, field, "HeroBuild.source_build_id")?) }
+            10 => {
+                let details = std.mem.take(mut build.details) ?? Details {}
+                merge_details(mut details, mut reader, field, "HeroBuild.details")?
+                build.details = .Some(move details)
+            }
+            11 => read_tags(mut build.tag_ids, mut reader, field, "HeroBuild.tag_ids")?,
+            12 => { build.published = .Some(read_integer_field(mut reader, field, "HeroBuild.published")? != 0) }
+            _ => skip_field(mut reader, field, MESSAGE_DEPTH_LIMIT)?,
+        }
+    }
+    build
+}
+
+/// Reads an encoded hero build with or without a Steam envelope.
+///
+/// Fails for malformed protobuf fields.
+pub fn decode_hero_build(bytes: [u8]) -> HeroBuild fails { deadlock.data.Error } {
+    let build = extract_build(bytes)?
+    try { decode_message(build)? } catch {
+        problem => fail deadlock.data.Error.new("Invalid hero build: failed to decode Protobuf message: ${problem.fields}${problem.reason}")
+    }
+}

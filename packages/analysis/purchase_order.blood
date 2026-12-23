@@ -1,0 +1,136 @@
+namespace deadlock.analysis
+
+priv struct PurchaseState {
+    owned: ItemSet = ItemSet {}
+    spent: u64 = 0
+    net_worth: u64 = 0
+}
+
+pub struct PurchasePlan {
+    pub core: Vec<deadlock.guides.BuildItem>
+    pub phase_sets: Vec<PhaseSet>
+}
+
+/// Applies the upgrade credit once. Souls that the player saved remain available.
+priv fn PurchaseState.buy(mut state: PurchaseState, item: deadlock.guides.BuildItem, catalog: ItemCatalog, lane_net_worth: u64) -> bool {
+    if has_owned_upgrade(state.owned, item.item_id, catalog) { return false }
+    let credit: u64 = 0
+    if catalog.column(item.item_id) is .Some(column) {
+        for id in catalog.components[column].ids {
+            if state.owned.remove(id) && catalog.column(id) is .Some(component) { credit += catalog.items[component].cost }
+        }
+    }
+    state.owned.insert(item.item_id)
+    state.spent += if item.cost > credit { item.cost - credit } else { 0 }
+    let lower = item.soul_window[0]
+    let upper = item.soul_window[1]
+    state.net_worth = std.num.max(std.num.max(state.net_worth, state.spent), lower)
+    if state.owned.len() > LANE_ITEM_LIMIT { state.net_worth = std.num.max(state.net_worth, lane_net_worth + 1) }
+    is_legal_inventory(state.owned, PHASES[2], catalog) && (upper == 0 || state.net_worth <= upper)
+}
+
+/// Replays CORE purchases with the same inventory and component credits as generation.
+pub fn validate_purchase_order(core: [deadlock.guides.BuildItem], catalog: ItemCatalog) fails { deadlock.data.Error } {
+    let state = PurchaseState {}
+    for item in core {
+        // The catalog has no lane-end estimate. Only enforce known costs and windows.
+        let valid = state.buy(item, catalog, 0)
+        if item.target_net_worth is .Some(target) {
+            valid = valid && target >= state.net_worth
+            state.net_worth = target
+        }
+        if !valid {
+            fail deadlock.data.Error.new("The CORE purchase order cannot support the target for item ${item.item_id}")
+        }
+    }
+}
+
+/// Returns true when the player can buy the CORE items with the candidate at the position.
+priv fn is_possible_order(core: [deadlock.guides.BuildItem], candidate: deadlock.guides.BuildItem, position: u64, catalog: ItemCatalog, lane_net_worth: u64) -> bool {
+    let state = PurchaseState {}
+    for index in 0..=core.len() {
+        if index == position && !state.buy(candidate, catalog, lane_net_worth) { return false }
+        if index < core.len() && !state.buy(core[index], catalog, lane_net_worth) { return false }
+    }
+    true
+}
+
+/// Keeps a selected item when its purchase fits between earlier selections.
+pub fn plan_purchases(hero: u64, move candidates: Vec<deadlock.guides.BuildItem>, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>) -> PurchasePlan {
+    let lane_net_worth: u64 = if table.get_view((hero, PHASES[0])) is .Some(effects) { effects.inventory.net_worth } else { 0 }
+    let core: Vec<deadlock.guides.BuildItem> = []
+    for candidate in move candidates {
+        let preferred = core.len()
+        for index in 0..core.len() {
+            if compare_windows(candidate, core[index], medians, hero) is .Less {
+                preferred = index
+                break
+            }
+        }
+        // The nearest position to the preferred position is the first choice. The lower position precedes at equal distance.
+        for distance in 0..=core.len() {
+            if distance <= preferred && is_possible_order(core, candidate, preferred - distance, catalog, lane_net_worth) {
+                core.insert(preferred - distance, move candidate) ?? ()
+                break
+            }
+            if distance > 0 && preferred + distance <= core.len() && is_possible_order(core, candidate, preferred + distance, catalog, lane_net_worth) {
+                core.insert(preferred + distance, move candidate) ?? ()
+                break
+            }
+        }
+    }
+    let states = set_purchase_targets(mut core, catalog, lane_net_worth)
+    let phase_sets: Vec<PhaseSet> = []
+    let purchased: u64 = 0
+    for phase in PHASES {
+        let .Some(effects) = table.get_view((hero, phase)) else { continue }
+        while purchased < states.len() {
+            let excessive = effects.inventory.net_worth > 0 && states[purchased].net_worth > effects.inventory.net_worth
+            if states[purchased].spent > effects.median_spend || excessive || !is_legal_inventory(states[purchased].owned, phase, catalog) {
+                break
+            }
+            purchased += 1
+        }
+        phase_sets.push(PhaseSet { phase_s: phase, items: if purchased == 0 { ItemSet {} } else { states[purchased - 1].owned.clone() } })
+    }
+    PurchasePlan { core: move core, phase_sets: move phase_sets }
+}
+
+priv fn compare_windows(first: deadlock.guides.BuildItem, second: deadlock.guides.BuildItem, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, hero: u64) -> std.Ordering {
+    let first_upper = first.soul_window[1]
+    let second_upper = second.soul_window[1]
+    // An item without a window follows the items with a window.
+    if (first_upper == 0) != (second_upper == 0) { return if first_upper == 0 { .Greater } else { .Less } }
+    if first_upper != second_upper { return first_upper.cmp(second_upper) }
+    if first.median_net_worth != second.median_net_worth { return first.median_net_worth.cmp(second.median_net_worth) }
+    if first.phase_s != second.phase_s { return first.phase_s.cmp(second.phase_s) }
+    compare_floats(purchase_time(first, medians, hero), purchase_time(second, medians, hero))
+}
+
+priv fn purchase_time(item: deadlock.guides.BuildItem, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, hero: u64) -> f64 {
+    if medians.get_cloned((hero, item.item_id)) is .Some(median) { median.buy_time_s } else { std.f64.MAX }
+}
+
+/// Chooses targets near the median within the windows of all subsequent purchases.
+priv fn set_purchase_targets(mut core: Vec<deadlock.guides.BuildItem>, catalog: ItemCatalog, lane_net_worth: u64) -> Vec<PurchaseState> {
+    let deadline = std.u64.MAX
+    for offset in 0..core.len() {
+        let index = core.len() - 1 - offset
+        let upper = core[index].soul_window[1]
+        if upper > 0 {
+            deadline = std.num.min(deadline, upper)
+            core[index].target_net_worth = .Some(std.num.min(core[index].median_net_worth, deadline))
+        }
+    }
+    let state = PurchaseState {}
+    let states: Vec<PurchaseState> = []
+    for index in 0..core.len() {
+        state.buy(core[index], catalog, lane_net_worth)
+        if core[index].target_net_worth is .Some(target) {
+            state.net_worth = std.num.max(state.net_worth, target)
+            core[index].target_net_worth = .Some(state.net_worth)
+        }
+        states.push(state.clone())
+    }
+    states
+}

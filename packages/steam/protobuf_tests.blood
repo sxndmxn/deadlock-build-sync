@@ -1,0 +1,157 @@
+namespace deadlock.steam
+
+test "a build can omit fields" {
+    let envelope = wrap_hero_build([8, 27])?
+    assert envelope == [10, 2, 8, 27, 18, 0, 24, 0, 64, 0]
+    let build = decode_hero_build(envelope)?
+    assert build.build_id == .Some(27) && build.name.is_none() && build.details.is_none()
+    assert parse_hero_build_metadata(envelope)?.private_build_id(7) == .Some(27)
+}
+
+test "the encoder writes the reference bytes" {
+    provide { std.sys.Host } {
+        let reference = read_fixture("imbue-steam-build.pb.b64")?
+        let catalog = deadlock.guides.HeroBuildCatalog.read(repository_fixture("imbue-catalog.json")?)?
+        let presentation = deadlock.guides.build_hero_presentation(catalog.heroes[0], catalog, deadlock.data.sha256("imbue fixture"), "Reference")?
+        assert wrap_hero_build(encode_hero_build(presentation, 1, 7, 1)?)? == reference
+        // The decoder and the encoder keep each field.
+        let build = decode_hero_build(reference)?
+        assert wrap_hero_build(build.encode())? == reference
+        let .Some(details) = build.details else { fail deadlock.data.Error.new("Build details are missing") }
+        let targets: Vec<(u64, Option<u64>)> = []
+        for category in details.categories {
+            for item in category.items { targets.push((item.item_id ?? 0, item.imbue_target_ability_id)) }
+        }
+        assert targets == [(10, .Some(101)), (16, .None), (17, .Some(102))]
+        assert matches_presentation(reference, presentation)?
+    }
+}
+
+test "damaged builds do not trap" {
+    provide { std.sys.Host } {
+        let bytes = read_fixture("imbue-steam-build.pb.b64")?
+        for length in 0..bytes.len() {
+            let _ = try decode_hero_build(bytes.view_of()[..length])
+            let _ = try parse_hero_build_metadata(bytes.view_of()[..length])
+        }
+        for index in 0..bytes.len() {
+            let original = bytes[index]
+            for value in [0u8, 1, 0x7f, 0x80, 0xff, original ^ 1, original ^ 7] {
+                bytes[index] = value
+                let _ = try decode_hero_build(bytes)
+                let _ = try parse_hero_build_metadata(bytes)
+            }
+            bytes[index] = original
+        }
+    }
+}
+
+test "ability purchases have the costs of the game" {
+    let snapshot = create_snapshot()
+    let content = create_content(1, "reference", snapshot)
+    let order: Vec<u64> = [1, 2, 3, 4, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]
+    content.abilities = .Some(deadlock.guides.PresentationAbilities { ability_ids: order, annotation: "First" })
+    let presentation = deadlock.guides.BuildPresentation.new(move content)?
+    let build = decode_hero_build(encode_hero_build(presentation, 1, 7, 1)?)?
+    let .Some(details) = build.details else { fail deadlock.data.Error.new("Missing details") }
+    let .Some(abilities) = details.abilities else { fail deadlock.data.Error.new("Missing abilities") }
+    let first = [purchase.clone() for purchase in abilities.purchases if purchase.ability_id == .Some(1)]
+    assert [purchase.currency_type ?? 0 for purchase in first] == [2, 1, 1, 1]
+    assert [purchase.delta ?? 0 for purchase in first] == [-1, -1, -2, -5]
+    assert first[0].annotation == .Some("First") && first[1].annotation.is_none()
+    assert (try encode_hero_build(presentation, 0, 7, 1)).is_err() && (try encode_hero_build(presentation, 1, 0, 1)).is_err()
+}
+
+test "the encoded fields have the layout of prost" {
+    let build = HeroBuild {
+        build_id: .Some(300), tag_ids: [1, 200], published: .Some(false),
+        details: .Some(Details {
+            categories: [Category { width: .Some(1.5), optional: .Some(true) }],
+            abilities: .Some(AbilityOrder { purchases: [AbilityPurchase { delta: .Some(-1) }] }),
+        }),
+    }
+    let expected: Vec<u8> = [
+        8, 0xac, 2, 82, 24, 10, 7, 37, 0, 0, 0xc0, 0x3f, 48, 1,
+        18, 13, 10, 11, 24, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 88, 1, 88, 200, 1, 96, 0,
+    ]
+    assert build.encode().view_of() == expected.view_of()
+    assert decode_hero_build(expected)? == build
+}
+
+test "the decoder merges messages and skips unknown fields" {
+    // Two details, packed and separate tags, the last scalar, and an unknown field.
+    let build = decode_hero_build([82, 4, 10, 2, 18, 0, 82, 2, 10, 0, 90, 2, 1, 2, 88, 3, 8, 1, 8, 2, 120, 1])?
+    let .Some(details) = build.details else { fail deadlock.data.Error.new("Missing details") }
+    assert details.categories.len() == 2 && details.categories[0].name == .Some("")
+    assert build.tag_ids == [1, 2, 3] && build.build_id == .Some(2)
+    // A 32-bit field keeps the low bits.
+    let wide = decode_hero_build([82, 10, 10, 8, 10, 6, 24, 129, 128, 128, 128, 16])?
+    let .Some(details) = wide.details else { fail deadlock.data.Error.new("Missing details") }
+    assert details.categories[0].items[0].required_flex_slots == .Some(1)
+}
+
+test "malformed fields give errors" {
+    let cases: Vec<(Vec<u8>, str)> = [
+        ([8], "Binary data ends before the declared length"),
+        ([0, 0], "Protobuf field number is outside the permitted range"),
+        ([11], "Unsupported protobuf wire type 3"),
+        ([12], "Unsupported protobuf wire type 4"),
+        ([15], "Unsupported protobuf wire type 7"),
+        ([42, 5, 1], "Binary data ends before the declared length"),
+        ([8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2], "Protobuf varint exceeds 64 bits"),
+        ([8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 129], "Protobuf varint exceeds 64 bits"),
+        ([10, 0, 10, 0], "Protobuf envelope contains multiple hero builds"),
+    ]
+    for item in cases { assert message_of(try parse_hero_build_metadata(item.0)) == item.1 }
+    assert message_of(try parse_hero_build_metadata([8, 1, 8, 1])) == "The build has duplicate identity fields"
+    assert message_of(try parse_hero_build_metadata([18, 0])) == "Hero build metadata has an incorrect protobuf wire type"
+    assert message_of(try parse_hero_build_metadata([42, 1, 255])) == "invalid utf-8 sequence of 1 bytes from index 0"
+    assert parse_identity([42, 1, 255, 8, 3])?.build_id == .Some(3)
+    let prefix = "Invalid hero build: failed to decode Protobuf message: "
+    assert message_of(try decode_hero_build([16, 1, 18, 0]))
+        == "${prefix}HeroBuild.hero_id: invalid wire type: LengthDelimited (expected Varint)"
+    assert message_of(try decode_hero_build([42, 1, 255])) == "${prefix}HeroBuild.name: invalid string value: data is not UTF-8 encoded"
+    assert message_of(try decode_hero_build([82, 2, 10, 5])) == "${prefix}Details.categories: HeroBuild.details: buffer underflow"
+}
+
+test "unknown groups have a depth limit" {
+    // The groups are in the details, because the envelope reader refuses groups.
+    for levels in [1u64, 90, 200] {
+        let groups = std.bytes.Bytes.new()
+        for _ in 0..levels { groups.push_byte(27) }
+        for _ in 0..levels { groups.push_byte(28) }
+        let bytes = std.bytes.Bytes.new()
+        push_bytes_field(mut bytes, 10, groups)
+        assert (try decode_hero_build(bytes)).is_ok() == (levels < 100)
+    }
+    assert (try decode_hero_build([82, 2, 27, 36])).is_err() && (try decode_hero_build([82, 1, 27])).is_err()
+}
+
+test "equal content ignores the times and default values" {
+    let presentation = create_presentation(1, create_snapshot())?
+    let first = encode_hero_build(presentation, 1, 7, 1)?
+    assert same_build_content(first, encode_hero_build(presentation, 1, 7, 2)?)?
+    assert !same_build_content(first, encode_hero_build(presentation, 2, 7, 1)?)?
+    let build = decode_hero_build(first)?
+    build.version = .None
+    build.published = .None
+    let .Some(details) = build.details else { fail deadlock.data.Error.new("Missing details") }
+    let changed = details.clone()
+    changed.categories[0].description = .None
+    changed.categories[0].optional = .None
+    changed.categories[0].items[0].annotation = .None
+    build.details = .Some(changed)
+    assert same_build_content(first, build.encode())? && matches_presentation(build.encode(), presentation)?
+    build.version = .Some(1)
+    assert !same_build_content(first, build.encode())?
+}
+
+test "a private build has a local ID and no publication time" {
+    let metadata = HeroBuildMetadata { build_id: .Some(1000), author_account_id: .Some(7), publish_timestamp: .Some(0) }
+    assert metadata.private_build_id(7) == .Some(1000) && metadata.private_build_id(8).is_none()
+    metadata.build_id = .Some(1001)
+    assert metadata.private_build_id(7).is_none()
+    metadata.build_id = .Some(5)
+    metadata.publish_timestamp = .Some(1)
+    assert metadata.private_build_id(7).is_none()
+}

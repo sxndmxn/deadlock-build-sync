@@ -1,0 +1,70 @@
+namespace deadlock.steam
+
+@derive(Copy)
+pub enum FieldValue {
+    Integer { value: u64 }
+    Fixed64
+    /// The range of the field in the message bytes.
+    Bytes { range: BinaryCursor }
+    Fixed32
+}
+
+@derive(Copy)
+pub struct Field {
+    pub number: u32
+    pub value: FieldValue
+}
+
+/// Reads the fields of one message. It refuses groups.
+@derive(Copy)
+pub struct Fields {
+    input: BinaryCursor
+    remaining_fields: u64 = MAX_VALUE_COUNT
+}
+
+pub fn Fields.new(bytes: [u8]) -> Fields fails { deadlock.data.Error } {
+    let _ = checked_total([bytes.len()])?
+    Fields { input: BinaryCursor.new(bytes) }
+}
+
+/// Reads the next field. The end of the message gives `None`.
+pub fn Fields.next(mut fields: Fields, bytes: [u8]) -> Option<Field> fails { deadlock.data.Error } {
+    if fields.input.remaining() == 0 { return .None }
+    if fields.remaining_fields == 0 { fail deadlock.data.Error.new("Protobuf field count exceeds 1,000,000") }
+    fields.remaining_fields -= 1
+    let key = read_varint(mut fields.input, bytes)?
+    let number = key >> 3
+    require_range(number <= 0xffff_ffff)?
+    if number == 0 || number >= 0x2000_0000 {
+        fail deadlock.data.Error.new("Protobuf field number is outside the permitted range")
+    }
+    let value: FieldValue = match key & 7 {
+        0 => .Integer(read_varint(mut fields.input, bytes)?),
+        1 => {
+            let _ = fields.input.split(8)?
+            .Fixed64
+        }
+        2 => {
+            let length = read_varint(mut fields.input, bytes)?
+            .Bytes(fields.input.split(length)?)
+        }
+        5 => {
+            let _ = fields.input.split(4)?
+            .Fixed32
+        }
+        wire_type => fail deadlock.data.Error.new("Unsupported protobuf wire type $wire_type"),
+    }
+    .Some(Field { number: number.to_u32(), value })
+}
+
+pub fn read_varint(mut input: BinaryCursor, bytes: [u8]) -> u64 fails { deadlock.data.Error } {
+    let value: u64 = 0
+    for index in 0..10 {
+        let byte = input.read_byte(bytes)?
+        if index == 9 && byte > 1 { fail deadlock.data.Error.new("Protobuf varint exceeds 64 bits") }
+        let shift: u64 = index * 7
+        value |= (byte & 0x7f).to_u64() << shift
+        if byte < 0x80 { return value }
+    }
+    fail deadlock.data.Error.new("Protobuf varint has no terminator")
+}

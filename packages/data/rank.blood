@@ -1,0 +1,108 @@
+namespace deadlock.data
+
+const TIERS: [str; 11] = ["initiate", "seeker", "acolyte", "sentinel", "mystic", "ritualist", "emissary", "oracle", "phantom", "ascendant", "eternus"]
+const DIVISIONS: [str; 6] = ["i", "ii", "iii", "iv", "v", "vi"]
+const DIVISION_NAMES: [str; 6] = ["one", "two", "three", "four", "five", "six"]
+
+/// A rank badge: the tier multiplied by ten, plus the division.
+@derive(Copy, Eq, Ord)
+pub struct Rank {
+    priv value: u64
+}
+
+pub fn Rank.from_badge(badge: u64) -> Rank fails { Error } {
+    let tier = badge / 10
+    let division = badge % 10
+    if tier < 1 || tier > 11 || division < 1 || division > 6 { fail Error.new("Invalid rank badge: $badge") }
+    Rank { value: badge }
+}
+
+pub fn Rank.badge(rank: Rank) -> u64 { rank.value }
+pub fn Rank.tier(rank: Rank) -> u64 { rank.value / 10 }
+pub fn Rank.division_label(rank: Rank) -> str { std.text.ascii_upper_str(DIVISIONS[rank.value % 10 - 1]) }
+
+pub fn Rank.tier_label(rank: Rank) -> str {
+    let label: str = TIERS[rank.tier() - 1].clone()
+    let first: str = label[..1].clone()
+    let rest: str = label[1..].clone()
+    "${std.text.ascii_upper_str(first)}$rest"
+}
+
+pub fn Rank.label(rank: Rank) -> str { "${rank.tier_label()} ${rank.division_label()}" }
+
+/// The command line text, for example `ritualist-i`.
+pub fn Rank.command_text(rank: Rank) -> str { "${TIERS[rank.tier() - 1]}-${DIVISIONS[rank.value % 10 - 1]}" }
+
+priv fn position(names: [str], wanted: str) -> Option<u64> {
+    for index in 0..names.len() {
+        if names[index] == wanted { return .Some(index) }
+    }
+    .None
+}
+
+priv fn parse_small_integer(value: str) -> Option<u64> {
+    let digits = if value.starts_with("+") { value[1..].clone() } else { value.clone() }
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { return .None }
+    let .Some(number) = (try std.num.parse_u64(digits)).ok() else { return .None }
+    if number > 65_535 { .None } else { .Some(number) }
+}
+
+pub fn Rank.parse(value: str) -> Rank fails { Error } {
+    if parse_small_integer(value) is .Some(badge) { return Rank.from_badge(badge)? }
+    let words: Vec<str> = []
+    let word = ""
+    for character in value.chars() {
+        if std.text.is_whitespace(character) || character == '_' {
+            if !word.is_empty() { words.push(std.mem.replace(mut word, "")) }
+        } else {
+            word.push_scalar(character)
+        }
+    }
+    if !word.is_empty() { words.push(move word) }
+    let normalized = std.text.ascii_lower_str(std.text.join(words, "-"))
+    let .Some(split) = (try normalized.rfind("-")).ok() else { fail Error.new("Rank must include a tier and division") }
+    let tier: str = match normalized[..split] {
+        "alchemist" => "acolyte",
+        "arcanist" => "sentinel",
+        "archon" => "emissary",
+        other => other.clone(),
+    }
+    let .Some(tier_index) = position(TIERS, tier) else { fail Error.new("Unknown rank tier: $tier") }
+    let division = normalized[split + 1..].clone()
+    let number: u64 = match parse_small_integer(division) {
+        .Some(number) => number,
+        .None => match position(DIVISIONS, division) {
+            .Some(index) => index + 1,
+            .None => match position(DIVISION_NAMES, division) {
+                .Some(index) => index + 1,
+                .None => fail Error.new("Unknown rank division"),
+            },
+        },
+    }
+    if number < 1 || number > 6 { fail Error.new("Rank division must be between 1 and 6") }
+    Rank.from_badge((tier_index + 1) * 10 + number)?
+}
+
+/// Ritualist I to Eternus V is the default of the command line and the API session.
+@derive(Copy, Eq)
+pub struct RankRange {
+    pub minimum: Rank = Rank { value: 61 }
+    pub maximum: Rank = Rank { value: 115 }
+}
+
+pub fn RankRange.api_parameters(ranks: RankRange) -> Vec<(str, Json)> {
+    [
+        ("min_average_badge", Json.Unsigned(ranks.minimum.value)),
+        ("max_average_badge", Json.Unsigned(ranks.maximum.value)),
+    ]
+}
+
+pub fn RankRange.label(ranks: RankRange) -> str {
+    if ranks.minimum == ranks.maximum { return ranks.minimum.label() }
+    "${ranks.minimum.label()}–${ranks.maximum.label()}"
+}
+
+pub fn RankRange.validate(ranks: RankRange) -> RankRange fails { Error } {
+    if ranks.minimum > ranks.maximum { fail Error.new("Minimum rank exceeds maximum rank") }
+    ranks
+}

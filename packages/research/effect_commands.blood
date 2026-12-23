@@ -1,0 +1,87 @@
+/// The commands that test the item effect model.
+namespace deadlock.research
+
+const GLOBAL_PENALTIES: [f64; 5] = [1.0, 5.0, 20.0, 50.0, 200.0]
+const HERO_PENALTIES: [f64; 4] = [20.0, 100.0, 300.0, 1000.0]
+/// Penalties large enough to remove all item effects. This design is the baseline.
+const BASELINE_PENALTY: f64 = 1e9
+
+/// Reads `GLOBAL:HERO[:lead=SCALE|:spirit=SCALE|:rank=SCALE]`.
+priv fn parse_design(value: str) -> EffectModel fails { deadlock.data.Error } {
+    let problem = "Design must be GLOBAL:HERO[:lead=SCALE|:spirit=SCALE|:rank=SCALE] with positive penalties and a scale of 0 or more: $value"
+    let parts = value.split(":")
+    if parts.len() < 2 || parts.len() > 3 { fail deadlock.data.Error.new(problem) }
+    let penalties = deadlock.analysis.EffectPenalties { global_item: parse_number(parts[0], problem)?, hero_item: parse_number(parts[1], problem)? }
+    if !(penalties.global_item > 0.0 && penalties.hero_item > 0.0) { fail deadlock.data.Error.new(problem) }
+    if parts.len() == 2 { return EffectModel { penalties } }
+    let .Some(split) = (try parts[2].find("=")).ok() else { fail deadlock.data.Error.new(problem) }
+    let kind: Interaction = match parts[2][..split] {
+        "lead" => .TeamLead,
+        "spirit" => .EnemySpirit,
+        "rank" => .Rank,
+        _ => fail deadlock.data.Error.new(problem),
+    }
+    let scale = parse_number(parts[2][split + 1..].clone(), problem)?
+    if !(scale >= 0.0) { fail deadlock.data.Error.new(problem) }
+    EffectModel { penalties, interaction: .Some(ScaledInteraction { kind, scale }) }
+}
+
+priv fn list_default_designs() -> Vec<EffectModel> {
+    let designs: Vec<EffectModel> = [
+        EffectModel { penalties: deadlock.analysis.EffectPenalties { global_item: BASELINE_PENALTY, hero_item: BASELINE_PENALTY } },
+    ]
+    for global_item in GLOBAL_PENALTIES {
+        for hero_item in HERO_PENALTIES { designs.push(EffectModel { penalties: deadlock.analysis.EffectPenalties { global_item, hero_item } }) }
+    }
+    designs
+}
+
+priv fn interaction_text(interaction: Option<ScaledInteraction>) -> str {
+    let .Some(scaled) = interaction else { return "none" }
+    let name = match scaled.kind {
+        .TeamLead => "lead",
+        .EnemySpirit => "spirit",
+        .Rank => "rank",
+    }
+    "$name=${number_text(scaled.scale)}"
+}
+
+/// Compares item effect model designs by held-out log loss on one extracted run.
+///
+/// Options: `[GLOBAL:HERO[:lead=SCALE|:spirit=SCALE|:rank=SCALE] ...]`.
+/// `GLOBAL` and `HERO` are the item ridge penalties. `lead=SCALE` adds item and team lead
+/// interactions. `spirit=SCALE` adds item and enemy spirit share interactions.
+/// The output has one line for each design. A lower log loss means better predictions of match results.
+priv fn run_compare_effect_models(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let designs: Vec<EffectModel> = []
+    for option in options { designs.push(parse_design(option)?) }
+    if designs.is_empty() { designs = list_default_designs() }
+    write_line("global_item\thero_item\tinteraction\tdefault\tlog_loss\tdifference_from_first\tstandard_error\tobservations")?
+    let installed = deadlock.analysis.EffectPenalties {}
+    for result in compare_effect_models(paths, deadlock.analysis.ExtractionResources {}, designs)? {
+        let model: EffectModel = result.model
+        let is_default = model.interaction.is_none()
+            && model.penalties.global_item == installed.global_item
+            && model.penalties.hero_item == installed.hero_item
+        let design = "${number_text(model.penalties.global_item)}\t${number_text(model.penalties.hero_item)}\t${interaction_text(model.interaction)}"
+        let losses = "${fixed(result.log_loss, 6)}\t${fixed(result.difference, 6)}\t${fixed(result.difference_standard_error, 6)}"
+        write_line("$design\t${if is_default { "yes" } else { "no" }}\t$losses\t${result.observations}")?
+    }
+}
+
+/// Writes item effects from two disjoint halves of the development matches.
+///
+/// The output has one line for each sample, hero, phase, and item.
+/// Compare the samples to measure how reliable the effect estimates are.
+priv fn run_export_split_item_effects(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    refuse_options(options)?
+    let rows = estimate_split_item_effects(paths, deadlock.analysis.ExtractionResources {})?
+    let output = "sample\thero_id\tphase_s\titem_id\titem_name\ttier\tadoption\towner_win_rate\teffect\tobservations\n"
+    for row in rows {
+        output.push("${row.sample}\t${row.hero_id}\t${row.phase_s}\t${row.item_id}\t${row.item_name}\t${row.tier}")
+        output.push("\t${fixed(row.adoption, 6)}\t${fixed(row.owner_win_rate, 6)}\t${fixed(row.effect, 6)}\t${row.observations}\n")
+    }
+    write_text(output)?
+}

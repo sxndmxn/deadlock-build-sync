@@ -1,0 +1,60 @@
+namespace deadlock.input
+
+/// One GET request.
+pub struct HttpRequest {
+    /// The complete URL with the encoded query. It has no fragment and no credentials.
+    pub url: str
+    /// The header names and values, in the order to send.
+    pub headers: Vec<(str, str)>
+    /// The time limit to connect. It is always positive and equal to the total limit.
+    pub connect_timeout: std.time.Duration
+    /// The time limit for the complete request, including the body. It is always positive.
+    pub total_timeout: std.time.Duration
+    /// The maximum count of body bytes after the content encoding is removed.
+    pub maximum_body_bytes: u64
+}
+
+/// A complete response with any status.
+pub struct HttpResponse {
+    pub status: u16
+    /// The value of the first `Retry-After` header.
+    pub retry_after: Option<str>
+    /// The body without its content encoding. The client reads it only when the status is 200 to 299.
+    pub body: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransportFailure {
+    /// The time limit passed before the complete response header arrived. The client tries again.
+    TimeLimit
+    /// The peer reset or closed an open connection before the complete response arrived.
+    /// The client tries again.
+    Connection
+    /// The body of a response with a status from 200 to 299 exceeds the maximum. The client stops.
+    Size
+    /// Another fault. The client stops. The Rust client also stops for these faults: a host name
+    /// that does not resolve, a refused connection, an unreachable host, a time limit that passes
+    /// while the body arrives, a content encoding that is invalid or incomplete, an invalid
+    /// certificate, and a malformed response.
+    Other
+}
+
+/// A request without a complete response.
+@derive(Eq)
+pub struct TransportError {
+    pub failure: TransportFailure
+    /// The error text for the user. The Rust version writes `timeout: global` for `TimeLimit`,
+    /// `io: timeout: global` for a time limit in the body, `io: gzip decompression failed: ...`,
+    /// and `io: ...` with the system text for most other faults. The client writes the text for `Size`.
+    pub message: str
+}
+
+/// Sends HTTP requests.
+///
+/// A layer follows no redirect and returns each status as a response. It keeps no cookies and
+/// sends no credentials. It must not fail because of the body when the status is not 200 to 299.
+/// Several tasks can call it at the same time.
+pub shareable service HttpTransport {
+    /// Sends one GET request and reads the complete response.
+    fn get(request: HttpRequest) -> HttpResponse fails { TransportError };
+}

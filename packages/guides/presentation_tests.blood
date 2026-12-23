@@ -1,0 +1,102 @@
+namespace deadlock.guides
+
+priv fn sample_trailer() -> ManagedTrailer {
+    ManagedTrailer { path_id: "1-main", patch_title: "Update", snapshot_id: "reference" }
+}
+
+test "reads windows trailer" {
+    let description = sample_trailer().render().replace("\n", "\r\n")
+    assert ManagedTrailer.parse(description) == .Some(sample_trailer())
+}
+
+test "a trailer requires the current marker and a valid build path" {
+    let rendered = sample_trailer().render()
+    assert ManagedTrailer.parse(rendered.replace("v2]", "v1]")).is_none()
+    assert ManagedTrailer.is_marked(rendered.replace("v2]", "v1]"))
+    assert !ManagedTrailer.is_marked("text")
+    assert ManagedTrailer.parse(rendered.replace("1-main", "1-Main")).is_none()
+    assert ManagedTrailer.parse(rendered.replace("1-main.", "1-main")).is_none()
+    let short = ManagedTrailer { path_id: "1-main", patch_title: "", snapshot_id: "" }
+    assert ManagedTrailer.parse("$MANAGED_MARKER\nBuild path: 1-main.") == .Some(short)
+}
+
+priv fn sample_category(name: str, optional: bool) -> PresentationCategory {
+    PresentationCategory {
+        name: name.clone(), description: "", width: 100.0, height: 56.0, optional,
+        items: [PresentationItem {
+            item_id: 5, name: "Item", annotation: "", required_flex_slots: .None, sell_priority: .None,
+            imbue_target_ability_id: .None,
+        }],
+    }
+}
+
+priv fn sample_content(panels: Vec<str>) -> PresentationContent {
+    let categories: Vec<PresentationCategory> = []
+    for index in 0..panels.len() { categories.push(sample_category(panels[index], index > 0)) }
+    PresentationContent {
+        hero_id: 1, name: "Build", tag_ids: [1, 2, 3], description: sample_trailer().render(), categories,
+        abilities: .Some(PresentationAbilities { ability_ids: [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4], annotation: "" }),
+    }
+}
+
+priv fn failure_of(content: PresentationContent) -> str {
+    match (try BuildPresentation.new(content.clone())) {
+        .Ok(_) => "",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+test "panels need their required order" {
+    let base: Vec<str> = ["MAIN CORE", "TIER 1", "TIER 2", "TIER 3", "TIER 4"]
+    assert failure_of(sample_content(base)) == ""
+    assert failure_of(sample_content(["MAIN CORE", "VS WEAPON", "VS SUSTAIN", "TIER 1", "TIER 2", "TIER 3", "TIER 4"])) == ""
+    let cases: Vec<Vec<str>> = [
+        ["MAIN CORE", "TIER 1", "TIER 2", "TIER 3"],
+        ["CORE", "TIER 1", "TIER 2", "TIER 3", "TIER 4"],
+        ["MAIN CORE", "TIER 2", "TIER 1", "TIER 3", "TIER 4"],
+        ["MAIN CORE", "VS SPIRIT", "VS WEAPON", "TIER 1", "TIER 2", "TIER 3", "TIER 4"],
+        ["MAIN CORE", "VS SPIRIT", "VS SPIRIT", "TIER 1", "TIER 2", "TIER 3", "TIER 4"],
+    ]
+    for panels in cases {
+        assert failure_of(sample_content(panels)).starts_with("Build requires MAIN CORE")
+    }
+    let empty_tier = sample_content(base)
+    empty_tier.categories[1].items = []
+    assert failure_of(empty_tier) == ""
+    let empty_core = sample_content(base)
+    empty_core.categories[0].items = []
+    assert failure_of(empty_core).starts_with("Build requires MAIN CORE")
+}
+
+test "a presentation refuses invalid content" {
+    let base = sample_content(["MAIN CORE", "TIER 1", "TIER 2", "TIER 3", "TIER 4"])
+    assert BuildPresentation.new(base.clone())?.content().name == "Build"
+    let name = base.clone()
+    name.name = std.text.repeat("é", 50)
+    assert failure_of(name) == ""
+    name.name.push("e")
+    assert failure_of(name) == "Build requires a positive hero ID and a name with 1 to 50 characters"
+    name.name = "\u{a0} "
+    assert failure_of(name) == "Build requires a positive hero ID and a name with 1 to 50 characters"
+    let tags = base.clone()
+    tags.tag_ids = [1, 2, 1]
+    assert failure_of(tags) == "Build requires three distinct positive tags"
+    let description = base.clone()
+    description.description = "${std.text.repeat("x", 1025)}"
+    assert failure_of(description) == "Build description exceeds 1024 UTF-8 bytes"
+    description.description = "text"
+    assert failure_of(description) == "Build description has no managed marker with a valid build path"
+    let size = base.clone()
+    size.categories[2].width = 0.0
+    assert failure_of(size) == "Category dimensions must be finite positive numbers"
+    size.categories[2].width = std.f32.NAN
+    assert failure_of(size) == "Category dimensions must be finite positive numbers"
+    let item = base.clone()
+    item.categories[0].items[0].imbue_target_ability_id = .Some(0)
+    assert failure_of(item) == "Item has an invalid flex slot count or imbue ability ID"
+    item.categories[0].items[0].item_id = 0
+    assert failure_of(item) == "Item requires a positive ID and an annotation of at most 240 UTF-8 bytes"
+    let abilities = base.clone()
+    abilities.abilities = .Some(PresentationAbilities { ability_ids: [1], annotation: "" })
+    assert failure_of(abilities) == "Ability order must contain four purchases for each of four abilities"
+}

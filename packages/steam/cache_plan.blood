@@ -1,0 +1,226 @@
+namespace deadlock.steam
+
+pub struct CacheUpdate {
+    priv original_fingerprint: str
+    priv manifest: deadlock.data.Json
+    priv original_bytes: Vec<u8>
+    priv replacement: SteamCache
+    priv account_id: u32
+    priv build_ids: std.BTreeMap<BuildKey, u64>
+    priv created: u64
+    priv updated: u64
+    priv removed: u64
+}
+
+pub fn CacheUpdate.replacement(update: CacheUpdate) -> view SteamCache { update.replacement }
+pub fn CacheUpdate.build_ids(update: CacheUpdate) -> view std.BTreeMap<BuildKey, u64> { update.build_ids }
+pub fn CacheUpdate.created(update: CacheUpdate) -> u64 { update.created }
+pub fn CacheUpdate.updated(update: CacheUpdate) -> u64 { update.updated }
+pub fn CacheUpdate.removed(update: CacheUpdate) -> u64 { update.removed }
+
+/// An installed build that the update keeps or replaces.
+priv struct ExistingBuild {
+    build_id: u64
+    value: Kv3Value
+}
+
+/// The managed builds of the target heroes, and every other value of the section.
+priv struct TargetBuilds {
+    retained: Vec<Kv3Value> = []
+    existing: std.BTreeMap<BuildKey, ExistingBuild> = std.BTreeMap.new()
+    removed: u64 = 0
+}
+
+/// Prepares a cache replacement without writing Steam data.
+///
+/// Fails for ambiguous build identities, exhausted local IDs, or changed unrelated values.
+pub fn prepare_cache_update(original: SteamCache, request: CacheUpdateRequest) -> CacheUpdate needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    let desired = validate_request(request)?
+    let account_id = request.account_id
+    let document = original.document.clone()
+    let scan = ManagedScan.scan(original, account_id)?
+    if scan.unreadable() > 0 {
+        std.sys.Stdio.eprintln("Warning: ${scan.unreadable()} private builds in the Steam cache cannot be parsed. They stay in place")
+    }
+    let heroes = hero_ids(desired)
+    let targets = select_target_builds(original.document.root.field(UNPUBLISHED)?.array()?, scan, desired, heroes)?
+    let used = used_local_ids(original, targets, account_id)?
+    let next_id: u64 = 1
+    let build_ids: std.BTreeMap<BuildKey, u64> = std.BTreeMap.new()
+    let values = std.mem.take(mut targets.retained)
+    let created: u64 = 0
+    let updated: u64 = 0
+    for build in request.builds {
+        let previous = targets.existing.get_cloned(build.key)
+        let identifier: u64 = 0
+        if previous is .Some(existing) {
+            identifier = existing.build_id
+        } else {
+            while next_id <= LOCAL_ID_LIMIT && used.contains(next_id) { next_id += 1 }
+            if next_id > LOCAL_ID_LIMIT { fail deadlock.data.Error.new("All 1000 local build IDs are in use") }
+            identifier = next_id
+            next_id += 1
+            created += 1
+        }
+        let blob = wrap_hero_build(encode_hero_build(build.presentation, identifier, account_id, request.timestamp)?)?
+        if previous is .Some(existing) {
+            if same_build_content(existing.value.blob()?, blob)? {
+                values.push(existing.value.clone())
+            } else {
+                updated += 1
+                values.push(Kv3Value.new(.Blob(move blob)))
+            }
+        } else {
+            values.push(Kv3Value.new(.Blob(move blob)))
+        }
+        build_ids.insert(build.key.clone(), identifier)
+    }
+    replace_unpublished(mut document, move values)?
+    validate_sections(document)?
+    let encoded = if document == original.document { original.bytes.clone() } else { encode_kv3(document)? }
+    let replacement = SteamCache.from_bytes(move encoded)?
+    if replacement.document != document { fail deadlock.data.Error.new("Steam cache values changed during serialization") }
+    if unrelated_values(original, heroes, account_id)? != unrelated_values(replacement, heroes, account_id)? {
+        fail deadlock.data.Error.new("Cache replacement changes unrelated Steam data")
+    }
+    let kept = request.builds.len() - created
+    CacheUpdate {
+        original_fingerprint: original.fingerprint(),
+        manifest: backup_manifest(request, build_ids),
+        original_bytes: original.bytes.clone(),
+        replacement: move replacement,
+        account_id,
+        build_ids: move build_ids,
+        created,
+        updated,
+        removed: if targets.removed > kept { targets.removed - kept } else { 0 },
+    }
+}
+
+priv fn hero_ids(keys: std.BTreeSet<BuildKey>) -> std.BTreeSet<u64> {
+    let heroes: std.BTreeSet<u64> = std.BTreeSet.new()
+    keys.for_each { key => { let _ = heroes.insert(key.hero_id) } }
+    heroes
+}
+
+/// Returns the position of the `Unpublished` section in the root object.
+priv fn unpublished_index(members: Vec<(str, Kv3Value)>) -> u64 fails { deadlock.data.Error } {
+    for index in 0..members.len() { if members[index].0 == UNPUBLISHED { return index } }
+    fail deadlock.data.Error.new("Steam cache has no Unpublished section")
+}
+
+/// Puts the values in the section. The members of a typed array have the flag of the array.
+priv fn replace_unpublished(mut document: Kv3Document, move values: Vec<Kv3Value>) fails { deadlock.data.Error } {
+    let kind = std.mem.replace(mut document.root.kind, Kv3Kind.Null)
+    let members: Vec<(str, Kv3Value)> = match move kind {
+        .Object(members) => move members,
+        _ => fail deadlock.data.Error.new("Steam cache root must be an object"),
+    }
+    let index = unpublished_index(members)?
+    if members[index].1.element_type is .Some(element) {
+        if element.0 == 7 {
+            for value in mut values { value.flag = element.1 }
+            if members[index].1.tag >= 24 && values.len() > 255 { members[index].1.tag = 10 }
+        }
+    }
+    members[index].1.kind = .Array(move values)
+    document.root.kind = .Object(move members)
+}
+
+priv fn backup_manifest(request: CacheUpdateRequest, identifiers: std.BTreeMap<BuildKey, u64>) -> deadlock.data.Json {
+    let builds: Vec<deadlock.data.Json> = []
+    for build in request.builds {
+        let build_id: deadlock.data.Json = match identifiers.get_cloned(build.key) {
+            .Some(identifier) => .Unsigned(identifier),
+            .None => .Null,
+        }
+        builds.push(deadlock.data.Json.object([
+            ("hero_id", .Unsigned(build.key.hero_id)),
+            ("path_id", .Text(build.key.path_id.clone())),
+            ("build_id", build_id),
+            ("build_fingerprint", .Text(build.identity.build_fingerprint.clone())),
+        ]))
+    }
+    deadlock.data.Json.object([
+        ("builds", .List(move builds)),
+        ("snapshot", request.snapshot.document.clone()),
+        ("snapshot_id", .Text(request.snapshot.snapshot_id.clone())),
+    ])
+}
+
+/// Separates the managed builds of the desired heroes from the values that stay.
+///
+/// A managed build of a desired hero without a build path, such as a legacy build, is removed.
+priv fn select_target_builds(values: [Kv3Value], scan: ManagedScan, desired: std.BTreeSet<BuildKey>, heroes: std.BTreeSet<u64>) -> TargetBuilds fails { deadlock.data.Error } {
+    // This check makes each build path unique.
+    let _ = scan.positions()?
+    let targets = TargetBuilds {}
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    for index in 0..values.len() {
+        if !scan.is_managed_hero(index, heroes) {
+            targets.retained.push(values[index].clone())
+            continue
+        }
+        targets.removed += 1
+        let .Managed(entry) = scan.entries[index] else { continue }
+        let .Some(key) = entry.key() else { continue }
+        if !desired.contains(key) { continue }
+        let build_id = entry.build_id ?? 0
+        if build_id == 0 || build_id > LOCAL_ID_LIMIT { fail deadlock.data.Error.new("Managed build has an invalid local build ID") }
+        if used.contains(build_id) { fail deadlock.data.Error.new("Managed build paths share one local build ID") }
+        let _ = used.insert(build_id)
+        targets.existing.insert(key, ExistingBuild { build_id, value: values[index].clone() })
+    }
+    targets
+}
+
+/// Collects local IDs from private builds and the selected build.
+priv fn used_local_ids(cache: SteamCache, targets: TargetBuilds, account_id: u32) -> std.BTreeSet<u64> fails { deadlock.data.Error } {
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    targets.existing.for_each { _, existing => { let _ = used.insert(existing.build_id) } }
+    for value in targets.retained { collect_local_ids(value, account_id, mut used) }
+    for name in [FAVORITES, SAVED_LAST_USED, LAST_USED_BUILDS] {
+        collect_local_ids(cache.document.root.field(name)?, account_id, mut used)
+    }
+    used
+}
+
+/// The decoder limits the depth of the values.
+priv fn collect_local_ids(value: Kv3Value, account_id: u32, mut used: std.BTreeSet<u64>) {
+    match value.kind {
+        .Array(values) => { for child in values { collect_local_ids(child, account_id, mut used) } }
+        .Object(members) => { for member in members { collect_local_ids(member.1, account_id, mut used) } }
+        .Unsigned(identifier) => { let _ = used.insert(identifier) }
+        .Signed(identifier) if identifier >= 0 => { let _ = used.insert(identifier.to_u64()) }
+        .Blob(bytes) => {
+            if (try parse_identity(bytes)).ok() is .Some(metadata) {
+                if metadata.private_build_id(account_id) is .Some(identifier) { let _ = used.insert(identifier) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns the document without the managed builds of the desired heroes.
+///
+/// The replacement must keep every other value.
+priv fn unrelated_values(cache: SteamCache, heroes: std.BTreeSet<u64>, account_id: u32) -> Kv3Document fails { deadlock.data.Error } {
+    let scan = ManagedScan.scan(cache, account_id)?
+    let document = cache.document.clone()
+    let values = cache.document.root.field(UNPUBLISHED)?.array()?
+    let kept: Vec<Kv3Value> = []
+    for index in 0..values.len() {
+        if !scan.is_managed_hero(index, heroes) { kept.push(values[index].clone()) }
+    }
+    let kind = std.mem.replace(mut document.root.kind, Kv3Kind.Null)
+    let members: Vec<(str, Kv3Value)> = match move kind {
+        .Object(members) => move members,
+        _ => fail deadlock.data.Error.new("Steam cache root must be an object"),
+    }
+    let index = unpublished_index(members)?
+    members[index].1.kind = .Array(move kept)
+    members[index].1.tag = 8
+    members[index].1.element_type = .None
+    document.root.kind = .Object(move members)
+    document
+}

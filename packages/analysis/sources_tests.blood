@@ -1,0 +1,24 @@
+namespace deadlock.analysis
+
+priv fn json(text: str) -> deadlock.data.Json fails { deadlock.data.Error } { deadlock.data.parse_json(text)? }
+
+priv fn is_valid_shop(text: str) -> bool fails { deadlock.data.Error } {
+    (try validate_shop(deadlock.data.array(json(text)?)?)).is_ok()
+}
+
+test "duplicate identifiers and invalid prices are errors" {
+    let repeated = try select_asset_rows(json("[{\"id\":1},{\"id\":2},{\"id\":1}]")?) { _ => true }
+    assert repeated.is_err()
+    let row = "{\"id\":1,\"cost\":3000}"
+    assert !is_valid_shop("[{\"id\":0,\"cost\":500}]")?
+    assert !is_valid_shop("[{\"id\":1}]")?
+    let rows: Vec<str> = []
+    for id in 1..=1025 { rows.push("{\"id\":$id,\"cost\":1}") }
+    assert !is_valid_shop("[${std.text.join(rows, ",")}]")?
+    rows.pop()?
+    assert is_valid_shop("[${std.text.join(rows, ",")}]")?
+    assert !is_valid_shop("[$row,$row]")?
+    for price in ["0", "null", "\"3000\"", "-1", "3.5", "2147483648"] {
+        assert !is_valid_shop("[{\"id\":1,\"cost\":$price}]")?
+    }
+}

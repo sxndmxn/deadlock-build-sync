@@ -1,0 +1,207 @@
+namespace deadlock.analysis
+
+pub const MATCH_MANIFEST_URL: str = "https://data.deadlock-api.com/v2/manifest.json"
+pub const RANK_RESET_AT: str = "2026-07-30T19:14:37Z"
+
+/// The settings of a run request.
+pub struct RefreshRequest {
+    pub root: str
+    pub run_id: Option<str>
+    pub since: Option<i64>
+    pub as_of: Option<i64>
+    pub ranks: deadlock.data.RankRange
+    pub extraction_resources: ExtractionResources
+    pub resume: bool
+    pub api_base_url: str
+}
+
+/// The limits of the command line and the experiments are 12 GB and 8 threads.
+@derive(Copy)
+pub struct ExtractionResources {
+    pub memory_limit_mb: u64 = 12_000
+    pub threads: u64 = 8
+}
+
+/// Fails when the memory limit or thread count is zero.
+pub fn ExtractionResources.validate(resources: ExtractionResources) fails { deadlock.data.Error } {
+    if resources.memory_limit_mb == 0 || resources.threads == 0 {
+        fail deadlock.data.Error.new("Extraction requires positive memory and thread limits")
+    }
+}
+
+/// The match mode and game mode of every run.
+pub const MATCH_MODE: str = "Ranked"
+pub const GAME_MODE: str = "Normal"
+
+@derive(Copy)
+pub struct Cohort {
+    pub ranks: deadlock.data.RankRange
+    pub since: i64
+    pub as_of: i64
+}
+
+pub fn Cohort.validate(cohort: Cohort) fails { deadlock.data.Error } {
+    cohort.ranks.validate()?
+    if cohort.since < 0 || cohort.since >= cohort.as_of {
+        fail deadlock.data.Error.new("Cohort start must be nonnegative and precede its cutoff")
+    }
+}
+
+/// Returns the manifest record of the cohort.
+pub fn Cohort.record(cohort: Cohort) -> CohortRecord fails { deadlock.data.Error } {
+    cohort.validate()?
+    CohortRecord {
+        minimum_badge: cohort.ranks.minimum.badge(),
+        maximum_badge: cohort.ranks.maximum.badge(),
+        since: deadlock.data.format_timestamp(cohort.since)?,
+        as_of: deadlock.data.format_timestamp(cohort.as_of)?,
+        match_mode: MATCH_MODE,
+        game_mode: GAME_MODE,
+    }
+}
+
+/// Returns the filters that select the cached rows: the record without its cutoff.
+///
+/// The filters are part of the cache file name, so their keys must not change.
+pub fn Cohort.cache_filters(cohort: Cohort) -> deadlock.data.Json fails { deadlock.data.Error } {
+    let filters = cohort.record()?.to_json()
+    filters.remove("as_of")
+    filters
+}
+
+/// The match filters of a run in its manifest, with timestamps as RFC 3339 text.
+@derive(Eq)
+pub struct CohortRecord {
+    pub minimum_badge: u64
+    pub maximum_badge: u64
+    pub since: str
+    pub as_of: str
+    pub match_mode: str
+    pub game_mode: str
+}
+
+/// Fails when a badge is not a rank or the range is inverted.
+pub fn CohortRecord.ranks(record: CohortRecord) -> deadlock.data.RankRange fails { deadlock.data.Error } {
+    let ranks = deadlock.data.RankRange {
+        minimum: deadlock.data.Rank.from_badge(record.minimum_badge)?,
+        maximum: deadlock.data.Rank.from_badge(record.maximum_badge)?,
+    }
+    ranks.validate()?
+}
+
+/// Fails when a badge or a timestamp is invalid.
+pub fn CohortRecord.cohort(record: CohortRecord) -> Cohort fails { deadlock.data.Error } {
+    let cohort = Cohort {
+        ranks: record.ranks()?,
+        since: deadlock.data.parse_timestamp(record.since)?,
+        as_of: deadlock.data.parse_timestamp(record.as_of)?,
+    }
+    cohort.validate()?
+    cohort
+}
+
+pub fn CohortRecord.to_json(record: CohortRecord) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("minimum_badge", .Unsigned(record.minimum_badge)),
+        ("maximum_badge", .Unsigned(record.maximum_badge)),
+        ("since", .Text(record.since.clone())),
+        ("as_of", .Text(record.as_of.clone())),
+        ("match_mode", .Text(record.match_mode.clone())),
+        ("game_mode", .Text(record.game_mode.clone())),
+    ])
+}
+
+pub fn CohortRecord.from_json(value: deadlock.data.Json) -> CohortRecord fails { deadlock.data.Error } {
+    CohortRecord {
+        minimum_badge: deadlock.data.integer(value, "minimum_badge")?,
+        maximum_badge: deadlock.data.integer(value, "maximum_badge")?,
+        since: deadlock.data.text(value, "since")?.to_owned(),
+        as_of: deadlock.data.text(value, "as_of")?.to_owned(),
+        match_mode: deadlock.data.text(value, "match_mode")?.to_owned(),
+        game_mode: deadlock.data.text(value, "game_mode")?.to_owned(),
+    }
+}
+
+/// Returns true for the identifier format of a run without `--run-id`: the UTC start time.
+pub fn is_automatic_run_id(identifier: str) -> bool {
+    if identifier.len() != 16 || identifier.byte(8) != 'T' || identifier.byte(15) != 'Z' { return false }
+    for index in 0..15 {
+        if index != 8 && !std.text.is_ascii_digit(identifier.byte(index)) { return false }
+    }
+    let day = "${identifier[..4]}-${identifier[4..6]}-${identifier[6..8]}"
+    let clock = "${identifier[9..11]}:${identifier[11..13]}:${identifier[13..15]}"
+    (try std.time.parse_rfc3339("${day}T${clock}Z")).is_ok()
+}
+
+pub struct RunPaths {
+    pub run: str
+    pub raw: str
+    /// The cache of downloaded remote files, which all runs share.
+    pub cache: str
+}
+
+const MANIFEST_FILE: str = "manifest.json"
+const DATABASE_FILE: str = "analysis.duckdb"
+
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(stat) { stat.kind is .File } else { false }
+}
+
+/// Opens the paths of an existing analysis run directory.
+///
+/// Fails when the directory has no `manifest.json` file.
+pub fn RunPaths.open(run: str) -> RunPaths needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if !is_regular_file(std.path.join(run, MANIFEST_FILE)) {
+        fail deadlock.data.Error.new("Run directory has no manifest.json: $run")
+    }
+    // A run directory is ROOT/results/RUN_ID, and the shared cache is ROOT/cache.
+    let root = try { std.path.parent(std.path.parent(run)?)? } catch {
+        _ => fail deadlock.data.Error.new("Run directory must be inside ROOT/results")
+    }
+    RunPaths { raw: std.path.join(run, "raw"), run: run.clone(), cache: std.path.join(root, "cache") }
+}
+
+/// Creates the directories of one analysis run.
+///
+/// Fails for an invalid run identifier or a failed directory creation.
+pub fn RunPaths.create(root: str, run_id: Option<str>) -> RunPaths
+    needs { std.sys.Fs, std.sys.Clock } fails { deadlock.data.Error } {
+    let identifier = if run_id is .Some(identifier) { identifier.clone() } else {
+        "${deadlock.data.basic_timestamp(deadlock.data.current_timestamp())}Z"
+    }
+    let valid = !identifier.is_empty() && identifier.len() <= 120
+    for index in 0..identifier.len() {
+        let byte = identifier.byte(index)
+        if !(std.text.is_ascii_alnum(byte) || byte == '-' || byte == '_') { valid = false }
+    }
+    if !valid {
+        fail deadlock.data.Error.new("Run identifier must contain 1 to 120 ASCII letters, digits, hyphens, or underscores")
+    }
+    let run = std.path.join(std.path.join(root, "results"), identifier)
+    let raw = std.path.join(run, "raw")
+    try { std.sys.Fs.make_dir_all(raw)? } catch { problem => fail deadlock.data.io_error(problem) }
+    RunPaths { raw, run, cache: std.path.join(root, "cache") }
+}
+
+/// The manifest file of the run.
+pub fn RunPaths.manifest(paths: RunPaths) -> str { std.path.join(paths.run, MANIFEST_FILE) }
+
+/// The extracted DuckDB database of the run.
+pub fn RunPaths.database(paths: RunPaths) -> str { std.path.join(paths.raw, DATABASE_FILE) }
+
+/// A source file or a record in the `raw` directory of the run.
+pub fn RunPaths.raw_file(paths: RunPaths, name: str) -> str { std.path.join(paths.raw, name) }
+
+/// The fingerprint of the extraction SQL that this executable runs.
+///
+/// A resumed run must have the same fingerprint, because the SQL defines the extracted tables.
+pub fn extraction_sql_sha256() -> str {
+    let bytes = std.bytes.Bytes.new()
+    for (name, sql) in extraction_sql_files() {
+        bytes.push_u64_le(name.len())
+        bytes.push_str(name)
+        bytes.push_u64_le(sql.len())
+        bytes.push_str(sql)
+    }
+    deadlock.data.sha256(bytes)
+}

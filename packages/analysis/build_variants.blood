@@ -1,0 +1,273 @@
+namespace deadlock.analysis
+
+const MAXIMUM_ADDITIONAL_BUILDS: u64 = 2
+/// The hero adoption range of a variant key item at one of its phases.
+const KEY_ITEM_MINIMUM_ADOPTION: f64 = 0.05
+const KEY_ITEM_MAXIMUM_ADOPTION: f64 = 0.70
+
+/// The rule that separates additional builds from the main build and from each other.
+///
+/// Two builds are distinct when each has at least `minimum_distinct_items` expensive CORE items
+/// that the other lacks, and the different items account for at least `minimum_separation` of
+/// the combined unique item cost. Smaller values accept more similar additional builds.
+@derive(Copy)
+pub struct VariantSelection {
+    pub minimum_distinct_items: u64
+    pub minimum_separation: f64
+    pub maximum_additional_builds: u64
+}
+
+/// Returns the selection rule of a catalog's build rules.
+pub fn VariantSelection.from_rules(rules: deadlock.guides.BuildRules) -> VariantSelection {
+    VariantSelection {
+        minimum_distinct_items: rules.variant_distinct_items,
+        minimum_separation: rules.variant_separation,
+        maximum_additional_builds: MAXIMUM_ADDITIONAL_BUILDS,
+    }
+}
+
+/// Returns true when the two builds are distinct under this rule.
+pub fn VariantSelection.is_distinct(selection: VariantSelection, first: AssembledBuild, second: AssembledBuild, catalog: ItemCatalog) -> bool {
+    selection.has_distinct_core(first.core, second.core, catalog)
+}
+
+/// Returns true when the two CORE purchase orders are distinct under this rule.
+fn VariantSelection.has_distinct_core(selection: VariantSelection, first: [deadlock.guides.BuildItem], second: [deadlock.guides.BuildItem], catalog: ItemCatalog) -> bool {
+    if core_separation(first, second, catalog, selection.minimum_distinct_items) is .Some(share) {
+        share >= selection.minimum_separation
+    } else {
+        false
+    }
+}
+
+/// A build assembled from players who own its key item at 20 or 30 minutes.
+pub struct ItemVariant {
+    pub build: AssembledBuild
+    pub owners: u64
+}
+
+/// The first gate that rejected a candidate key item, or its selection.
+@derive(Copy, Eq)
+pub enum VariantGate {
+    /// The item is the key item of the main build.
+    MainKeyItem
+    /// At both phases, the hero adoption is outside 5% to 70% or the effect is not positive.
+    UnsupportedItem
+    /// Fewer than 100 distinct player matches own the item at 20 or 30 minutes.
+    FewOwners
+    /// The states of the owners did not assemble a build.
+    NoBuild
+    /// The assembled build does not include the item in CORE.
+    KeyItemOutsideCore
+    /// The build is too similar to the main build or to a selected additional build.
+    Similar
+    /// The selection reached the maximum number of additional builds.
+    BuildLimit
+    /// The build was selected.
+    Selected
+}
+
+pub fn VariantGate.name(gate: VariantGate) -> str {
+    match gate {
+        .MainKeyItem => "main_key_item",
+        .UnsupportedItem => "unsupported_item",
+        .FewOwners => "few_owners",
+        .NoBuild => "no_build",
+        .KeyItemOutsideCore => "key_item_outside_core",
+        .Similar => "similar",
+        .BuildLimit => "build_limit",
+        .Selected => "selected",
+    }
+}
+
+/// One Tier 3 or Tier 4 item of a hero and the gate result of its build.
+@derive(Copy)
+pub struct VariantCandidate {
+    pub item_id: u64
+    /// The hero adoption at 20 and 30 minutes.
+    pub adoption: [f64; 2]
+    /// The hero effect at 20 and 30 minutes.
+    pub effect: [f64; 2]
+    /// The distinct player matches that own the item at 20 or 30 minutes.
+    pub owners: u64 = 0
+    /// The separation from the main build, when the owners assembled a build.
+    pub separation_main: Option<f64> = .None
+    /// The smallest separation from the main build and the selected builds at the last comparison.
+    pub separation_minimum: Option<f64> = .None
+    pub gate: VariantGate = .Selected
+}
+
+/// Records a gate when no earlier gate rejected the item.
+priv fn VariantCandidate.reject(mut candidate: VariantCandidate, gate: VariantGate) {
+    if candidate.gate == .Selected { candidate.gate = gate }
+}
+
+/// The gate result of every Tier 3 or Tier 4 item, and the selected builds.
+pub struct VariantResult {
+    pub candidates: Vec<VariantCandidate>
+    pub selected: Vec<ItemVariant>
+}
+
+/// Selects distinct variants from development matches without using test outcomes.
+///
+/// Each variant needs 100 distinct player matches and the distinct items of the rule in each
+/// direction. A hero can retain only its main build when the candidates are similar or lack
+/// support. The candidates are assembled first. Then the selection orders them by separation and support.
+///
+/// Fails when the owner statistics are invalid.
+pub fn select_item_variants(hero_id: u64, states: [LandmarkState], development: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, main: AssembledBuild, rule: VariantSelection)
+    -> VariantResult fails { deadlock.data.Error } {
+    let candidates: Vec<VariantCandidate> = []
+    let builds: std.BTreeMap<u64, ItemVariant> = std.BTreeMap.new()
+    for item in catalog.items {
+        if item.tier < EXPENSIVE_TIER { continue }
+        let (candidate, variant) = describe_item_variant(hero_id, item.item_id, states, development, table, catalog, medians)?
+        if item.item_id == main.key_item_id {
+            candidate.gate = .MainKeyItem
+        } else if candidate.gate == .Selected && move variant is .Some(built) {
+            candidate.separation_main = .Some(build_separation(main, built.build, catalog, rule.minimum_distinct_items))
+            builds.insert(item.item_id, built)
+        }
+        candidates.push(candidate)
+    }
+    let selected = select_distinct_variants(mut candidates, mut builds, main, catalog, rule)
+    VariantResult { candidates: move candidates, selected: move selected }
+}
+
+/// Selects the candidate with the largest separation times the square root of its owners, repeatedly.
+priv fn select_distinct_variants(mut candidates: Vec<VariantCandidate>, mut builds: std.BTreeMap<u64, ItemVariant>, main: AssembledBuild, catalog: ItemCatalog, rule: VariantSelection) -> Vec<ItemVariant> {
+    let selected: Vec<ItemVariant> = []
+    while selected.len() < rule.maximum_additional_builds {
+        let best: Option<u64> = .None
+        let best_score: f64 = 0.0
+        for index in 0..candidates.len() {
+            let .Some(variant) = builds.get_view(candidates[index].item_id) else { continue }
+            let separation = eligible_separation(main, variant.build, catalog, rule.minimum_distinct_items)
+            for other in selected {
+                let share = eligible_separation(other.build, variant.build, catalog, rule.minimum_distinct_items)
+                separation = if separation is .Some(first) && share is .Some(second) { .Some(std.f64.min(first, second)) } else { .None }
+            }
+            candidates[index].separation_minimum = .Some(separation ?? 0.0)
+            if separation is .Some(share) && share >= rule.minimum_separation {
+                candidates[index].gate = .BuildLimit
+                let score = share * std.f64.sqrt(variant.owners.to_f64())
+                if best is .None || score > best_score {
+                    best = .Some(index)
+                    best_score = score
+                }
+            } else {
+                candidates[index].gate = .Similar
+            }
+        }
+        let .Some(index) = best else { break }
+        candidates[index].gate = .Selected
+        if builds.remove(candidates[index].item_id) is .Some(variant) { selected.push(variant) }
+    }
+    selected
+}
+
+/// Applies the support, owner, and assembly gates to one item and returns the result.
+///
+/// The variant is present when the item passes the owner and assembly gates. The gate names
+/// the first gate that rejected the item, so an unsupported item can still have a variant.
+///
+/// Development selection also applies the support gate. Production re-assembles a selected
+/// item from all folds without it, so the all-fold effects cannot drop a selected strategy.
+///
+/// Fails when the owner statistics are invalid.
+pub fn describe_item_variant(hero_id: u64, item_id: u64, states: [LandmarkState], selected: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>)
+    -> (VariantCandidate, Option<ItemVariant>) fails { deadlock.data.Error } {
+    let candidate = VariantCandidate { item_id, adoption: [0.0, 0.0], effect: [0.0, 0.0] }
+    let supported = false
+    for index in 0..LATE_PHASES.len() {
+        if catalog.column(item_id) is .Some(column) && table.get_view((hero_id, LATE_PHASES[index])) is .Some(effects) {
+            candidate.adoption[index] = effects.adoption[column]
+            candidate.effect[index] = effects.effects[column]
+        }
+        let adoption = candidate.adoption[index]
+        supported = supported
+            || (adoption >= KEY_ITEM_MINIMUM_ADOPTION && adoption <= KEY_ITEM_MAXIMUM_ADOPTION && candidate.effect[index] > 0.0)
+    }
+    let owners: Set<(u64, u64)> = Set.new()
+    for position in selected {
+        let state: LandmarkState = states[position]
+        if state.hero_id == hero_id && has_id(LATE_PHASES, state.landmark_s) && state.item_ids.contains(item_id) {
+            owners.insert((state.match_id, state.player_slot))
+        }
+    }
+    candidate.owners = owners.len()
+    if !supported { candidate.gate = .UnsupportedItem }
+    if owners.len() < MINIMUM_OBSERVATIONS {
+        candidate.reject(.FewOwners)
+        return (candidate, .None)
+    }
+    let owned = filter_states(states, selected) { state =>
+        state.hero_id == hero_id && owners.contains((state.match_id, state.player_slot))
+    }
+    let conditioned = condition_item_adoption(hero_id, states, owned, table, catalog)?
+    let .Some(build) = assemble_build(hero_id, conditioned, catalog, medians, ItemScoring {}) else {
+        candidate.reject(.NoBuild)
+        return (candidate, .None)
+    }
+    let in_core = false
+    for item in build.core { in_core = in_core || item.item_id == item_id }
+    if !in_core {
+        candidate.reject(.KeyItemOutsideCore)
+        return (candidate, .None)
+    }
+    let variant = ItemVariant { build: build.clone(), owners: owners.len() }
+    variant.build.key_item_id = item_id
+    (candidate, .Some(move variant))
+}
+
+/// Summarizes the owner states with the hero item effects, as the hero models are summarized.
+fn condition_item_adoption(hero_id: u64, states: [LandmarkState], owned: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog)
+    -> std.BTreeMap<(u64, u64), HeroLandmarkEffects> fails { deadlock.data.Error } {
+    let conditioned: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
+    for phase in PHASES {
+        let .Some(effects) = table.get_view((hero_id, phase)) else { continue }
+        let rows: Vec<FeatureRow> = []
+        let positions: Vec<u64> = []
+        for position in owned {
+            if states[position].landmark_s != phase { continue }
+            positions.push(rows.len())
+            rows.push(build_feature_row(states[position], catalog))
+        }
+        if rows.len() < MINIMUM_OBSERVATIONS { continue }
+        let summary = summarize_hero(rows, positions, effects.effects.clone(), catalog)?
+        summary.inventory = effects.inventory.clone()
+        conditioned.insert((hero_id, phase), move summary)
+        if table.get_cloned((ALL_HEROES, phase)) is .Some(global) { conditioned.insert((ALL_HEROES, phase), global) }
+    }
+    conditioned
+}
+
+/// Returns the cost share that differs between the expensive CORE items of two builds.
+///
+/// The share is 0 when either build has fewer than `minimum_distinct_items` expensive CORE
+/// items that the other build lacks.
+pub fn build_separation(first: AssembledBuild, second: AssembledBuild, catalog: ItemCatalog, minimum_distinct_items: u64) -> f64 {
+    eligible_separation(first, second, catalog, minimum_distinct_items) ?? 0.0
+}
+
+priv fn expensive_items(core: [deadlock.guides.BuildItem]) -> ItemSet {
+    let items = ItemSet {}
+    for item in core {
+        if item.tier >= EXPENSIVE_TIER { items.insert(item.item_id) }
+    }
+    items
+}
+
+priv fn eligible_separation(first: AssembledBuild, second: AssembledBuild, catalog: ItemCatalog, minimum_distinct_items: u64) -> Option<f64> {
+    core_separation(first.core, second.core, catalog, minimum_distinct_items)
+}
+
+priv fn core_separation(first: [deadlock.guides.BuildItem], second: [deadlock.guides.BuildItem], catalog: ItemCatalog, minimum_distinct_items: u64) -> Option<f64> {
+    let first_items = expensive_items(first)
+    let second_items = expensive_items(second)
+    let first_only = first_items.difference(second_items)
+    let second_only = second_items.difference(first_items)
+    if first_only.len() < minimum_distinct_items || second_only.len() < minimum_distinct_items { return .None }
+    let different = catalog.cost(first_only) + catalog.cost(second_only)
+    .Some(different.to_f64() / std.num.max(catalog.cost(first_items.union(second_items)), 1).to_f64())
+}

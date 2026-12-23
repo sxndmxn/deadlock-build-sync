@@ -1,0 +1,50 @@
+namespace deadlock.data
+
+/// A failed operation. The message is complete text for the user.
+@derive(Eq)
+pub struct Error {
+    pub message: str
+}
+
+pub fn Error.new(message: str) -> Error { Error { message: message.clone() } }
+
+/// Puts the context before the message.
+pub fn Error.context(error: Error, context: str) -> Error {
+    Error { message: "$context: ${error.message}" }
+}
+
+/// Describes a failed system operation without its path.
+pub fn io_error(error: std.sys.IoError) -> Error {
+    let reason: str = match error.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .Other { code } => "${system_reason(code)} (os error $code)",
+        .NotEmpty => "Directory not empty (os error 39)",
+        .TimedOut => "Operation timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "Unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error 11)",
+    }
+    Error { message: reason }
+}
+
+priv fn system_reason(code: i32) -> str {
+    match code {
+        5 => "Input/output error",
+        18 => "Invalid cross-device link",
+        24 => "Too many open files",
+        27 => "File too large",
+        28 => "No space left on device",
+        30 => "Read-only file system",
+        31 => "Too many links",
+        36 => "File name too long",
+        40 => "Too many levels of symbolic links",
+        95 => "Operation not supported",
+        122 => "Disk quota exceeded",
+        _ => "Operation failed",
+    }
+}

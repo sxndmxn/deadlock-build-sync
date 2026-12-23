@@ -8,17 +8,20 @@ The CLI installs the builds in Steam's **My Builds** on Linux.
 
 ## Install
 
-Install Rustup.
-Install a C++ compiler for bundled DuckDB.
-The checkout selects the pinned Rust toolchain.
+The command is written in [Blood](https://github.com/anomalyco/blood). `workspace.blood` pins the compiler version.
+Install Blood, Clang 16 or later, `jaq`, and the libcurl development files.
+The first command after the checkout downloads the pinned DuckDB source and compiles it. This step takes about 3 minutes on 10 processor cores.
 
 ```bash
 git clone https://github.com/sxndmxn/deadlock-build-sync.git
 cd deadlock-build-sync
-cargo install --path crates/deadlock-build-sync --locked
+bash scripts/build_duckdb.sh
+mkdir -p ~/.local/bin
+blood build deadlock.cli.main -o ~/.local/bin/deadlock-build-sync
 ```
 
-The Linux AMD64 release contains the same executable. Install the extracted executable:
+The Linux AMD64 release contains the same executable. It needs an x86-64-v3 processor and the `libcurl.so.4` system library.
+Install the extracted executable:
 
 ```bash
 mkdir -p ~/.local/bin
@@ -121,12 +124,26 @@ Each build has these parts:
 5. **Description** gives a short purchase plan, the key ability, and the key item. It gives the power spike, measured win rate differences, confidence, and match data.
 
 A hero can have a main build and up to two additional builds. Each additional build is tested against the main build on held-out matches.
-A build that tests worse than the main build is removed. When a hero has several builds, the title of its BEST build starts with `BEST`.
-The BEST build is the additional build that tests best and clearly better than the main build. Without such a build, it is the main build.
+A build that tests worse than the main build is removed. A star marks the recommended build. For a hero with one build, it is that build.
+For a hero with several builds, the recommended build is the additional build that tests best and clearly better than the main build. Without such a build, it is the main build.
+
+The analysis also checks [community builds](https://deadlock-api.com/analytics/builds) for each hero.
+It uses the purchases of the players who started with the public build, in the same ranked matches.
+A candidate must beat the main build on held-out matches. It must also beat a generated alternative that already leads.
+The generated builds stay when the evidence is weak or the public index is unavailable.
+Open `raw/community-comparison.json` in the analysis directory to see each decision.
+See [Community builds](docs/build-method.md#community-builds).
+
+Each title shows the observed win rate of similar CORE purchases, for example `★ 55.2% WR Flog + Sharpshooter`.
+The star `★` marks the recommended build of each hero.
+A test match counts when the player owns at least 50% of the planned CORE by cost at 20 minutes.
+The description gives the wins and the matches. A build without such a match shows `WR N/A`.
+The rate shows how those matches ended. It does not show that the build causes wins.
 
 Build titles use `Steam name | ability + key item` when CORE items support a clear ability focus.
 Otherwise, titles name the first fully upgraded ability from the selected ability order.
 Titles use only the key item when no supported ability name is available.
+A title that is too long with the win rate uses only the key item.
 Titles omit hero names and stay within 50 characters.
 The title states the inferred focus, and the ability panel states the upgrade order.
 
@@ -149,9 +166,9 @@ Both values use a 50% baseline and the fitted log odds from the held-out test.
 They estimate an association. They cannot establish causation or predict the actual win rate of players who follow the build.
 The comparison requires 200 states, 20 distinct matches on each side, and independent variation after adjustment.
 The CLI keeps variants with insufficient evidence and shows `Comparison unavailable`.
-Catalogs before schema 13 lack these counts. Their comparisons cannot select the BEST build.
+Catalogs before schema 13 lack these counts. Their comparisons cannot select the recommended build.
 The Markdown file explains each number in full sentences.
-On a short run, almost every BEST mark is the default main build, because the test finds few clear differences.
+On a short run, almost every star marks the default main build, because the test finds few clear differences.
 
 Each item shows four lines:
 
@@ -203,7 +220,7 @@ The data is observational. It does not prove that an item causes a win.
 The two variant options control how different an additional build must be. Smaller values accept more similar additional builds.
 `hero-builds.json` records the values in `rules`. The defaults are the tested rules. See [Build method](docs/build-method.md#additional-builds).
 
-DuckDB downloads ICU, DuckLake, and HTTPFS extensions if they are missing.
+DuckDB downloads ICU, Vortex, and HTTPFS extensions if they are missing.
 Run manifest version 3 records the API origin, cohort, method, rules, snapshot, counts, and extraction SQL digest.
 The CLI checks the database digest and the fingerprints of all five source JSON files.
 For an older or unverifiable run, omit `--resume` and use a new run ID.
@@ -247,10 +264,11 @@ The error lists the affected paths. Keep these files intact.
 Use a separate empty directory with `--artifacts` to retain the previous files.
 
 The CLI keeps the downloaded match rows in `$XDG_STATE_HOME/deadlock-build-sync/offline/cache`, with one entry for each remote file.
-The CLI reuses files only when the snapshot history and file metadata confirm that the rows are unchanged.
-Changes to delete files invalidate the affected files.
-Deletions, gaps in the history, and unknown changes require a new cohort download.
-The CLI reads inline rows again on each run.
+The provider lists the current files in `https://data.deadlock-api.com/v2/manifest.json`.
+The CLI reuses a file only when its size, row count, and build time in the manifest are unchanged.
+It removes the rows of each file that left the manifest or changed.
+The run stops if the manifest is not ready, has a new format, or lacks a field of a file.
+It also stops if a file has another row count than the manifest.
 This change to the extraction SQL requires a new run and a new cache on the first build after the update.
 A new patch or other rank options start a new cache and remove the old one.
 You can remove the directory at any time. The next run then downloads all files again.

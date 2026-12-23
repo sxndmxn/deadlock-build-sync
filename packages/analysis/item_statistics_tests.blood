@@ -1,0 +1,99 @@
+namespace deadlock.analysis
+
+priv fn open_statistics_fixture() -> AnalysisDatabase from {} needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 64, threads: 1 })?
+    errdefer AnalysisDatabase.close(move database)
+    database.execute(r##"CREATE TABLE player_matches AS
+         SELECT match_id, player_slot, hero_id, average_badge, calibration, won
+         FROM (VALUES
+             (1, 0, 1, 61, false, true), (2, 0, 1, 115, false, false),
+             (3, 0, 1, 80, false, true), (4, 0, 1, 80, false, false),
+             (1, 1, 2, 80, false, false), (5, 0, 1, 60, false, true),
+             (6, 0, 1, 116, false, true), (7, 0, 1, 80, true, true)
+         ) AS p(match_id, player_slot, hero_id, average_badge, calibration, won)"##, bind_parameters([]))?
+    database.execute(r##"CREATE TABLE purchases AS
+         SELECT p.match_id, p.player_slot, p.hero_id, p.average_badge,
+             p.calibration, b.item_id, b.item_purchase_ordinal
+         FROM player_matches AS p
+         INNER JOIN (VALUES
+             (1, 0, 10, 1), (1, 0, 10, 2), (2, 0, 10, 1),
+             (2, 0, 16, 1), (3, 0, 17, 1), (1, 1, 10, 1),
+             (5, 0, 10, 1), (6, 0, 10, 1), (7, 0, 10, 1)
+         ) AS b(match_id, player_slot, item_id, item_purchase_ordinal)
+         ON p.match_id = b.match_id AND p.player_slot = b.player_slot"##, bind_parameters([]))?
+    database
+}
+
+priv fn require_unavailable_rates(catalog: deadlock.guides.HeroBuildCatalog) fails { deadlock.data.Error } {
+    catalog.validate()?
+    let (win, pick) = catalog.heroes[0].core[0].describe_rates()?
+    assert win == "unavailable" && pick == "unavailable"
+}
+
+test "item rates use the complete purchases of a hero" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let database = open_statistics_fixture()?
+        defer AnalysisDatabase.close(move database)
+        let statistics = load_item_statistics(database, bind_parameters([("minimum_badge", .Unsigned(61)), ("maximum_badge", .Unsigned(115))]))?
+        assert statistics.purchases.get_cloned((1, 10)) == .Some(deadlock.guides.ItemStatistics { hero_matches: 4, buyer_matches: 2, buyer_wins: 1 })
+        assert statistics.purchases.get_cloned((2, 10)) == .Some(deadlock.guides.ItemStatistics { hero_matches: 1, buyer_matches: 1, buyer_wins: 0 })
+        assert statistics.purchases.len() == 4
+
+        // Legacy phase rates are not complete purchase rates.
+        let catalog = read_catalog_fixture()?
+        require_unavailable_rates(catalog)?
+        let legacy = catalog.clone()
+        legacy.schema_version = 6
+        legacy.method = "item-effect-variants-v1"
+        legacy.heroes.push(legacy.heroes[0].clone())
+        legacy.heroes[0].variant_id = .Some("item-10")
+        require_unavailable_rates(legacy)?
+
+        catalog.schema_version = deadlock.guides.HERO_BUILD_SCHEMA_VERSION
+        catalog.method = deadlock.guides.HERO_BUILD_METHOD
+        catalog.rules = .Some(deadlock.guides.BuildRules {})
+        catalog.heroes[0].core[1].soul_window = [10_000, 14_000]
+        catalog.heroes[0].core[1].median_net_worth = 12_000
+        for index in 0..catalog.heroes[0].core.len() {
+            catalog.heroes[0].core[index].target_net_worth = .Some(catalog.heroes[0].core[index].median_net_worth)
+        }
+        let spike: u64 = 0
+        if catalog.heroes[0].key_item() is .Some(item) { spike = item.target_net_worth ?? 0 }
+        catalog.heroes[0].power_spike_net_worth = spike
+        // The current schema needs purchase counts.
+        assert (try catalog.validate()).is_err()
+
+        let variant = catalog.heroes[0].clone()
+        variant.variant_id = .Some("item-10")
+        variant.observations = 2
+        variant.core[0].win_rate = 0.99
+        variant.core[0].adoption = 0.99
+        catalog.heroes.push(variant)
+        for index in 0..catalog.heroes.len() { attach_item_statistics(mut catalog.heroes[index], statistics)? }
+        catalog.validate()?
+
+        // Each build of a hero shows the same purchase counts.
+        let annotations: Vec<Vec<str>> = []
+        for build in catalog.heroes {
+            let (win, pick) = build.core[0].describe_rates()?
+            assert win == "50.0% (1/2)" && pick == "50.0% (2/4)"
+            let presentation = deadlock.guides.build_hero_presentation(build, catalog, "reference", "Reference")?
+            let texts: Vec<str> = []
+            for category in presentation.content().categories {
+                for item in category.items { texts.push(item.annotation.clone()) }
+            }
+            assert texts[0].contains("ITEM WIN RATE: 50.0% (1/2)\nPICK RATE: 50.0% (2/4)")
+            annotations.push(texts)
+        }
+        assert annotations[0] == annotations[1]
+
+        let counts: Vec<(u64, u64, u64)> = [(4, 0, 0), (4, 2, 3), (4, 5, 1), (5, 2, 1), (4, 2, 2), (catalog.cohort.player_matches + 1, 2, 1)]
+        for (hero_matches, buyer_matches, buyer_wins) in counts {
+            let invalid = catalog.clone()
+            invalid.heroes[1].core[0].statistics = .Some(deadlock.guides.ItemStatistics { hero_matches, buyer_matches, buyer_wins })
+            assert (try invalid.validate()).is_err()
+        }
+        statistics.purchases.remove((1, 10))
+        assert (try attach_item_statistics(mut catalog.heroes[0], statistics)).is_err()
+    }
+}

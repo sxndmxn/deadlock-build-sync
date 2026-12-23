@@ -1,0 +1,257 @@
+// The time formats of the command options, the patch feed, and the `Retry-After` header.
+namespace deadlock.data
+
+const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+const WEEKDAYS: str = "montuewedthufrisatsun"
+/// The years that the Rust time library can hold.
+const MINIMUM_YEAR: i64 = -262_143
+const MAXIMUM_YEAR: i64 = 262_142
+
+/// A UTC time. A leap second has the previous second and at least 1,000,000,000 nanoseconds.
+@derive(Copy, Eq, Ord)
+pub struct SourceTime {
+    pub seconds: i64
+    pub nanoseconds: i64
+}
+
+/// A text with a read position.
+priv struct Scanner {
+    text: str
+    bytes: Vec<u8>
+    at: u64
+}
+
+priv fn Scanner.new(text: str) -> Scanner { Scanner { text: text.clone(), bytes: std.bytes.of_str(text), at: 0 } }
+
+/// The next byte, or zero at the end.
+priv fn Scanner.peek(scanner: Scanner) -> u8 { scanner.bytes.get_cloned(scanner.at) ?? 0 }
+
+priv fn Scanner.is_finished(scanner: Scanner) -> bool { scanner.at == scanner.bytes.len() }
+
+priv fn Scanner.take(mut scanner: Scanner, byte: u8) -> bool {
+    let matches = !scanner.is_finished() && scanner.peek() == byte
+    if matches { scanner.at += 1 }
+    matches
+}
+
+/// Skips Unicode white space and tells if there was any.
+priv fn Scanner.skip_space(mut scanner: Scanner) -> bool {
+    let start = scanner.at
+    let rest = scanner.text[start..scanner.text.len()].clone()
+    for character in rest.chars() {
+        if !std.text.is_whitespace(character) { break }
+        scanner.at += std.text.from_scalar(character).len()
+    }
+    scanner.at > start
+}
+
+/// Reads a decimal number of `minimum` to `maximum` digits.
+priv fn Scanner.number(mut scanner: Scanner, minimum: u64, maximum: u64) -> Option<i64> {
+    let value: i64 = 0
+    let count: u64 = 0
+    while count < maximum && scanner.peek() >= '0' && scanner.peek() <= '9' {
+        if value > (std.i64.MAX - 9) / 10 { return .None }
+        value = value * 10 + (scanner.peek() - '0').to_i64()
+        scanner.at += 1
+        count += 1
+    }
+    if count < minimum { .None } else { .Some(value) }
+}
+
+/// Reads the first three letters of a name and returns its index in the list.
+priv fn Scanner.short_name(mut scanner: Scanner, names: str) -> Option<i64> {
+    if scanner.at + 3 > scanner.bytes.len() { return .None }
+    let list = std.bytes.of_str(names)
+    let index: u64 = 0
+    while index < list.len() {
+        if scanner.bytes[scanner.at] | 32 == list[index] && scanner.bytes[scanner.at + 1] | 32 == list[index + 1]
+            && scanner.bytes[scanner.at + 2] | 32 == list[index + 2] {
+            scanner.at += 3
+            return .Some((index / 3).to_i64())
+        }
+        index += 3
+    }
+    .None
+}
+
+/// Reads the digits after a decimal point as nanoseconds. It ignores the digits after the ninth.
+priv fn Scanner.fraction(mut scanner: Scanner) -> Option<i64> {
+    let start = scanner.at
+    let value = scanner.number(1, 9)?
+    for _ in scanner.at - start..9 { value *= 10 }
+    while scanner.peek() >= '0' && scanner.peek() <= '9' { scanner.at += 1 }
+    .Some(value)
+}
+
+/// Reads `+HH:MM` or `-HH:MM` as seconds. The format with a colon also accepts the minus sign U+2212.
+priv fn Scanner.offset(mut scanner: Scanner, has_colon: bool) -> Option<i64> {
+    let sign: i64 = 1
+    if !scanner.take('+') {
+        sign = -1
+        if !scanner.take('-') {
+            if !has_colon || !scanner.text[scanner.at..scanner.text.len()].starts_with("\u{2212}") { return .None }
+            scanner.at += 3
+        }
+    }
+    let hours = scanner.number(2, 2)?
+    if has_colon && !scanner.take(':') { return .None }
+    let minutes = scanner.number(2, 2)?
+    let seconds = hours * 3600 + minutes * 60
+    if minutes > 59 || seconds >= SECONDS_PER_DAY { return .None }
+    .Some(sign * seconds)
+}
+
+/// The days from the Unix epoch, or nothing when the date does not exist.
+priv fn epoch_days(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < MINIMUM_YEAR || year > MAXIMUM_YEAR || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    match (try std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))) {
+        .Ok(date) => .Some(std.time.days_from_civil(date)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn combine(days: i64, hour: i64, minute: i64, second: i64, nanoseconds: i64) -> Option<SourceTime> {
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let leap = second == 60
+    .Some(SourceTime {
+        seconds: days * SECONDS_PER_DAY + hour * 3600 + minute * 60 + (if leap { 59 } else { second }),
+        nanoseconds: if leap { nanoseconds + NANOSECONDS_PER_SECOND } else { nanoseconds },
+    })
+}
+
+/// Parses an RFC 3339 timestamp with a time zone.
+pub fn parse_rfc3339(text: str) -> Option<SourceTime> {
+    let scanner = Scanner.new(text)
+    let year = scanner.number(4, 4)?
+    if !scanner.take('-') { return .None }
+    let month = scanner.number(2, 2)?
+    if !scanner.take('-') { return .None }
+    let day = scanner.number(2, 2)?
+    if !scanner.take('T') && !scanner.take('t') && !scanner.take(' ') { return .None }
+    let hour = scanner.number(2, 2)?
+    if !scanner.take(':') { return .None }
+    let minute = scanner.number(2, 2)?
+    if !scanner.take(':') { return .None }
+    let second = scanner.number(2, 2)?
+    let nanoseconds: i64 = if scanner.take('.') { scanner.fraction()? } else { 0 }
+    let offset: i64 = if scanner.take('Z') || scanner.take('z') { 0 } else { scanner.offset(true)? }
+    if !scanner.is_finished() { return .None }
+    let local = combine(epoch_days(year, month, day)?, hour, minute, second, nanoseconds)?
+    .Some(SourceTime { seconds: local.seconds - offset, nanoseconds: local.nanoseconds })
+}
+
+/// Reads white space and a number of at most two digits.
+priv fn Scanner.short_number(mut scanner: Scanner) -> Option<i64> {
+    let _ = scanner.skip_space()
+    scanner.number(1, 2)
+}
+
+/// Reads `YYYY-MM-DD`. White space can precede each number, and a signed year can have more digits.
+priv fn Scanner.date(mut scanner: Scanner) -> Option<i64> {
+    let _ = scanner.skip_space()
+    let is_negative = scanner.take('-')
+    let is_signed = is_negative || scanner.take('+')
+    let digits = scanner.number(1, if is_signed { std.u64.MAX } else { 4 })?
+    if !scanner.take('-') { return .None }
+    let month = scanner.short_number()?
+    if !scanner.take('-') { return .None }
+    let day = scanner.short_number()?
+    epoch_days(if is_negative { -digits } else { digits }, month, day)
+}
+
+/// Parses `YYYY-MM-DD`, alone or with `HH:MM:SS` after a `T` or white space, in UTC.
+pub fn parse_utc_text(text: str) -> Option<SourceTime> {
+    let scanner = Scanner.new(text)
+    let days = scanner.date()?
+    if scanner.is_finished() { return .Some(SourceTime { seconds: days * SECONDS_PER_DAY, nanoseconds: 0 }) }
+    if !scanner.take('T') { let _ = scanner.skip_space() }
+    let hour = scanner.short_number()?
+    if !scanner.take(':') { return .None }
+    let minute = scanner.short_number()?
+    if !scanner.take(':') { return .None }
+    let second = scanner.short_number()?
+    let nanoseconds: i64 = if scanner.take('.') { scanner.fraction()? } else { 0 }
+    if !scanner.is_finished() { return .None }
+    combine(days, hour, minute, second, nanoseconds)
+}
+
+/// Parses an RFC 2822 date with the rules of the Rust time library.
+pub fn parse_rfc2822(text: str) -> Option<SourceTime> {
+    let scanner = Scanner.new(text)
+    let _ = scanner.skip_space()
+    let weekday = scanner.short_name(WEEKDAYS)
+    if weekday.is_some() && !scanner.take(',') { return .None }
+    let day = scanner.short_number()?
+    if !scanner.skip_space() { return .None }
+    let month = scanner.short_name(MONTHS)? + 1
+    if !scanner.skip_space() { return .None }
+    let start = scanner.at
+    let year = scanner.number(2, std.u64.MAX)?
+    let year_digits = scanner.at - start
+    if year_digits == 2 && year < 50 { year += 2000 } else if year_digits <= 3 { year += 1900 }
+    if !scanner.skip_space() { return .None }
+    let hour = scanner.number(2, 2)?
+    let _ = scanner.skip_space()
+    if !scanner.take(':') { return .None }
+    let _ = scanner.skip_space()
+    let minute = scanner.number(2, 2)?
+    let before_second = scanner.at
+    let _ = scanner.skip_space()
+    let second: i64 = 0
+    if scanner.take(':') { second = scanner.number(2, 2)? } else { scanner.at = before_second }
+    if !scanner.skip_space() { return .None }
+    let offset = scanner.mail_zone()?
+    while scanner.skip_comment() {}
+    if !scanner.is_finished() { return .None }
+    let days = epoch_days(year, month, day)?
+    // The first day of the Unix epoch was a Thursday.
+    if weekday is .Some(expected) && ((days + 3) % 7 + 7) % 7 != expected { return .None }
+    let local = combine(days, hour, minute, second, 0)?
+    .Some(SourceTime { seconds: local.seconds - offset, nanoseconds: local.nanoseconds })
+}
+
+/// Reads a numeric time zone or one of the zone names of RFC 2822.
+priv fn Scanner.mail_zone(mut scanner: Scanner) -> Option<i64> {
+    let start = scanner.at
+    while scanner.peek() | 32 >= 'a' && scanner.peek() | 32 <= 'z' { scanner.at += 1 }
+    if scanner.at == start { return scanner.offset(false) }
+    let name = std.text.ascii_lower_str(scanner.text[start..scanner.at].clone())
+    let hours: i64 = match name {
+        "gmt" | "ut" | "z" => 0,
+        "edt" => -4,
+        "est" | "cdt" => -5,
+        "cst" | "mdt" => -6,
+        "mst" | "pdt" => -7,
+        "pst" => -8,
+        _ => {
+            if name.len() != 1 || name == "j" { return .None }
+            0
+        }
+    }
+    .Some(hours * 3600)
+}
+
+/// Skips white space and one comment in parentheses. It moves nothing when there is no complete comment.
+priv fn Scanner.skip_comment(mut scanner: Scanner) -> bool {
+    let start = scanner.at
+    let _ = scanner.skip_space()
+    let depth: u64 = 0
+    let escaped = false
+    while !scanner.is_finished() {
+        let byte = scanner.peek()
+        if depth == 0 && byte != '(' { break }
+        scanner.at += 1
+        if escaped {
+            escaped = false
+        } else if byte == '\\' {
+            escaped = true
+        } else if byte == '(' {
+            depth += 1
+        } else if byte == ')' {
+            depth -= 1
+            if depth == 0 { return true }
+        }
+    }
+    scanner.at = start
+    false
+}

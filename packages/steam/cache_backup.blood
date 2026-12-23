@@ -1,0 +1,363 @@
+namespace deadlock.steam
+
+// Backups of the Steam cache: one directory for each write, under the state directory.
+
+const MANIFEST_FILENAME: str = "manifest.json"
+const DISPLACED_FILENAME: str = "displaced-cache.kv3"
+pub const EXCHANGE_PREFIX: str = ".cached_hero_builds."
+const PATH_ENCODING_ERROR: str = "The cache and state paths must use UTF-8 for backup and restore"
+
+/// Returns the directory that holds the backups of one account's cache.
+pub fn backup_directory(state_directory: str, location: CacheLocation) -> str {
+    std.path.join(std.path.join(state_directory, "backups"), "${location.account_id}")
+}
+
+/// `manifest.json` of one backup: the source of the bytes and the operation that made it.
+@derive(Eq)
+pub struct BackupManifest {
+    pub account_id: u32
+    pub cache_path: str
+    pub created_at: str
+    pub cache_sha256: str
+    /// The fingerprint of `remotecache.vdf`, when Steam Cloud had one.
+    pub remote_cache_sha256: Option<str>
+    /// The operation details: the installed builds, or the restore source.
+    pub details: deadlock.data.Json
+}
+
+/// Fails when the manifest is missing or malformed.
+pub fn BackupManifest.read(directory: str) -> BackupManifest needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let value = deadlock.data.read_json(std.path.join(directory, MANIFEST_FILENAME))?
+    try { BackupManifest.from_json(value)? } catch { problem => fail problem.context("Malformed backup manifest") }
+}
+
+priv fn manifest_text(value: deadlock.data.Json, name: str) -> str fails { deadlock.data.Error } {
+    let .Some(member) = value.get(name) else { fail deadlock.data.Error.new("missing field `$name`") }
+    let .Some(text) = member.as_text() else { fail deadlock.data.Error.new("invalid type for field `$name`, expected a string") }
+    text.clone()
+}
+
+pub fn BackupManifest.from_json(value: deadlock.data.Json) -> BackupManifest fails { deadlock.data.Error } {
+    if !value.is_object() { fail deadlock.data.Error.new("invalid type, expected struct BackupManifest") }
+    let .Some(account) = value.get("account_id") else { fail deadlock.data.Error.new("missing field `account_id`") }
+    let account_id = account.as_u64() ?? std.u64.MAX
+    if account_id > 0xffff_ffff { fail deadlock.data.Error.new("invalid value for field `account_id`, expected u32") }
+    let cache_path = manifest_text(value, "cache_path")?
+    let created_at = manifest_text(value, "created_at")?
+    let cache_sha256 = manifest_text(value, "cache_sha256")?
+    let remote_cache_sha256: Option<str> = match value.get("remote_cache_sha256") {
+        .Some(member) if !member.is_null() => .Some(manifest_text(value, "remote_cache_sha256")?),
+        _ => .None,
+    }
+    let details = value.clone()
+    for name in ["account_id", "cache_path", "created_at", "cache_sha256", "remote_cache_sha256"] { details.remove(name) }
+    BackupManifest {
+        account_id: account_id.to_u32(), cache_path, created_at, cache_sha256, remote_cache_sha256, details: move details,
+    }
+}
+
+/// The fields of the manifest replace details with the same names.
+pub fn BackupManifest.to_json(manifest: BackupManifest) -> deadlock.data.Json {
+    let value = manifest.details.clone()
+    value.set("account_id", .Unsigned(manifest.account_id.to_u64()))
+    value.set("cache_path", .Text(manifest.cache_path.clone()))
+    value.set("created_at", .Text(manifest.created_at.clone()))
+    value.set("cache_sha256", .Text(manifest.cache_sha256.clone()))
+    value.set("remote_cache_sha256", match manifest.remote_cache_sha256 {
+        .Some(digest) => .Text(digest.clone()),
+        .None => .Null,
+    })
+    value
+}
+
+/// Returns a text of the operation details.
+priv fn manifest_detail(manifest: BackupManifest, name: str) -> Option<str> {
+    match manifest.details.get(name) {
+        .Some(member) => match member.as_text() {
+            .Some(text) => .Some(text.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Compares the components of two absolute paths.
+priv fn is_same_path(first: str, second: str) -> bool {
+    let left = first.split("/").filter { part => !part.is_empty() && part != "." }
+    let right = second.split("/").filter { part => !part.is_empty() && part != "." }
+    first.starts_with("/") == second.starts_with("/") && left == right
+}
+
+/// Returns true when the backup came from this account and cache path.
+///
+/// Fails when a path cannot be resolved.
+pub fn BackupManifest.matches(manifest: BackupManifest, location: CacheLocation) -> bool needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if manifest.account_id != location.account_id { return false }
+    // Older records could replace invalid bytes with U+FFFD.
+    if manifest.cache_path.contains("\u{fffd}") && manifest_detail(manifest, "cache_path_encoding") != .Some("utf-8") {
+        fail deadlock.data.Error.new("The old backup has an ambiguous cache path. Verify the original path before recovery")
+    }
+    // The original path can now be a symbolic link to another Steam installation.
+    manifest.cache_path.starts_with("/") && is_same_path(manifest.cache_path, resolve_cache_path(location.cache_path)?)
+}
+
+/// Returns true when the directory holds a cache file and a manifest.
+pub fn is_complete_backup(directory: str) -> bool needs { std.sys.Fs } {
+    let .Some(metadata) = (try std.sys.Fs.stat(directory)).ok() else { return false }
+    metadata.kind is .Dir
+        && (is_plain_file(std.path.join(directory, CACHE_FILENAME)) ?? false)
+        && (is_plain_file(std.path.join(directory, MANIFEST_FILENAME)) ?? false)
+}
+
+const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000
+
+/// Formats the time in UTC with zero, three, six, or nine digits for the fraction.
+priv fn creation_text(nanoseconds: i64) -> str fails { deadlock.data.Error } {
+    let text = deadlock.data.format_timestamp(nanoseconds / NANOSECONDS_PER_SECOND)?
+    let fraction = nanoseconds % NANOSECONDS_PER_SECOND
+    if fraction <= 0 { return text }
+    let digits = "${fraction + NANOSECONDS_PER_SECOND}"[1..].clone()
+    let shown = if digits.ends_with("000000") { digits[..3] } else if digits.ends_with("000") { digits[..6] } else { digits[..] }
+    text.replace("+00:00", ".$shown+00:00")
+}
+
+pub fn create_backup(location: CacheLocation, original: [u8], state_directory: str, details: deadlock.data.Json) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { deadlock.data.Error } {
+    let cache_path = resolve_cache_path(location.cache_path)?
+    let now = std.sys.Clock.wall().ns
+    let created_at = creation_text(now)?
+    let parent = backup_directory(state_directory, location)
+    try { create_private_directories(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
+    let directory = unique_directory(parent, "${deadlock.data.basic_timestamp(now / NANOSECONDS_PER_SECOND)}Z")?
+    write_backup_file(std.path.join(directory, CACHE_FILENAME), original)?
+    // Steam Cloud keeps the cache fingerprint in remotecache.vdf. The copy records that state.
+    let remote_path = location.remote_cache_path()
+    let remote_cache_sha256: Option<str> = .None
+    if path_exists(remote_path)? {
+        let bytes = read_limited(remote_path, MAX_BINARY_BYTES)?
+        write_backup_file(std.path.join(directory, REMOTE_CACHE_FILENAME), bytes)?
+        remote_cache_sha256 = .Some(deadlock.data.sha256(bytes))
+    }
+    if !details.is_object() { fail deadlock.data.Error.new("Backup details must be a JSON object") }
+    let manifest = BackupManifest {
+        account_id: location.account_id, cache_path: move cache_path, created_at, cache_sha256: deadlock.data.sha256(original),
+        remote_cache_sha256: move remote_cache_sha256, details: details.clone(),
+    }
+    manifest.details.set("cache_path_encoding", .Text("utf-8"))
+    manifest.details.set("state", .Text("prepared"))
+    write_manifest(directory, manifest.to_json())?
+    deadlock.data.synchronize_directory(directory)?
+    deadlock.data.synchronize_directory(parent)?
+    directory
+}
+
+priv fn write_manifest(directory: str, value: deadlock.data.Json) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    deadlock.data.atomic_write_json(std.path.join(directory, MANIFEST_FILENAME), value)?
+}
+
+/// Backup and restore refuse a path that is not UTF-8. Other functions take a `str`.
+pub fn require_utf8_path(path: std.path.OsPath) -> str fails { deadlock.data.Error } {
+    try { path.to_str()? } catch { _ => fail deadlock.data.Error.new(PATH_ENCODING_ERROR) }
+}
+
+priv fn unique_directory(parent: str, timestamp: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
+    for suffix in 0..10_000 {
+        let ending = if suffix == 0 { "" } else { "-$suffix" }
+        let candidate = std.path.join(parent, "$timestamp$ending")
+        match (try std.sys.Fs.create_dir_mode(candidate, 0o700)) {
+            .Ok(_) => return candidate,
+            .Err(problem) => { if !(problem.kind is .Exists) { fail deadlock.data.io_error(problem) } }
+        }
+    }
+    fail deadlock.data.Error.new("Cannot allocate a unique backup directory")
+}
+
+/// Creates a private file, synchronizes it, and compares it with the source.
+priv fn write_backup_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { problem => fail deadlock.data.io_error(problem) }
+    if read_limited(path, MAX_BINARY_BYTES)?.view_of() != bytes {
+        fail deadlock.data.Error.new("Backup bytes do not match the source")
+    }
+}
+
+/// Resolves the links of the path. The file can be missing, but its directory must exist.
+pub fn resolve_cache_path(path: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
+    match (try canonicalize(path)) {
+        .Ok(resolved) => return resolved,
+        .Err(problem) => { if !(problem.kind is .NotFound) { fail deadlock.data.io_error(problem) } }
+    }
+    let name = try { std.path.file_name(path)? } catch { _ => fail deadlock.data.Error.new("Cache path requires a file name") }
+    let parent = try { std.path.parent(path)? } catch { _ => fail deadlock.data.Error.new("Cache path requires a parent directory") }
+    let directory = try { canonicalize(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
+    std.path.join(directory, name)
+}
+
+pub fn record_outcome(directory: str, outcome: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    save_outcome(directory, outcome, .None)?
+}
+
+priv fn save_outcome(directory: str, outcome: str, displaced: Option<str>) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let record = deadlock.data.read_json(std.path.join(directory, MANIFEST_FILENAME))?
+    record.set("state", .Text(outcome.clone()))
+    record.remove("exchange_file")
+    record.remove("displaced_path")
+    if displaced is .Some(path) { record.set("displaced_path", .Text(absolute_path(path)?)) }
+    write_manifest(directory, record)?
+}
+
+/// Puts the working directory before a relative path. It does not resolve links.
+priv fn absolute_path(path: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if path.starts_with("/") { return path.clone() }
+    let directory = try { std.sys.Fs.resolve(".")? } catch { problem => fail deadlock.data.io_error(problem) }
+    std.path.join(directory, path)
+}
+
+pub fn record_exchange(directory: str, temporary: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let record = deadlock.data.read_json(std.path.join(directory, MANIFEST_FILENAME))?
+    let name = try { std.path.file_name(temporary)? } catch {
+        _ => fail deadlock.data.Error.new("The cache exchange file has no valid name")
+    }
+    record.set("exchange_file", .Text(name))
+    record.set("state", .Text("pending"))
+    write_manifest(directory, record)?
+}
+
+/// Describes the three files that a user must check after an interrupted exchange.
+priv fn check_files_text(cache: str, exchange: str, backup: str) -> str {
+    "Check the cache $cache, the exchange file $exchange and the backup $backup"
+}
+
+/// Completes or cancels each interrupted write of this cache.
+pub fn reconcile_backups(location: CacheLocation, state: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
+    let root = backup_directory(state, location)
+    if !path_exists(root)? { return }
+    let entries = try { std.sys.Fs.list(root)? } catch { problem => fail deadlock.data.io_error(problem) }
+    for entry in entries {
+        let path = std.path.join(root, entry.name)
+        if !is_complete_backup(path) { continue }
+        let .Some(manifest) = (try BackupManifest.read(path)).ok() else { continue }
+        let status = manifest_detail(manifest, "state") ?? ""
+        if status != "prepared" && status != "pending" || !manifest.matches(location)? { continue }
+        if status == "prepared" {
+            record_outcome(path, "aborted")?
+            continue
+        }
+        if manifest.details.get("exchange_file") is .Some(file) {
+            let exchange = exchange_path(location, file)?
+            try { reconcile_exchange(location, path, manifest, exchange)? } catch {
+                problem => fail problem.context(check_files_text(location.cache_path, exchange, path))
+            }
+            continue
+        }
+        let current = deadlock.data.sha256(read_limited(location.cache_path, MAX_BINARY_BYTES)?)
+        if current == manifest.cache_sha256 {
+            record_outcome(path, "aborted")?
+        } else if manifest_detail(manifest, "replacement_sha256") == .Some(current) {
+            record_outcome(path, "committed")?
+        } else {
+            fail deadlock.data.Error.new("Cannot verify the interrupted replacement in $path")
+        }
+    }
+}
+
+/// Accepts only a file name that this tool writes. The file is beside the cache.
+priv fn exchange_path(location: CacheLocation, file: deadlock.data.Json) -> str fails { deadlock.data.Error } {
+    let name = ""
+    if file.as_text() is .Some(text) { name = text.to_owned() }
+    if !name.starts_with(EXCHANGE_PREFIX) || !name.ends_with(".tmp") || name.contains("/") || name.contains("\0") {
+        fail deadlock.data.Error.new("Invalid cache exchange file name")
+    }
+    let path = std.path.join(std.path.parent(location.cache_path) ?? "", name)
+    if is_same_path(path, location.cache_path) { fail deadlock.data.Error.new("The exchange file cannot be the cache") }
+    path
+}
+
+pub fn verify_cache_digest(path: str, expected: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if !is_plain_file(path)? || deadlock.data.sha256(read_limited(path, MAX_BINARY_BYTES)?) != expected {
+        fail deadlock.data.Error.new("Cache file $path differs from its recorded digest")
+    }
+}
+
+priv fn cache_directory(path: str) -> str fails { deadlock.data.Error } {
+    try { std.path.parent(path)? } catch { _ => fail deadlock.data.Error.new("Missing cache parent") }
+}
+
+priv fn reconcile_exchange(location: CacheLocation, directory: str, manifest: BackupManifest, exchange: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
+    let .Some(expected) = manifest_detail(manifest, "replacement_sha256") else {
+        fail deadlock.data.Error.new("Missing replacement digest")
+    }
+    if expected == manifest.cache_sha256 || !is_plain_file(location.cache_path)? {
+        fail deadlock.data.Error.new("Cannot identify both files of the interrupted cache exchange")
+    }
+    let current = deadlock.data.sha256(read_limited(location.cache_path, MAX_BINARY_BYTES)?)
+    if current != manifest.cache_sha256 && current != expected {
+        fail deadlock.data.Error.new("Cannot verify the interrupted cache exchange")
+    }
+    deadlock.data.synchronize_directory(cache_directory(exchange)?)?
+    if current == manifest.cache_sha256 {
+        complete_exchange(directory, manifest.cache_sha256, exchange, expected, "aborted")?
+    } else {
+        complete_exchange(directory, manifest.cache_sha256, exchange, manifest.cache_sha256, "committed")?
+    }
+}
+
+/// Another process can still write through an open descriptor for the displaced file.
+/// Keep the inode separate from the verified copy that restore uses.
+priv fn retain_displaced_file(directory: str, exchange: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
+    let retained = std.path.join(directory, DISPLACED_FILENAME)
+    let original = try { std.sys.Fs.open(exchange, .Read)? } catch { problem => fail deadlock.data.io_error(problem) }
+    defer std.sys.Fs.close_quiet(move original)
+    match (try std.sys.Fs.link_os(std.path.OsPath.from_str(exchange), std.path.OsPath.from_str(retained))) {
+        .Ok(_) => {}
+        .Err(problem) => {
+            // Recovery can start after the link succeeds and before the manifest changes.
+            if !(problem.kind is .Exists) {
+                std.sys.Stdio.eprintln("Warning: Cannot link the displaced cache. ${deadlock.data.io_error(problem).message}. Keep the file at $exchange")
+                return exchange.clone()
+            }
+        }
+    }
+    let source = try { std.sys.Fs.stat_fd(original)? } catch { problem => fail deadlock.data.io_error(problem) }
+    verify_link(source, retained)?
+    try {
+        // Keep permissions unchanged if the original cache has other hard links.
+        if FileMetadata.link_count(original)? == 2 { FileMetadata.set_mode(original, 0o600)? }
+        std.sys.Fs.sync(original, .Stable)?
+    } catch { problem => fail deadlock.data.io_error(problem) }
+    deadlock.data.synchronize_directory(directory)?
+    retained
+}
+
+priv fn verify_link(source: std.sys.Stat, path: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let link = try { std.sys.Fs.stat(path)? } catch { problem => fail deadlock.data.io_error(problem) }
+    if !(link.kind is .File) || source.dev != link.dev || source.inode != link.inode || source.inode_hi != link.inode_hi {
+        fail deadlock.data.Error.new("A different file occupies the cache recovery path $path")
+    }
+}
+
+/// Check both copies before removal. Keep the original inode after a successful exchange.
+pub fn complete_exchange(directory: str, original_digest: str, exchange: str, exchange_digest: str, outcome: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
+    let parent = cache_directory(exchange)?
+    verify_cache_digest(std.path.join(directory, CACHE_FILENAME), original_digest)?
+    verify_cache_digest(exchange, exchange_digest)?
+    if outcome == "committed" {
+        let retained = retain_displaced_file(directory, exchange)?
+        save_outcome(directory, outcome, .Some(retained.clone()))?
+        if retained == exchange { return }
+        let metadata = try { std.sys.Fs.stat(retained)? } catch { problem => fail deadlock.data.io_error(problem) }
+        verify_link(metadata, exchange)?
+    } else {
+        record_outcome(directory, outcome)?
+    }
+    try { std.sys.Fs.remove(exchange)? } catch { problem => fail deadlock.data.io_error(problem) }
+    deadlock.data.synchronize_directory(parent)?
+}

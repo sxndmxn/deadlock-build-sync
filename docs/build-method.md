@@ -10,7 +10,7 @@ The analysis makes the builds in these steps:
 4. Add situational TIER items and, for heroes with distinct item combinations, additional builds. See [Additional builds](#additional-builds).
 5. Test the counter item groups on the run and add the VS panels that the run does not contradict. See [Counter panels](#counter-panels).
 6. Test each build on held-out matches and set its confidence label with the evidence of all heroes. See [Evaluation](#evaluation).
-7. Test each additional build against the main build. Remove a build that tests worse, and mark the BEST build of each hero. See [Test against the main build](#test-against-the-main-build).
+7. Test each additional build against the main build. Compare [community builds](#community-builds) with the generated builds. Remove a build that tests worse, and mark the recommended build of each hero. See [Test against the main build](#test-against-the-main-build).
 
 The [Research log](research-log.md) records the tests behind each value and each rejected idea.
 
@@ -38,9 +38,12 @@ Validation requires exactly one main build for each active hero.
 It rejects duplicate identities and reserves the identifier `main`.
 The hero's Markdown file contains all its catalog builds.
 
+Catalog schema 14 uses method `purchase-windows-v3`. It records the observed CORE results in `evaluation.core_record`.
+See [Observed CORE win rate](#observed-core-win-rate).
+
 Catalog schema 13 uses method `purchase-windows-v2`.
 Each available comparison records the distinct match counts in `main_contrast.support.main_matches` and `main_contrast.support.variant_matches`.
-Older catalogs remain readable. A comparison without these counts cannot select the BEST build.
+Older catalogs remain readable. A comparison without these counts cannot select the recommended build.
 
 Catalog schema 12 uses method `purchase-windows-v1`. CORE items with measured windows include a `target_net_worth` in souls.
 Schema 11 used method `inventory-effects-v1`. It introduced generic builds and permitted zero buyers on those builds.
@@ -54,7 +57,7 @@ Schema 5 remains readable when builds omit `variant_id`. Schema 6 remains readab
 Legacy catalogs without purchase counts show unavailable item rates.
 Schema 7 with method `item-effect-variants-v2` remains readable without counter panels.
 Schema 8 uses method `item-effect-counters-v1`.
-The main build keeps its existing identity. Additional builds use `item-ITEM_ID` as their variant identifier.
+The main build keeps its existing identity. Additional builds use `item-ITEM_ID` or `community-BUILD_ID` as their variant identifier.
 
 ## Data
 
@@ -196,6 +199,45 @@ The analysis checks ability ownership against signature and ultimate assets for 
 The installer checks these assets again.
 Insufficient ability evidence leaves the order unset.
 
+## Community builds
+
+The analysis compares the purchases from public builds with the generated builds of each hero.
+The candidates use the same match dates, rank range, modes, and calibration filter as the generated builds.
+Only the development matches can change a candidate. The test matches decide the comparison.
+
+The [public index](https://deadlock-api.com/analytics/builds) identifies the published builds.
+The API returns the hero and build identifiers for complete development hours, in windows of up to 31 days.
+The analysis counts matches and wins from the local match data. It ignores the public win rates.
+
+A processed replay records the first build that a player selected. A player can change the build during a match.
+When equal revisions of a player row have different build identifiers, the analysis uses none of them.
+
+The analysis does these steps for each hero:
+
+1. Group the development matches by public build.
+2. Keep a group with at least 100 matches, 20 different players, and a win rate above the hero average.
+3. Calculate item adoption and median spending from the actual purchases of the group, including lost matches.
+4. Require at least 100 observations at each of 9, 20, and 30 minutes.
+5. Assemble CORE from the hero effects and the normal purchase rules.
+6. Remove a candidate that is too similar to the development main build.
+7. Compare each candidate with the main build on the test matches, as for an additional build.
+
+For `n` candidates, the required contrast z is `sqrt(4 + 2 × ln(n))`. The value is 2 for one candidate.
+It increases the necessary evidence when the analysis tests several candidates of one hero.
+When a generated alternative already leads, the candidate must have a larger z against the main build.
+It must also reach the required z directly against that alternative.
+
+The candidate with the largest z wins. The lower public identifier wins a tie.
+The purchases of the winner stay as tested, and the winner must be distinct from the final main build.
+The hero keeps the winner and at most one other distinct additional build.
+The variant identifier is `community-BUILD_ID`. The confidence label uses the test of this build alone.
+Its test does not change the pooled estimates of the generated builds.
+
+The run records the result of the public lookup in `raw/development-ability-inputs.json`.
+A completed run keeps a failed lookup. Then no hero has a candidate.
+The file `raw/community-comparison.json` records the counts, the purchase orders, the contrasts, and the decision for each candidate.
+It has no player or match identifiers.
+
 ## Test against the main build
 
 The held-out test of a build measures the build alone. It cannot tell which build of a hero is better.
@@ -222,15 +264,27 @@ An agreement estimate without independent variation has `limited` confidence.
 | −2 to 2 | No clear difference. The build stays. |
 | 2 or more | The build tests better than the main build. |
 
-The BEST build of a hero with several builds is the additional build with the largest contrast z of 2 or more. Without such a build, the main build is the BEST build.
-Its Steam title starts with `BEST`. The description of each additional build states the contrast in the line `WIN RATE VS MAIN BUILD`, in percentage points and z. A hero with one build has no BEST mark.
+The recommended build of a hero with several builds is the additional build with the largest contrast z of 2 or more. Without such a build, the main build is the recommended build. The only build of a hero is also recommended.
+Its Steam title starts with a star `★`. The description of each additional build states the contrast in the line `WIN RATE VS MAIN BUILD`, in percentage points and z. Catalogs without observed win rates use the mark `BEST` and have no mark for an only build.
 A removed build does not get a replacement, because a replacement would need more candidates tested on the test fold.
 The confidence labels pool all tested additional builds before the removal, so the removal does not raise the pooled estimate of the other builds.
-On a short run, almost every BEST mark is the default main build. Few contrasts reach z = 2 there, and about as many as a placebo gives (E39, 6 days).
+On a short run, almost every star marks the default main build. Few contrasts reach z = 2 there, and about as many as a placebo gives (E39, 6 days).
 
 A placebo moved the contrast values between test states. Its z values had a standard deviation of 0.97 to 1.02 on three runs, so about 2.3% of builds without a real difference are removed.
 The contrasts replicated between match halves on 18 days (correlation 0.41) and 12 days (0.33), but not on 6 days (0.08). A short run has large standard errors, so the gate removes few builds and marks few builds as better.
 See [Research log](research-log.md), entries E39 and E41.
+
+## Observed CORE win rate
+
+The title of each build shows the win rate of the test matches in which a player bought a similar CORE.
+A test match counts when the player owns at least 50% of the planned CORE cost at 20 minutes.
+Each match counts once for a build. The same match can count for several builds.
+The description gives the wins and the matches. A build without such a match shows `WR N/A`.
+
+The rate is not adjusted for net worth or for the length of the match. Do not read it as the effect of the build.
+The players did not necessarily follow the guide.
+The recommendation uses the contrast with the main build, not this rate.
+Thus, the recommended build can have a lower observed rate than another build.
 
 ## Counter panels
 
@@ -386,7 +440,7 @@ This comparison does not establish that the score gives every hero a better buil
 The research runner repeats the comparison for an extracted run.
 
 ```bash
-cargo run --release -p deadlock-analysis --bin research -- compare_item_scoring RUN_DIRECTORY [EFFECT_SCALE ...]
+blood run --release deadlock.research.main -- compare_item_scoring RUN_DIRECTORY [EFFECT_SCALE ...]
 ```
 
 It estimates item effects once from development matches.
@@ -421,7 +475,7 @@ Net worth at the landmark is also partly a result of earlier items.
 Variant owners must survive long enough and acquire enough souls to own the key item.
 Their item combinations can reflect match conditions as well as different strategies.
 The selection thresholds are engineering rules. They do not prove an optimal number of builds.
-The BEST mark compares the builds of one hero on held-out matches. A build without a clear difference can be as good as the BEST build.
+The star compares the builds of one hero on held-out matches. A build without a clear difference can be as good as the recommended build.
 A held-out test with hero and landmark indicators found that variant agreement adds a small positive signal beyond main build agreement on seven runs.
 The signal is weak on each run. See [Research log](research-log.md), entries E11 and E30.
 

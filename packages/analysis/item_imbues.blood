@@ -1,0 +1,61 @@
+namespace deadlock.analysis
+
+/// Reads the most common imbue target for each hero and item.
+///
+/// Fails when the database cannot supply the target counts.
+pub fn read_imbues(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, development: bool)
+    -> std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let selected = parameters.clone()
+    selected.insert("development_only", .Unsigned(if development { 1 } else { 0 }))
+    let targets: std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget> = std.BTreeMap.new()
+    for row in database.query_rows(SELECT_ITEM_IMBUE_TARGETS, selected)? {
+        let key = (deadlock.data.integer(row, "hero_id")?, deadlock.data.integer(row, "item_id")?)
+        targets.insert(key, deadlock.guides.ImbueTarget {
+            ability_id: deadlock.data.integer(row, "ability_id")?,
+            matches: deadlock.data.integer(row, "target_matches")?,
+            observations: deadlock.data.integer(row, "observations")?,
+        })
+    }
+    targets
+}
+
+/// Adds the supported imbue targets that the current assets permit.
+pub fn attach_item_imbues(mut build: deadlock.guides.HeroBuild, targets: std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>, assets: [deadlock.data.Json]) {
+    let hero_id = build.hero_id
+    let ability_ids = build.ability_ids.clone()
+    build.for_each_item_mut { mut item =>
+        item.imbue_target = .None
+        if targets.get_cloned((hero_id, item.item_id)) is .Some(target)
+            && (try target.validate()).is_ok()
+            && ability_ids.contains(target.ability_id)
+            && is_current_target(hero_id, item.item_id, target.ability_id, assets) {
+            item.imbue_target = .Some(target)
+        }
+    }
+}
+
+/// Returns the position of the asset with the identifier.
+priv fn find_asset(assets: [deadlock.data.Json], id: u64) -> Option<u64> {
+    for index in 0..assets.len() {
+        if member_integer(assets[index], "id") == .Some(id) { return .Some(index) }
+    }
+    .None
+}
+
+/// Returns true when the hero can apply the item to the ability.
+pub fn is_current_target(hero_id: u64, item_id: u64, ability_id: u64, assets: [deadlock.data.Json]) -> bool {
+    let .Some(item_index) = find_asset(assets, item_id) else { return false }
+    let .Some(ability_index) = find_asset(assets, ability_id) else { return false }
+    let item: deadlock.data.Json = assets[item_index]
+    let ability: deadlock.data.Json = assets[ability_index]
+    let belongs_to_hero = member_integer(ability, "hero") == .Some(hero_id)
+    if ability.get("heroes") is .Some(heroes) && heroes is .List(members) {
+        for hero in members { belongs_to_hero = belongs_to_hero || hero.as_u64() == .Some(hero_id) }
+    }
+    let ultimate = has_text(ability, "ability_type", "ultimate")
+    if !has_text(item, "type", "upgrade") || !has_text(ability, "type", "ability") || !belongs_to_hero { return false }
+    if !ultimate && !has_text(ability, "ability_type", "signature") { return false }
+    if has_text(item, "imbue", "imbue_active_non_ult") { return !ultimate }
+    has_text(item, "imbue", "imbue_active") || has_text(item, "imbue", "imbue_modifier_value")
+}

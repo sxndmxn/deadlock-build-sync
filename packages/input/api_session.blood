@@ -1,0 +1,83 @@
+namespace deadlock.input
+
+pub const CLIENT_VERSIONS_PATH: str = "/v1/assets/client-versions"
+
+/// An analytics request takes about one second. A hung request stops after this time.
+const REQUEST_TIMEOUT_SECONDS: i64 = 60
+const REQUEST_ATTEMPTS: u32 = 3
+
+pub struct ApiSession {
+    priv options: ApiOptions
+    priv http: JsonHttpClient
+    priv client_version: Option<u64>
+}
+
+fn ApiSession.new(move options: ApiOptions) -> ApiSession fails { deadlock.data.Error } {
+    let _ = options.rank_range.validate()?
+    if options.client_version == .Some(0) || options.as_of_timestamp < 0 {
+        fail deadlock.data.Error.new("API client version must be positive and the cutoff must be nonnegative")
+    }
+    let http = JsonHttpClient.new(options.base_url, std.time.seconds(REQUEST_TIMEOUT_SECONDS), REQUEST_ATTEMPTS)?
+    http.set_request_interval(request_interval())
+    ApiSession { options, http, client_version: .None }
+}
+
+/// Gets one document. It omits null parameters.
+fn ApiSession.get(
+    session: ApiSession, path: str, parameters: Vec<(str, deadlock.data.Json)>,
+) -> deadlock.data.Json needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let normalized: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
+    for (name, value) in parameters {
+        if !value.is_null() { let _ = normalized.replace(name.clone(), value.clone()) }
+    }
+    session.http.get_json(path, normalized)?
+}
+
+fn ApiSession.resolve_client_version(
+    mut session: ApiSession,
+) -> u64 needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    if session.client_version is .Some(version) { return version }
+    let response = session.get(CLIENT_VERSIONS_PATH, [])?
+    let .List(rows) = response else { fail deadlock.data.Error.new("Client version response must be a list") }
+    let requested = session.options.client_version
+    let latest: u64 = 0
+    let is_available = false
+    for row in rows {
+        if row.as_u64() is .Some(version) && version > 0 {
+            latest = std.num.max(latest, version)
+            is_available = is_available || requested == .Some(version)
+        }
+    }
+    let selected = if requested is .Some(version) {
+        if !is_available { fail deadlock.data.Error.new("Requested client version $version is unavailable") }
+        version
+    } else {
+        if latest == 0 { fail deadlock.data.Error.new("API returned no client versions") }
+        latest
+    }
+    session.client_version = .Some(selected)
+    selected
+}
+
+fn ApiSession.asset_parameters(
+    mut session: ApiSession,
+) -> Vec<(str, deadlock.data.Json)> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    [("client_version", deadlock.data.Json.Unsigned(session.resolve_client_version()?))]
+}
+
+fn ApiSession.analytic_parameters(session: ApiSession, minimum_timestamp: i64) -> Vec<(str, deadlock.data.Json)> fails { deadlock.data.Error } {
+    if minimum_timestamp < 0 || minimum_timestamp > session.options.as_of_timestamp {
+        fail deadlock.data.Error.new("Analysis start must be nonnegative and must not exceed the frozen cutoff")
+    }
+    let parameters = session.options.rank_range.api_parameters()
+    parameters.push(("game_mode", deadlock.data.Json.text("normal")))
+    parameters.push(("match_mode", deadlock.data.Json.text("ranked")))
+    parameters.push(("min_unix_timestamp", deadlock.data.Json.integer(minimum_timestamp)))
+    parameters.push(("max_unix_timestamp", deadlock.data.Json.integer(session.options.as_of_timestamp)))
+    parameters
+}
+
+priv fn object_rows(value: deadlock.data.Json, label: str) -> Vec<deadlock.data.Json> fails { deadlock.data.Error } {
+    if value is .List(rows) && rows.all({ row => row.is_object() }) { return rows.clone() }
+    fail deadlock.data.Error.new("$label response must be a list of objects")
+}

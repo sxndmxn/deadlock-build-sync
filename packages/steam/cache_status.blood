@@ -1,0 +1,57 @@
+namespace deadlock.steam
+
+/// Result of comparing installed managed builds with the expected guides.
+@derive(Eq, Copy)
+pub struct ManagedBuildComparison {
+    /// The managed builds of the expected heroes have the expected identities and contents.
+    pub is_current: bool
+    /// Heroes outside the expected guides that keep managed builds from an earlier install.
+    pub retained_heroes: u64
+}
+
+/// Compares managed guide contents for the heroes in `expected`.
+///
+/// Installation keeps the managed builds of other heroes, so they only add to `retained_heroes`.
+/// A managed build of an expected hero without a build path is stale. Titles and Steam
+/// identity timestamps do not affect this comparison.
+///
+/// Fails when build data is malformed or managed identities are repeated.
+pub fn compare_managed_builds(cache: SteamCache, account_id: u32, expected: std.BTreeMap<BuildKey, deadlock.guides.BuildPresentation>) -> ManagedBuildComparison fails { deadlock.data.Error } {
+    let expected_heroes: std.BTreeSet<u64> = std.BTreeSet.new()
+    for key in expected.keys_cloned() { let _ = expected_heroes.insert(key.hero_id) }
+    let scan = ManagedScan.scan(cache, account_id)?
+    let values = cache.document.root.field(UNPUBLISHED)?.array()?
+    let in_scope: std.BTreeMap<BuildKey, u64> = std.BTreeMap.new()
+    let retained: std.BTreeSet<u64> = std.BTreeSet.new()
+    let is_current = true
+    for index in 0..scan.entries.len() {
+        let .Managed(entry) = scan.entries[index] else { continue }
+        if !expected_heroes.contains(entry.hero_id) {
+            let _ = retained.insert(entry.hero_id)
+            continue
+        }
+        if entry.key() is .Some(key) {
+            if in_scope.contains(key) { fail deadlock.data.Error.new("Steam cache contains duplicate managed build identities") }
+            in_scope.insert(key, index)
+        } else {
+            is_current = false
+        }
+    }
+    let keys = in_scope.keys_cloned()
+    if keys != expected.keys_cloned() { is_current = false }
+    if is_current {
+        for key in keys {
+            let index = in_scope.get_cloned(key) ?? values.len()
+            if index >= values.len() { fail deadlock.data.Error.new("Steam cache contains duplicate managed build identities") }
+            let is_equal = match expected.get_view(key) {
+                .Some(presentation) => matches_presentation(values[index].blob()?, presentation)?,
+                .None => false,
+            }
+            if !is_equal {
+                is_current = false
+                break
+            }
+        }
+    }
+    ManagedBuildComparison { is_current, retained_heroes: retained.len() }
+}

@@ -1,0 +1,231 @@
+namespace deadlock.guides
+
+/// The fixture with two additional builds: another key item, and another purchase order.
+priv fn variant_catalog() -> HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = current_catalog()?
+    catalog.heroes[0].evaluation.observations = 200
+    let second = catalog.heroes[0].clone()
+    second.variant_id = .Some("ability-102")
+    second.title = "Second ability build"
+    let core = second.core[0].clone()
+    second.core[0] = std.mem.replace(mut second.situational[0], move core)
+    second.key_item_id = second.core[0].item_id
+    second.tag_ids[1] = second.key_item_id
+    let third = catalog.heroes[0].clone()
+    third.variant_id = .Some("early-item-16")
+    third.title = "Early item build"
+    third.core.reverse()
+    catalog.heroes.push(move second)
+    catalog.heroes.push(move third)
+    for index in 0..catalog.heroes.len() { set_reference_targets(mut catalog.heroes[index]) }
+    catalog.validate()?
+    catalog
+}
+
+priv fn supported_contrast_of(coefficient: f64) -> Option<BuildContrast> {
+    .Some(BuildContrast { coefficient, standard_error: 0.1, observations: 200, support: .Some(ContrastSupport { main_matches: 20, variant_matches: 20 }) })
+}
+
+/// The variant catalog with a third build that tests better than the main build.
+priv fn better_catalog() -> HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = variant_catalog()?
+    catalog.heroes[2].main_contrast = supported_contrast_of(0.3)
+    catalog.validate()?
+    catalog
+}
+
+/// Replaces the member at the path. A number selects an array item.
+priv fn set_path(mut value: deadlock.data.Json, path: [str], move member: deadlock.data.Json) fails { deadlock.data.Error } {
+    if path.is_empty() {
+        value = move member
+        return
+    }
+    if value is .List(items) {
+        let changed = items.clone()
+        let index = std.num.parse_u64(path[0]) catch { _ => fail deadlock.data.Error.new("Invalid index ${path[0]}") }
+        set_path(mut changed[index], path[1..], move member)?
+        value = .List(move changed)
+        return
+    }
+    let child = deadlock.data.field(value, path[0])?.to_owned()
+    set_path(mut child, path[1..], move member)?
+    value.set(path[0], move child)
+}
+
+test "the old schema keeps the build identity and its document" {
+    provide { std.sys.Host } {
+        let catalog = read_fixture("imbue-catalog.json")?
+        catalog.validate()?
+        assert catalog.heroes[0].path_id() == "1-main"
+        let path = if std.sys.Fs.exists("tests/fixtures/imbue-catalog.json")? { "tests" } else { "../../../tests" }
+        assert catalog.to_json() == deadlock.data.read_json("$path/fixtures/imbue-catalog.json")?
+    }
+}
+
+test "a catalog refuses repeated or invalid variant identities" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        let repeated: Vec<Option<str>> = [.None, .Some("main"), .Some("ability-102")]
+        for variant in repeated {
+            let invalid = catalog.clone()
+            invalid.heroes[2].variant_id = variant.clone()
+            assert (try invalid.validate()).is_err()
+        }
+        let long = std.text.repeat("a", 81)
+        for variant in ["", "../outside", "MixedCase", "two words", "line\nbreak", long] {
+            let invalid = catalog.clone()
+            invalid.heroes[1].variant_id = .Some(variant.clone())
+            assert (try invalid.validate()).is_err()
+        }
+        let old_schema = catalog.clone()
+        old_schema.schema_version = 5
+        assert (try old_schema.validate()).is_err()
+        let empty = catalog.clone()
+        empty.heroes = []
+        assert (try empty.validate()).is_err()
+    }
+}
+
+test "each hero needs a main build" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        let build = catalog.heroes[1].clone()
+        build.hero_id = 2
+        build.hero_name = "Second hero"
+        catalog.heroes.push(move build)
+        assert (try catalog.validate()).is_err()
+        let main = catalog.heroes[0].clone()
+        main.hero_id = 2
+        main.hero_name = "Second hero"
+        catalog.heroes.push(move main)
+        catalog.validate()?
+    }
+}
+
+test "the title of the BEST build has the only BEST mark" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        assert [build.is_best(catalog) for build in catalog.heroes] == [true, false, false]
+        let main = build_hero_presentation(catalog.heroes[0], catalog, "snapshot", "Reference")?
+        // The title carries the BEST mark. A main build has no line against itself.
+        assert main.content().name.contains("BEST ")
+        assert !main.content().description.contains("BEST") && !main.content().description.contains("VS MAIN BUILD")
+        let better = better_catalog()?
+        assert !better.heroes[0].is_best(better) && better.heroes[2].is_best(better)
+        let variant = build_hero_presentation(better.heroes[2], better, "snapshot", "Reference")?
+        assert variant.content().description.contains("WIN RATE VS MAIN BUILD: +7.4 pts, z=3.0\n")
+    }
+}
+
+test "a catalog refuses a main contrast, a worse build, and missing rules" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        for (index, coefficient) in [(0u64, 0.3f64), (2u64, -0.3f64)] {
+            let invalid = catalog.clone()
+            invalid.heroes[index].main_contrast = supported_contrast_of(coefficient)
+            assert (try invalid.validate()).is_err()
+        }
+        catalog.rules = .None
+        assert (try catalog.validate()).is_err()
+    }
+}
+
+test "a contrast without match counts is unavailable" {
+    provide { std.sys.Host } {
+        let document = better_catalog()?.to_json()
+        set_path(mut document, ["heroes", "2", "main_contrast", "support", "main_matches"], .Unsigned(19))?
+        assert (try HeroBuildCatalog.from_json(document)?.validate()).is_err()
+        let contrast = deadlock.data.field(deadlock.data.array(deadlock.data.field(document, "heroes")?)?[2], "main_contrast")?.to_owned()
+        contrast.remove("support")
+        set_path(mut document, ["heroes", "2", "main_contrast"], move contrast)?
+        set_path(mut document, ["schema_version"], .Unsigned(12))?
+        set_path(mut document, ["cohort", "player_matches"], .Unsigned(100))?
+        set_path(mut document, ["method"], .Text("purchase-windows-v1"))?
+        let legacy = HeroBuildCatalog.from_json(document)?
+        legacy.validate()?
+        assert legacy.to_json() == document
+        assert legacy.heroes[0].is_best(legacy)
+        let variant = legacy.heroes[2].clone()
+        assert build_hero_presentation(variant, legacy, "snapshot", "Reference")?.content().description.contains("Comparison unavailable")
+        let markdown = render_build_markdown(variant, legacy)?
+        assert markdown.contains("Comparison unavailable") && !markdown.contains("Contrast with the main build")
+        let previous = legacy.render_legacy_build_markdown(variant)?
+        assert previous.starts_with("# BEST Early item build")
+        assert previous.contains("about +7.5 percentage points")
+        assert legacy.render_legacy_build_markdown(legacy.heroes[1])?.contains("too few test matches")
+    }
+}
+
+test "comparison counts must agree with the cohort and the evaluation" {
+    provide { std.sys.Host } {
+        let catalog = better_catalog()?
+        for (main, variant) in [(0u64, 0u64), (199, 200), (200, 199)] {
+            let invalid = catalog.clone()
+            invalid.heroes[0].evaluation.observations = main
+            invalid.heroes[2].evaluation.observations = variant
+            assert (try invalid.validate()).is_err()
+        }
+        let excessive = catalog.clone()
+        let .Some(contrast) = catalog.heroes[2].main_contrast else { fail deadlock.data.Error.new("Missing comparison") }
+        excessive.heroes[2].main_contrast = .Some(BuildContrast { support: .Some(ContrastSupport { main_matches: 20, variant_matches: 81 }), ..contrast })
+        assert (try excessive.validate()).is_err()
+        let missing_match = catalog.clone()
+        missing_match.cohort.player_matches = 1199
+        assert (try missing_match.validate()).is_err()
+
+        // The 40 matches with a net preference do not include the 60 tied matches.
+        let tied = catalog.clone()
+        for build in mut tied.heroes { build.evaluation.observations = 500 }
+        tied.heroes[2].main_contrast = .Some(BuildContrast { observations: 500, ..contrast })
+        tied.validate()?
+        for index in 0u64..3 {
+            let invalid = tied.clone()
+            invalid.heroes[index].evaluation.observations += 1
+            assert (try invalid.validate()).is_err()
+        }
+        let reordered = catalog.clone()
+        reordered.heroes.reverse()
+        reordered.validate()?
+    }
+}
+
+test "win rate differences come from a 50% baseline" {
+    provide { std.sys.Host } {
+        let catalog = better_catalog()?
+        let previous = catalog.render_legacy_build_markdown(catalog.heroes[2])?
+        assert previous.contains("about +7.5 percentage points")
+        assert previous.contains("Agreement coefficient +0.00 ± 0.00")
+        for (coefficient, expected) in [(5.635978f64, "+49.6"), (-5.635978f64, "-49.6")] {
+            let changed = catalog.clone()
+            let .Some(contrast) = catalog.heroes[2].main_contrast else { fail deadlock.data.Error.new("Missing comparison") }
+            changed.heroes[2].main_contrast = .Some(BuildContrast { coefficient, standard_error: 4.0, ..contrast })
+            changed.heroes[2].evaluation.agreement_coefficient = coefficient
+            changed.heroes[2].evaluation.standard_error = 4.0
+            changed.heroes[2].evaluation.confidence = Confidence.classify(coefficient, 4.0)
+            changed.validate()?
+            let variant = changed.heroes[2].clone()
+            let description = build_hero_presentation(variant, changed, "snapshot", "Reference")?.content().description.clone()
+            assert description.contains("WIN RATE VS MAIN BUILD: $expected pts")
+            assert description.contains("WIN RATE VS NO CORE: $expected pts")
+            let markdown = render_build_markdown(variant, changed)?
+            assert markdown.contains("about $expected percentage points")
+            assert markdown.contains("about $expected points")
+            assert markdown.contains("50% baseline")
+        }
+    }
+}
+
+test "a counter item refuses an invalid imbue target" {
+    provide { std.sys.Host } {
+        let catalog = variant_catalog()?
+        catalog.counter_evidence.push(CounterEvidence {
+            target: .Weapon, phases: [CounterPhase { phase_s: 1200, coefficient: 0.1, standard_error: 0.1, observations: 100 }],
+        })
+        catalog.heroes[0].counters.push(CounterPanel { target: .Weapon, items: catalog.heroes[0].situational.clone() })
+        catalog.validate()?
+        for (ability_id, matches) in [(99_001u64, 20u64), (102u64, 0u64)] {
+            catalog.heroes[0].counters[0].items[0].imbue_target = .Some(ImbueTarget { ability_id, matches, observations: 20 })
+            assert (try catalog.validate()).is_err()
+        }
+    }
+}

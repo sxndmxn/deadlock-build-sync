@@ -1,0 +1,4 @@
+Package {
+    name: "deadlock.data"
+    version: "0.2.0"
+}

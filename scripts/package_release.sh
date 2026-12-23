@@ -3,7 +3,7 @@ set -eu
 
 repository_directory=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 binary_path=${1:?Supply the absolute binary path.}
-target_name=${2:?Supply the Rust target name.}
+target_name=${2:?Supply the target name.}
 
 case "$binary_path" in
     /*) ;;
@@ -29,8 +29,8 @@ package_directory="$temporary_directory/$package_name"
 mkdir "$package_directory"
 cp "$binary_path" "$package_directory/deadlock-build-sync"
 cp "$repository_directory/LICENSE" "$repository_directory/README.md" "$package_directory/"
-cp "$repository_directory/crates/deadlock-steam/THIRD_PARTY_NOTICES.md" "$package_directory/"
-cp "$repository_directory/crates/deadlock-analysis/DUCKDB_NOTICES.txt" "$package_directory/"
+cp "$repository_directory/packages/steam/THIRD_PARTY_NOTICES.md" "$package_directory/"
+cp "$repository_directory/packages/duckdb/DUCKDB_NOTICES.txt" "$package_directory/"
 mkdir -p "$repository_directory/dist"
 archive_path="$repository_directory/dist/$package_name.tar.gz"
 tar -C "$temporary_directory" -czf "$archive_path" "$package_name"
@@ -43,8 +43,8 @@ test -s LICENSE
 test -s README.md
 test -s THIRD_PARTY_NOTICES.md
 test -s DUCKDB_NOTICES.txt
-cmp "$repository_directory/crates/deadlock-analysis/DUCKDB_NOTICES.txt" DUCKDB_NOTICES.txt
-cmp "$repository_directory/crates/deadlock-steam/THIRD_PARTY_NOTICES.md" THIRD_PARTY_NOTICES.md
+cmp "$repository_directory/packages/duckdb/DUCKDB_NOTICES.txt" DUCKDB_NOTICES.txt
+cmp "$repository_directory/packages/steam/THIRD_PARTY_NOTICES.md" THIRD_PARTY_NOTICES.md
 test "$(./deadlock-build-sync --version)" = "$version_output"
 ./deadlock-build-sync --help >/dev/null
 for command in sync build install status restore trace-summary; do

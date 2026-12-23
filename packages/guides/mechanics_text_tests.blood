@@ -1,0 +1,19 @@
+namespace deadlock.guides
+
+test "mechanical text has no markup, tokens, or invalid references" {
+    for (source, expected) in [
+        ("a <b>bold</b>\u{a0}text\n", "a bold text"),
+        ("{g:citadel_key} {two words} {} <>", "{two words} {} <>"),
+        ("&lt;b&gt;x&amp;lt;", "x&lt;"),
+        ("&timesbar; &timesfoo; &notit; &nope; & &a", "⨱ ×foo; ¬it; &nope; & &a"),
+        ("&eacute&#233;&#xE9;&#XE9", "éééé"),
+        ("&#128;&#x9f;&#0;&#xD800;&#99999999999999999999;", "€Ÿ\u{fffd}\u{fffd}\u{fffd}"),
+        ("a&#11;b&#x7f;c&#xFFFE;d&#xfdd0;e", "abcde"),
+        ("&#; &#x; &#", "&#; &#x; &#"),
+        ("&nGg;&CounterClockwiseContourIntegral;&NewLine;x", "⋙\u{338}∳ x"),
+        ("a\u{1c}b\u{1f}c", "a b c"),
+    ] {
+        assert clean_text(source) == expected
+    }
+    assert clean_mechanical_text(.Unsigned(5)) == ""
+}

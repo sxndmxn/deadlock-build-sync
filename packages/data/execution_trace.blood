@@ -1,0 +1,233 @@
+namespace deadlock.data
+
+/// A trace file stops at this size. The reader accepts files up to this size plus the marker.
+const MAXIMUM_TRACE_BYTES: u64 = 104_857_600
+const MAXIMUM_TRACE_READ_BYTES: u64 = 104_858_624
+const TRACE_FILE: str = "trace.jsonl"
+
+/// Records the start and the end of named operations.
+pub shareable service Trace default Trace.Off {
+    /// Records the start of an operation. The result is zero when no trace records it.
+    fn begin(function: str, stage: Option<str>) -> u64;
+    /// Records the end of an operation.
+    fn end(identifier: u64, elapsed_ns: u64, failed: bool);
+    /// Starts to write records to the file.
+    fn open(path: str, command: str, calls: bool, started_at: str) fails { Error };
+    /// Writes the last record and stops.
+    fn close(elapsed_ns: u64, exit_code: u8) fails { Error };
+}
+
+/// Records nothing. Worker tasks use this layer.
+pub layer Trace.Off: Trace {
+    fn begin(function: str, stage: Option<str>) -> u64 { 0 }
+    fn end(identifier: u64, elapsed_ns: u64, failed: bool) {}
+    fn open(path: str, command: str, calls: bool, started_at: str) {}
+    fn close(elapsed_ns: u64, exit_code: u8) {}
+}
+
+priv struct TraceWriter {
+    path: str = ""
+    calls: bool = false
+    next_identifier: u64 = 1
+    parents: Vec<u64> = []
+    bytes: u64 = 0
+    stopped: bool = true
+}
+
+priv fn append_line(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Writes one record. A failed write or the size limit stops the trace.
+priv fn write_event(mut writer: TraceWriter, event: Json) needs { std.sys.Fs } {
+    if writer.stopped { return }
+    let line = compact_json(event)
+    line.push_byte('\n')
+    if writer.bytes + line.len() + 128 > MAXIMUM_TRACE_BYTES {
+        line = std.bytes.Bytes.new()
+        line.push_str("{\"event\":\"trace_truncated\",\"schema_version\":1,\"max_bytes\":$MAXIMUM_TRACE_BYTES}\n")
+        writer.stopped = true
+    }
+    writer.bytes += line.len()
+    try { append_line(writer.path, line)? } catch { std.sys.IoError { .. } => { writer.stopped = true } }
+}
+
+/// Writes records to one file.
+pub layer Trace.File: Trace needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<TraceWriter>> = std.sync.Shared.new_mutex<TraceWriter>(TraceWriter {})
+
+    fn begin(function: str, stage: Option<str>) -> u64 {
+        std.sync.Shared.with_mutex(state) { mut writer => begin_span(mut writer, function, stage) }
+    }
+
+    fn end(identifier: u64, elapsed_ns: u64, failed: bool) {
+        std.sync.Shared.with_mutex(state) { mut writer => end_span(mut writer, identifier, elapsed_ns, failed) }
+    }
+
+    fn open(path: str, command: str, calls: bool, started_at: str) fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut writer => open_writer(mut writer, path, command, calls, started_at)? }
+    }
+
+    fn close(elapsed_ns: u64, exit_code: u8) fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut writer => close_writer(mut writer, elapsed_ns, exit_code)? }
+    }
+}
+
+priv fn optional_number(value: Option<u64>) -> Json {
+    if value is .Some(number) { .Unsigned(number) } else { .Null }
+}
+
+priv fn begin_span(mut writer: TraceWriter, function: str, stage: Option<str>) -> u64 needs { std.sys.Fs } {
+    if writer.path.is_empty() || !writer.calls && stage is .None { return 0 }
+    let identifier = writer.next_identifier
+    writer.next_identifier += 1
+    let depth = writer.parents.len()
+    let parent: Option<u64> = if depth == 0 { .None } else { .Some(writer.parents[depth - 1]) }
+    let event = if writer.calls {
+        Json.object([("event", Json.text("call")), ("call_id", Json.Unsigned(identifier)), ("function", Json.text(function)), ("parent_call_id", optional_number(parent))])
+    } else {
+        Json.object([("event", Json.text("stage_start")), ("schema_version", Json.Unsigned(1)), ("stage_id", Json.Unsigned(identifier)), ("stage", Json.text(stage ?? "")), ("parent_stage_id", optional_number(parent)), ("depth", Json.Unsigned(depth))])
+    }
+    write_event(mut writer, event)
+    writer.parents.push(identifier)
+    identifier
+}
+
+priv fn status_text(failed: bool) -> Json { Json.text(if failed { "failure" } else { "success" }) }
+
+priv fn end_span(mut writer: TraceWriter, identifier: u64, elapsed_ns: u64, failed: bool) needs { std.sys.Fs } {
+    if writer.path.is_empty() { return }
+    let event = if writer.calls {
+        Json.object([("event", Json.text("return")), ("call_id", Json.Unsigned(identifier)), ("elapsed_ns", Json.Unsigned(elapsed_ns)), ("status", status_text(failed))])
+    } else {
+        Json.object([("event", Json.text("stage_end")), ("schema_version", Json.Unsigned(1)), ("stage_id", Json.Unsigned(identifier)), ("elapsed_ns", Json.Unsigned(elapsed_ns)), ("status", status_text(failed))])
+    }
+    write_event(mut writer, event)
+    let depth = writer.parents.len()
+    if depth != 0 && writer.parents[depth - 1] == identifier { writer.parents.truncate(depth - 1) }
+}
+
+priv fn open_writer(mut writer: TraceWriter, path: str, command: str, calls: bool, started_at: str) needs { std.sys.Fs } fails { Error } {
+    if !writer.path.is_empty() { fail Error.new("An execution trace is already active") }
+    write_new_file(path, [])?
+    writer = TraceWriter { path: path.clone(), calls, stopped: false }
+    write_event(mut writer, Json.object([
+        ("event", Json.text("trace_start")),
+        ("schema_version", Json.Unsigned(1)),
+        ("command", Json.text(command)),
+        ("mode", Json.text(if calls { "calls" } else { "stages" })),
+        ("started_at", Json.text(started_at)),
+    ]))
+}
+
+priv fn close_writer(mut writer: TraceWriter, elapsed_ns: u64, exit_code: u8) needs { std.sys.Fs } fails { Error } {
+    if writer.path.is_empty() { return }
+    write_event(mut writer, Json.object([
+        ("event", Json.text("trace_complete")),
+        ("schema_version", Json.Unsigned(1)),
+        ("elapsed_ns", Json.Unsigned(elapsed_ns)),
+        ("exit_code", Json.Unsigned(exit_code.to_u64())),
+        ("status", status_text(exit_code != 0)),
+    ]))
+    let path = writer.path.clone()
+    writer = TraceWriter {}
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { problem => fail io_error(problem) }
+}
+
+/// Runs an operation and records its name and time. The trace has no argument or result values.
+@inline
+pub fn trace_operation<T>(function: str, stage: Option<str>, operation: () -> T fails E) -> T needs { Trace, std.sys.Clock } fails E {
+    let identifier = Trace.begin(function, stage)
+    let started = std.sys.Clock.now()
+    errdefer if identifier != 0 { Trace.end(identifier, std.sys.Clock.now() - started, true) }
+    let result = operation()?
+    if identifier != 0 { Trace.end(identifier, std.sys.Clock.now() - started, false) }
+    result
+}
+
+/// One trace directory. Finish the session after the command.
+pub struct TraceSession {
+    pub directory: str
+    priv started: u64
+}
+
+pub fn TraceSession.start(root: str, command: str, calls: bool) -> TraceSession
+    needs { Trace, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    try { std.sys.Fs.make_dir_all(root)? } catch { problem => fail io_error(problem) }
+    prune_completed(root)?
+    let directory = create_trace_directory(root)?
+    Trace.open(std.path.join(directory, TRACE_FILE), command, calls, format_timestamp(current_timestamp())?)?
+    TraceSession { directory, started: std.sys.Clock.now() }
+}
+
+pub fn TraceSession.finish(session: TraceSession, exit_code: u8) needs { Trace, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let result = try Trace.close(std.sys.Clock.now() - session.started, exit_code)
+    try { std.sys.Fs.remove(std.path.join(session.directory, ".active"))? } catch { problem => fail io_error(problem) }
+    if move result is .Err(problem) { fail problem }
+}
+
+priv fn create_trace_directory(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let process = std.sys.Process.pid()
+    let prefix = "${current_basic_timestamp()}-$process"
+    for collision in 0..1000 {
+        let directory = std.path.join(root, "$prefix${if collision == 0 { "" } else { "-$collision" }}")
+        let created = try {
+            std.sys.Fs.create_dir(directory)?
+            true
+        } catch {
+            problem => if problem.kind is .Exists { false } else { fail io_error(problem) }
+        }
+        if created {
+            write_new_file(std.path.join(directory, ".active"), "$process")?
+            return directory
+        }
+    }
+    fail Error.new("Cannot allocate an execution trace directory")
+}
+
+priv fn is_digits(value: str) -> bool {
+    for index in 0..value.len() {
+        if !std.text.is_ascii_digit(value.byte(index)) { return false }
+    }
+    !value.is_empty()
+}
+
+/// Accepts `YYYYMMDDTHHMMSS.ffffffZ-PROCESS` with an optional collision number.
+priv fn is_trace_name(name: str) -> bool {
+    let .Some(split) = (try name.find("Z-")).ok() else { return false }
+    let timestamp = name[..split].clone()
+    if timestamp.len() < 17 || timestamp.byte(8) != 'T' || timestamp.byte(15) != '.' { return false }
+    if !is_digits(timestamp[..8]) || !is_digits(timestamp[9..15]) || !is_digits(timestamp[16..]) { return false }
+    let day = "${timestamp[..4]}-${timestamp[4..6]}-${timestamp[6..8]}"
+    let clock = "${timestamp[9..11]}:${timestamp[11..13]}:${timestamp[13..15]}"
+    if (try std.time.parse_rfc3339("${day}T${clock}Z")).is_err() { return false }
+    let process: str = name[split + 2..].clone()
+    for part in process.split("-") {
+        if !is_digits(part) { return false }
+    }
+    true
+}
+
+/// Keeps the two newest completed traces.
+priv fn prune_completed(root: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let candidates: Vec<str> = []
+        for entry in std.sys.Fs.list(root)? {
+            let path = std.path.join(root, entry.name)
+            if is_trace_name(entry.name) && entry.kind is .Dir && !std.sys.Fs.exists(std.path.join(path, ".active"))? {
+                let trace = try std.sys.Fs.lstat(std.path.join(path, TRACE_FILE))
+                if trace is .Ok(stat) && stat.kind is .File { candidates.push(path) }
+            }
+        }
+        candidates.sort()
+        for index in 0..candidates.len() {
+            if index + 2 < candidates.len() { std.sys.Fs.remove_tree(candidates[index])? }
+        }
+    } catch { problem => fail io_error(problem) }
+}

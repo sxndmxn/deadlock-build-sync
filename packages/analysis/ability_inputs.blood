@@ -1,0 +1,235 @@
+/// The API inputs of a production run: build tag assets, ability order statistics, and public build identifiers.
+///
+/// The first build of a run requests them and records them in the run directory.
+/// Only an incomplete run retries failed requests. A completed run reuses the recorded outcomes.
+namespace deadlock.analysis
+
+/// The record file in the `raw` directory of a run.
+pub const API_INPUTS_FILE: str = "api-inputs.json"
+pub const DEVELOPMENT_INPUTS_FILE: str = "development-ability-inputs.json"
+
+/// One ability order request: the hero and the items that its players must own.
+@derive(Eq, Ord)
+pub struct AbilityRequest {
+    pub hero_id: u64
+    pub item_ids: Vec<u64> = []
+}
+
+pub enum AbilityOutcome {
+    Succeeded(Vec<deadlock.data.Json>)
+    Failed
+}
+
+/// The hero and build identifiers of the published builds, or a failed request.
+pub enum PublicBuilds {
+    Available(std.BTreeSet<(u64, u64)>)
+    Unavailable
+}
+
+/// The build tag assets, the ability order rows of each request, and the published builds.
+pub struct ApiInputs {
+    pub public_builds: Option<PublicBuilds> = .None
+    pub build_tags: Option<Vec<deadlock.data.Json>> = .None
+    pub ability_orders: std.BTreeMap<AbilityRequest, AbilityOutcome>
+    priv changed: bool = false
+}
+
+pub fn ApiInputs.new() -> ApiInputs { ApiInputs { ability_orders: std.BTreeMap.new() } }
+
+/// Reads a record of a run. A run without a record has no inputs yet.
+///
+/// Fails when the record exists and is malformed.
+pub fn ApiInputs.read(path: str) -> ApiInputs needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if !is_regular_file(path) { return ApiInputs.new() }
+    ApiInputs.from_json(deadlock.data.read_json(path)?)?
+}
+
+priv fn malformed_inputs(problem: deadlock.data.Error) -> deadlock.data.Error { problem.context("Malformed $API_INPUTS_FILE") }
+
+pub fn ApiInputs.from_json(value: deadlock.data.Json) -> ApiInputs fails { deadlock.data.Error } {
+    let inputs = ApiInputs.new()
+    if value.get("build_tags") is .Some(tags) && !tags.is_null() {
+        inputs.build_tags = .Some((try { deadlock.data.array(tags)? } catch { problem => fail malformed_inputs(problem) }).to_vec())
+    }
+    if value.get("public_builds") is .Some(member) && !member.is_null() {
+        inputs.public_builds = .Some(try { read_public_builds(member)? } catch { problem => fail malformed_inputs(problem) })
+    }
+    let orders = try { deadlock.data.array(deadlock.data.field(value, "ability_orders")?)? } catch { problem => fail malformed_inputs(problem) }
+    for order in orders {
+        let (request, outcome) = try { read_ability_order(order)? } catch { problem => fail malformed_inputs(problem) }
+        if inputs.ability_orders.contains(request) {
+            fail deadlock.data.Error.new("Duplicate ability order request. Use a new --run-id")
+        }
+        inputs.ability_orders.insert(move request, move outcome)
+    }
+    inputs
+}
+
+/// Reads the text `unavailable`, or an object with the pairs of hero and build identifiers.
+priv fn read_public_builds(value: deadlock.data.Json) -> PublicBuilds fails { deadlock.data.Error } {
+    if value.as_text() is .Some(text) && text == "unavailable" { return .Unavailable }
+    let builds: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    for row in deadlock.data.array(deadlock.data.field(value, "available")?)? {
+        let pair = deadlock.data.array(row)?
+        if pair.len() != 2 { fail deadlock.data.Error.new("A public build needs a hero and a build identifier") }
+        let .Some(hero) = pair[0].as_u64() else { fail deadlock.data.Error.new("Invalid hero identifier") }
+        let .Some(build) = pair[1].as_u64() else { fail deadlock.data.Error.new("Invalid build identifier") }
+        builds.insert((hero, build))
+    }
+    .Available(move builds)
+}
+
+priv fn PublicBuilds.to_json(builds: PublicBuilds) -> deadlock.data.Json {
+    match builds {
+        .Unavailable => deadlock.data.Json.text("unavailable"),
+        .Available(pairs) => {
+            let rows: Vec<deadlock.data.Json> = []
+            pairs.for_each { pair => rows.push(deadlock.data.Json.unsigned_list([pair.0, pair.1])) }
+            deadlock.data.Json.object([("available", .List(move rows))])
+        }
+    }
+}
+
+priv fn read_ability_order(value: deadlock.data.Json) -> (AbilityRequest, AbilityOutcome) fails { deadlock.data.Error } {
+    let request = AbilityRequest { hero_id: deadlock.data.integer(value, "hero_id")? }
+    for item in deadlock.data.array(deadlock.data.field(value, "item_ids")?)? {
+        let .Some(id) = item.as_u64() else { fail deadlock.data.Error.new("Invalid item identifier") }
+        request.item_ids.push(id)
+    }
+    let status: str = deadlock.data.text(value, "status")?.to_owned()
+    if status == "failed" { return (move request, .Failed) }
+    if status != "succeeded" { fail deadlock.data.Error.new("Unknown ability order status $status") }
+    (move request, .Succeeded(deadlock.data.array(deadlock.data.field(value, "rows")?)?.to_vec()))
+}
+
+pub fn ApiInputs.to_json(inputs: ApiInputs) -> deadlock.data.Json {
+    let orders: Vec<deadlock.data.Json> = []
+    inputs.ability_orders.for_each { request, outcome =>
+        let record = deadlock.data.Json.object([
+            ("hero_id", .Unsigned(request.hero_id)),
+            ("item_ids", deadlock.data.Json.unsigned_list(request.item_ids)),
+            ("status", deadlock.data.Json.text(if outcome is .Failed { "failed" } else { "succeeded" })),
+        ])
+        if outcome is .Succeeded(rows) { record.set("rows", .List(rows.clone())) }
+        orders.push(move record)
+    }
+    let value = deadlock.data.Json.object([
+        ("build_tags", if inputs.build_tags is .Some(tags) { .List(tags.clone()) } else { .Null }),
+        ("ability_orders", .List(move orders)),
+    ])
+    if inputs.public_builds is .Some(builds) { value.set("public_builds", builds.to_json()) }
+    value
+}
+
+/// Writes the record when new inputs were added since the load.
+pub fn ApiInputs.write(inputs: ApiInputs, path: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    if !inputs.changed && is_regular_file(path) { return }
+    deadlock.data.atomic_write_json(path, inputs.to_json())?
+}
+
+/// Returns the recorded rows of a request, or no rows.
+pub fn ApiInputs.ability_rows(inputs: ApiInputs, request: AbilityRequest) -> Vec<deadlock.data.Json> {
+    if inputs.ability_orders.get_view(request) is .Some(outcome) && outcome is .Succeeded(rows) { rows.clone() } else { [] }
+}
+
+/// A completed run keeps its original failures. Only an incomplete run retries them.
+pub fn ApiInputs.missing_requests(inputs: ApiInputs, requests: [AbilityRequest], completed: bool) -> Vec<AbilityRequest> {
+    let missing: Vec<AbilityRequest> = []
+    for request in requests {
+        let needed = if inputs.ability_orders.get_view(request) is .Some(outcome) { outcome is .Failed && !completed } else { true }
+        if needed { missing.push(request.clone()) }
+    }
+    missing
+}
+
+/// Returns the heroes with a failed request, in ascending order.
+pub fn ApiInputs.failed_heroes(inputs: ApiInputs, requests: [AbilityRequest]) -> ItemSet {
+    let heroes = ItemSet {}
+    for request in requests {
+        if inputs.ability_orders.get_view(request) is .Some(outcome) && outcome is .Failed { heroes.insert(request.hero_id) }
+    }
+    heroes
+}
+
+/// Removes the orders with an ability that is not a signature ability of the hero.
+pub fn ApiInputs.validate_orders(mut inputs: ApiInputs, assets: [deadlock.data.Json]) {
+    let validated: std.BTreeMap<AbilityRequest, AbilityOutcome> = std.BTreeMap.new()
+    inputs.ability_orders.for_each { request, outcome =>
+        if outcome is .Succeeded(rows) {
+            let allowed = deadlock.guides.hero_ability_ids(request.hero_id, assets)
+            let kept: Vec<deadlock.data.Json> = []
+            for row in rows {
+                if has_only_abilities(row, allowed) { kept.push(row.clone()) }
+            }
+            validated.insert(request.clone(), .Succeeded(move kept))
+        } else {
+            validated.insert(request.clone(), .Failed)
+        }
+    }
+    inputs.ability_orders = move validated
+}
+
+priv fn has_only_abilities(row: deadlock.data.Json, allowed: [u64]) -> bool {
+    let .Some(member) = row.get("abilities") else { return false }
+    let .List(order) = member else { return false }
+    for ability in order {
+        let .Some(id) = ability.as_u64() else { return false }
+        if !has_id(allowed, id) { return false }
+    }
+    true
+}
+
+/// A completed run keeps a failed lookup. Only an incomplete run retries it.
+pub fn ApiInputs.needs_public_builds(inputs: ApiInputs, completed: bool) -> bool {
+    if completed { return false }
+    if inputs.public_builds is .Some(builds) { builds is .Unavailable } else { true }
+}
+
+/// Adds the published builds to the record. After a failed lookup, the run keeps the generated builds.
+pub fn ApiInputs.record_public_builds(mut inputs: ApiInputs, move result: std.Result<std.BTreeSet<(u64, u64)>, deadlock.data.Error>) needs { std.sys.Stdio } {
+    match move result {
+        .Ok(builds) => inputs.public_builds = .Some(.Available(builds)),
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("Warning: the public build lookup failed. The run keeps the generated builds. ${problem.message}")
+            inputs.public_builds = .Some(.Unavailable)
+        }
+    }
+    inputs.changed = true
+}
+
+/// Adds the build tags to the record.
+pub fn ApiInputs.record_tags(mut inputs: ApiInputs, move tags: Vec<deadlock.data.Json>) {
+    inputs.build_tags = .Some(move tags)
+    inputs.changed = true
+}
+
+/// Adds request outcomes to the record. A new outcome replaces an earlier outcome.
+pub fn ApiInputs.record_orders(mut inputs: ApiInputs, move outcomes: Vec<(AbilityRequest, AbilityOutcome)>) {
+    for (request, outcome) in move outcomes {
+        inputs.ability_orders.insert(request, outcome)
+        inputs.changed = true
+    }
+}
+
+/// Converts request results to outcomes. A failed request prints a warning.
+///
+/// Fails when every request failed, because then the API is unavailable.
+pub fn collect_orders(move results: Vec<(AbilityRequest, std.Result<Vec<deadlock.data.Json>, deadlock.data.Error>)>)
+    -> Vec<(AbilityRequest, AbilityOutcome)> needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    let count = results.len()
+    let failures: u64 = 0
+    let outcomes: Vec<(AbilityRequest, AbilityOutcome)> = []
+    for (request, result) in move results {
+        match move result {
+            .Ok(rows) => outcomes.push((request, .Succeeded(rows))),
+            .Err(problem) => {
+                failures += 1
+                let items = std.text.join([std.text.show(id) for id in request.item_ids], ", ")
+                std.sys.Stdio.eprintln("Warning: no ability order for hero ${request.hero_id} with items [$items]: ${problem.message}")
+                outcomes.push((request, .Failed))
+            }
+        }
+    }
+    if failures > 0 && failures == count { fail deadlock.data.Error.new("All $failures ability order requests failed") }
+    outcomes
+}

@@ -1,0 +1,184 @@
+namespace deadlock.guides
+
+/// The first panel of every build.
+pub const MAIN_CORE_PANEL: str = "MAIN CORE"
+
+/// The situational panel of one shop tier.
+pub fn tier_panel_name(tier: u8) -> str { "TIER $tier" }
+
+/// The game shows at most this many UTF-8 bytes of a category description or an item annotation.
+const MAXIMUM_TEXT_BYTES: u64 = 240
+/// Maximum size of the complete managed description, including its trailer.
+pub const MAXIMUM_DESCRIPTION_BYTES: u64 = 1024
+
+pub const MANAGED_MARKER: str = "[deadlock-build-sync:v2]"
+pub const LEGACY_MANAGED_MARKER: str = "[deadlock-build-sync:v1]"
+
+/// The lines at the end of a managed build description that identify the build to this tool.
+///
+/// Production renders them, and the Steam installer parses them to find the builds that it
+/// manages. One definition keeps the two sides equal.
+@derive(Eq)
+pub struct ManagedTrailer {
+    /// The build path `HERO_ID-VARIANT`, the stable identity of the build in Steam.
+    pub path_id: str
+    pub patch_title: str
+    pub snapshot_id: str
+}
+
+pub fn ManagedTrailer.render(trailer: ManagedTrailer) -> str {
+    "$MANAGED_MARKER\nBuild path: ${trailer.path_id}.\nPatch: ${trailer.patch_title}.\nSnapshot: ${trailer.snapshot_id}."
+}
+
+/// Returns the text between the prefix and a final period on the first line that has both.
+priv fn trailer_value(description: str, prefix: str) -> Option<str> {
+    for line in description.split("\n") {
+        let end = line.len()
+        while end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+        if end > prefix.len() && line.starts_with(prefix) && line.byte(end - 1) == '.' {
+            return .Some(line[prefix.len()..end - 1].clone())
+        }
+    }
+    .None
+}
+
+/// Parses the trailer of a description with the current marker.
+///
+/// A description with the legacy marker, or without a valid build path, gives `None`.
+pub fn ManagedTrailer.parse(description: str) -> Option<ManagedTrailer> {
+    if !description.contains(MANAGED_MARKER) { return .None }
+    let .Some(path_id) = trailer_value(description, "Build path: ") else { return .None }
+    if !is_build_path(path_id) { return .None }
+    .Some(ManagedTrailer {
+        path_id,
+        patch_title: trailer_value(description, "Patch: ") ?? "",
+        snapshot_id: trailer_value(description, "Snapshot: ") ?? "",
+    })
+}
+
+/// Returns true when the description has the current or the legacy marker.
+pub fn ManagedTrailer.is_marked(description: str) -> bool {
+    description.contains(MANAGED_MARKER) || description.contains(LEGACY_MANAGED_MARKER)
+}
+
+@derive(Eq)
+pub struct PresentationItem {
+    pub item_id: u64
+    pub name: str
+    pub annotation: str
+    pub required_flex_slots: Option<u32>
+    pub sell_priority: Option<u32>
+    pub imbue_target_ability_id: Option<u64>
+}
+
+@derive(Eq)
+pub struct PresentationCategory {
+    pub name: str
+    pub items: Vec<PresentationItem>
+    pub description: str
+    pub width: f32
+    pub height: f32
+    pub optional: bool
+}
+
+@derive(Eq)
+pub struct PresentationAbilities {
+    pub ability_ids: Vec<u64>
+    pub annotation: str
+}
+
+@derive(Eq)
+pub struct PresentationContent {
+    pub hero_id: u64
+    pub name: str
+    pub tag_ids: [u64; 3]
+    pub description: str
+    pub categories: Vec<PresentationCategory>
+    pub abilities: Option<PresentationAbilities>
+}
+
+/// Validated content of one Steam build.
+@derive(Eq)
+pub struct BuildPresentation {
+    priv content: PresentationContent
+}
+
+/// Content that violates the Steam presentation contract is an error.
+pub fn BuildPresentation.new(move content: PresentationContent) -> BuildPresentation fails { deadlock.data.Error } {
+    if content.hero_id == 0 || is_blank(content.name) || content.name.char_count() > MAX_BUILD_NAME_CHARACTERS {
+        fail deadlock.data.Error.new("Build requires a positive hero ID and a name with 1 to 50 characters")
+    }
+    let first = content.tag_ids[0]
+    let second = content.tag_ids[1]
+    let third = content.tag_ids[2]
+    if first == 0 || second == 0 || third == 0 || first == second || first == third || second == third {
+        fail deadlock.data.Error.new("Build requires three distinct positive tags")
+    }
+    if content.description.len() > MAXIMUM_DESCRIPTION_BYTES {
+        fail deadlock.data.Error.new("Build description exceeds 1024 UTF-8 bytes")
+    }
+    if ManagedTrailer.parse(content.description).is_none() {
+        fail deadlock.data.Error.new("Build description has no managed marker with a valid build path")
+    }
+    validate_panel_order(content.categories)?
+    for category in content.categories { validate_category(category)? }
+    if content.abilities is .Some(abilities) { validate_abilities(abilities)? }
+    BuildPresentation { content: move content }
+}
+
+pub fn BuildPresentation.content(presentation: BuildPresentation) -> view PresentationContent { presentation.content }
+
+/// The optional counter panels between MAIN CORE and the tiers, in their required order.
+const COUNTER_PANELS: [CounterTarget; 3] = [CounterTarget.Weapon, CounterTarget.Spirit, CounterTarget.Sustain]
+
+priv fn has_valid_panel_order(categories: Vec<PresentationCategory>) -> bool {
+    let count = categories.len()
+    if count < 5 || count > 5 + COUNTER_PANELS.len() || categories[0].name != MAIN_CORE_PANEL { return false }
+    let counters = count - 5
+    let next_panel: u64 = 0
+    for index in 1..=counters {
+        while next_panel < COUNTER_PANELS.len() && COUNTER_PANELS[next_panel].panel_name() != categories[index].name {
+            next_panel += 1
+        }
+        if next_panel == COUNTER_PANELS.len() { return false }
+        next_panel += 1
+    }
+    for tier in 1u8..=4 {
+        if categories[counters + tier.to_u64()].name != tier_panel_name(tier) { return false }
+    }
+    for index in 0..count {
+        if categories[index].optional != (index > 0) || index <= counters && categories[index].items.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_panel_order(categories: Vec<PresentationCategory>) fails { deadlock.data.Error } {
+    if !has_valid_panel_order(categories) {
+        fail deadlock.data.Error.new("Build requires MAIN CORE, optional VS WEAPON, VS SPIRIT, and VS SUSTAIN panels in this order, and four optional tiers")
+    }
+}
+
+priv fn validate_category(category: PresentationCategory) fails { deadlock.data.Error } {
+    if is_blank(category.name) || category.description.len() > MAXIMUM_TEXT_BYTES {
+        fail deadlock.data.Error.new("Category requires a name and a description of at most 240 UTF-8 bytes")
+    }
+    if !category.width.is_finite() || !category.height.is_finite() || category.width <= 0.0 || category.height <= 0.0 {
+        fail deadlock.data.Error.new("Category dimensions must be finite positive numbers")
+    }
+    for item in category.items {
+        if item.item_id == 0 || item.annotation.len() > MAXIMUM_TEXT_BYTES {
+            fail deadlock.data.Error.new("Item requires a positive ID and an annotation of at most 240 UTF-8 bytes")
+        }
+        if (item.required_flex_slots ?? 0) > 3 || item.imbue_target_ability_id is .Some(0) {
+            fail deadlock.data.Error.new("Item has an invalid flex slot count or imbue ability ID")
+        }
+    }
+}
+
+priv fn validate_abilities(abilities: PresentationAbilities) fails { deadlock.data.Error } {
+    if !is_complete_ability_order(abilities.ability_ids) {
+        fail deadlock.data.Error.new("Ability order must contain four purchases for each of four abilities")
+    }
+}

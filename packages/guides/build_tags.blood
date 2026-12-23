@@ -1,0 +1,214 @@
+namespace deadlock.guides
+
+/// One CORE item for tag selection: the item ID and its shop tier.
+@derive(Copy)
+priv struct TagItem {
+    item_id: u64
+    tier: u64
+}
+
+priv struct BuildTagSelection {
+    tag_ids: [u64; 3]
+    /// The name of the first fully upgraded ability.
+    ability_name: str
+}
+
+/// Sets the ability order, the key ability name, and the three build icons of a build.
+///
+/// The icons are the first maxed ability, the key item, and the dominant build function.
+/// Without a complete ability order, the icons use CORE items instead of the ability.
+/// Source assets that cannot identify the build icons are an error.
+pub fn assign_build_tags(
+    mut build: HeroBuild, rows: [deadlock.data.Json], assets: [deadlock.data.Json], catalog: BuildTagCatalog,
+) fails { deadlock.data.Error } {
+    if select_ability_path(rows)? is .Some(path) {
+        build.ability_ids = path.ability_ids.clone()
+        build.ability_matches = path.matches
+    }
+    // The key item takes the Tier 3 icon slot. Other items compete below it.
+    let core: Vec<TagItem> = []
+    for item in build.core {
+        let tier: u64 = if item.item_id == build.key_item_id { 3 } else if item.tier > 2 { 2 } else { item.tier }
+        core.push(TagItem { item_id: item.item_id, tier })
+    }
+    match (try select_build_tags(build.ability_ids, core, assets, catalog)) {
+        .Ok(selection) => {
+            build.tag_ids = selection.tag_ids
+            build.key_ability_name = .Some(selection.ability_name.clone())
+        }
+        .Err(_) => {
+            build.tag_ids = select_fallback_tags(build, assets, catalog)?
+            build.key_ability_name = first_maximum_name(rows, assets)
+        }
+    }
+}
+
+priv fn first_maximum_name(rows: [deadlock.data.Json], assets: [deadlock.data.Json]) -> Option<str> {
+    let .Some(id) = select_first_maximum(rows) else { return .None }
+    let .Some(asset) = find_asset(assets, id) else { return .None }
+    (try select_asset_name(asset)).ok()
+}
+
+/// The key item and the two most expensive other CORE items, for a build without an ability order.
+priv fn select_fallback_tags(
+    build: HeroBuild, assets: [deadlock.data.Json], catalog: BuildTagCatalog,
+) -> [u64; 3] fails { deadlock.data.Error } {
+    let others: Vec<(u64, u64)> = []
+    for item in build.core {
+        if item.item_id != build.key_item_id { others.push((item.cost, item.item_id)) }
+    }
+    others.sort_by { first, second =>
+        if first.0 == second.0 { first.1.cmp(second.1) } else { second.0.cmp(first.0) }
+    }
+    if others.len() >= 2 { return [build.key_item_id, others[0].1, others[1].1] }
+    let .Some(key) = find_asset(assets, build.key_item_id) else {
+        fail deadlock.data.Error.new("The key item is missing from the pinned assets")
+    }
+    let function = catalog.require(FUNCTION_CLASSES[classify_function(key)])?
+    if others.len() == 1 { return [build.key_item_id, others[0].1, function] }
+    let slot = deadlock.data.text(key, "item_slot_type")?
+    [build.key_item_id, function, catalog.require("citadel_build_tag_$slot")?]
+}
+
+/// The order in which the tiers compete for the icon slot.
+priv fn icon_priority(tier: u64) -> Option<u64> {
+    match tier {
+        3 => .Some(0),
+        4 => .Some(1),
+        2 => .Some(2),
+        1 => .Some(3),
+        _ => .None,
+    }
+}
+
+priv fn select_icon(core: Vec<TagItem>) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for item in core {
+        let .Some(priority) = icon_priority(item.tier) else { continue }
+        let replaces = if best is .Some(previous) {
+            priority < previous.0 || priority == previous.0 && item.item_id < previous.1
+        } else {
+            true
+        }
+        if replaces { best = .Some((priority, item.item_id)) }
+    }
+    if best is .Some(selected) { .Some(selected.1) } else { .None }
+}
+
+/// An ability order, core icon, or pinned tag catalog with an invalid identity is an error.
+priv fn select_build_tags(
+    ability_path: Vec<u64>, core: Vec<TagItem>, assets: [deadlock.data.Json], catalog: BuildTagCatalog,
+) -> BuildTagSelection fails { deadlock.data.Error } {
+    let missing = core.is_empty()
+    for item in core {
+        if find_last_asset(assets, item.item_id).is_none() { missing = true }
+    }
+    if missing { fail deadlock.data.Error.new("Core items are missing from pinned assets") }
+    let ability_id = first_fully_upgraded_ability(ability_path)?
+    let .Some(ability) = find_last_asset(assets, ability_id) else {
+        fail deadlock.data.Error.new("First completed ability is missing from pinned assets")
+    }
+    let .Some(icon) = select_icon(core) else {
+        fail deadlock.data.Error.new("Core has no supported item tier for its icon")
+    }
+    let ability_name = select_asset_name(ability)?
+    if find_last_asset(assets, icon) is .Some(asset) { let _ = select_asset_name(asset)? }
+    let function = catalog.require(classify_core(core, assets)?)?
+    if ability_id == icon || ability_id == function || icon == function {
+        fail deadlock.data.Error.new("Selected build icons are not distinct")
+    }
+    BuildTagSelection { tag_ids: [ability_id, icon, function], ability_name }
+}
+
+/// Returns the asset name, after a check that the asset has a class and a name.
+priv fn select_asset_name(asset: deadlock.data.Json) -> str fails { deadlock.data.Error } {
+    let class_name = deadlock.data.trim_text(deadlock.data.text(asset, "class_name")?)
+    let name = deadlock.data.trim_text(deadlock.data.text(asset, "name")?)
+    if class_name.is_empty() || name.is_empty() {
+        fail deadlock.data.Error.new("Selected icon has no asset identity")
+    }
+    name
+}
+
+/// Returns the function of an asset as its position in `FUNCTION_CLASSES`. The first rule wins.
+priv fn classify_function(asset: deadlock.data.Json) -> u64 {
+    let text = std.text.lower("${member_description(asset, "name")} ${member_description(asset, "description")}")
+    if contains_effect(text, ["healing reduction", "heal amp receive penalty", "anti-heal"]) { return 7 }
+    if contains_effect(text, ["headshot", "head shot"]) { return 6 }
+    if contains_effect(text, ["melee attack", "melee damage", "heavy melee", "light melee", "heavy punch"]) { return 5 }
+    if contains_effect(text, [
+        "stun", "stuns", "stunned", "immobilize", "immobilizes", "immobilized", "silence", "silences", "disarm",
+        "disarms", "knockdown", "slow", "slows", "slowing",
+    ]) { return 3 }
+    if contains_effect(text, [
+        "move speed", "movement speed", "dash", "dashes", "teleport", "teleports", "leap", "leaps", "sprint",
+    ]) { return 4 }
+    if contains_effect(text, ["healing", "heal", "heals", "lifesteal", "life steal", "regen"]) { return 2 }
+    if contains_effect(text, ["ally", "allies", "shield", "barrier", "cooldown", "active"]) { return 1 }
+    0
+}
+
+priv fn contains_effect(text: str, terms: Vec<str>) -> bool {
+    for term in terms {
+        if contains_effect_phrase(text, term) { return true }
+    }
+    false
+}
+
+/// Returns true when the text has the phrase without a letter or a digit next to it.
+priv fn contains_effect_phrase(text: str, phrase: str) -> bool {
+    let from: u64 = 0
+    while (try text.find_from(phrase, from)).ok() is .Some(start) {
+        let end = start + phrase.len()
+        let starts_word = start == 0 || !is_word_character(text, std.text.char_start_before(text, start))
+        if starts_word && (end == text.len() || !is_word_character(text, end)) { return true }
+        from = end
+    }
+    false
+}
+
+priv fn is_word_character(text: str, at: u64) -> bool {
+    std.text.is_alphanumeric(std.text.Char(std.text.scalar_at(text, at)))
+}
+
+/// Returns the function tag class with the largest CORE item cost. The first class wins a tie.
+priv fn classify_core(core: Vec<TagItem>, assets: [deadlock.data.Json]) -> str fails { deadlock.data.Error } {
+    let functions: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for item in core {
+        let .Some(asset) = find_last_asset(assets, item.item_id) else { continue }
+        let cost: u64 = 0
+        if optional(asset, "cost") is .Some(value) {
+            let .Some(number) = value.as_u64() else {
+                fail deadlock.data.Error.new("Item cost must be a nonnegative integer")
+            }
+            cost = number
+        }
+        let function = classify_function(asset)
+        if cost > std.u64.MAX - functions[function] {
+            fail deadlock.data.Error.new("Build tag cost exceeds 64 bits")
+        }
+        functions[function] += cost
+    }
+    let best: u64 = 0
+    for index in 1..functions.len() {
+        if functions[index] > functions[best] { best = index }
+    }
+    FUNCTION_CLASSES[best].clone()
+}
+
+priv fn member_description(asset: deadlock.data.Json, name: str) -> str {
+    if asset.get(name) is .Some(value) { extract_description_text(value) } else { "" }
+}
+
+priv fn extract_description_text(value: deadlock.data.Json) -> str {
+    match value {
+        .Null => "",
+        .Object(members) => std.text.join([extract_description_text(member.value) for member in members], " "),
+        .List(items) => std.text.join([extract_description_text(item) for item in items], " "),
+        .Text(_) => clean_mechanical_text(value),
+        .Bool(flag) => if flag { "True" } else { "False" },
+        .Unsigned(number) => "$number",
+        .Signed(number) => "$number",
+        .Float(number) => number_text(number),
+    }
+}

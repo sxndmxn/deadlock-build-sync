@@ -1,0 +1,188 @@
+/// Tests of defensive and anti-heal item groups against the enemy team.
+namespace deadlock.research
+
+/// The interaction of two defensive item groups with the enemy spirit share at one phase.
+///
+/// Each coefficient is the change in log-odds for each owned item of the group when
+/// the enemy spirit share is one standard deviation (about 0.06) above its mean.
+@derive(Copy)
+pub struct CounterResult {
+    pub phase_s: u64
+    pub spirit_defense: deadlock.analysis.CoefficientEstimate
+    pub weapon_defense: deadlock.analysis.CoefficientEstimate
+    pub observations: u64
+}
+
+/// Returns the items with the names. The test compares an item with one name.
+///
+/// Fails when an item is unknown.
+priv fn find_items(catalog: deadlock.analysis.ItemCatalog, names: [str], label: str, has_name: (deadlock.analysis.ItemAsset, str) -> bool) -> deadlock.analysis.ItemSet
+    fails { deadlock.data.Error } {
+    let found = deadlock.analysis.ItemSet {}
+    for name in names {
+        let id = for item in catalog.items {
+            if has_name(item, name) { break item.item_id }
+        } else {
+            fail deadlock.data.Error.new("Unknown $label: $name")
+        }
+        found.insert(id)
+    }
+    found
+}
+
+priv fn find_item_classes(catalog: deadlock.analysis.ItemCatalog, names: [str]) -> deadlock.analysis.ItemSet fails { deadlock.data.Error } {
+    find_items(catalog, names, "item class name", { item, name => item.class_name == name })?
+}
+
+/// Tests whether defensive items win more against the matching enemy damage type.
+///
+/// The global model of each phase uses all matches. It adds a main term for the enemy
+/// spirit share and one interaction term for each item group.
+///
+/// Fails when an item name is unknown, or when the run or a model fails.
+pub fn estimate_counter_interactions(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, spirit_defense: [str], weapon_defense: [str]) -> Vec<CounterResult>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let groups: Vec<deadlock.analysis.ItemSet> = []
+    groups.push(find_items(inputs.catalog, spirit_defense, "item name", { item, name => item.item_name == name })?)
+    groups.push(find_items(inputs.catalog, weapon_defense, "item name", { item, name => item.item_name == name })?)
+    let spirit_mean = deadlock.analysis.mean_enemy_spirit_share(states, deadlock.analysis.all_states(states))
+    let results: Vec<CounterResult> = []
+    for phase_s in deadlock.analysis.PHASES {
+        let selected = deadlock.analysis.select_states(states) { state => state.landmark_s == phase_s }
+        let conditions: Vec<Vec<f64>> = [deadlock.analysis.spirit_conditions(states, selected, spirit_mean)]
+        let interactions = deadlock.analysis.fit_group_interactions(states, selected, inputs.catalog, groups, conditions, false)?
+        results.push(CounterResult { phase_s, spirit_defense: interactions[0], weapon_defense: interactions[1], observations: selected.len() })
+    }
+    results
+}
+
+/// The counter evidence of one time window of a run.
+pub struct WindowEvidence {
+    pub window: u64
+    pub matches: u64
+    pub evidence: Vec<deadlock.guides.CounterEvidence>
+}
+
+/// Measures the counter groups in windows with equal match counts, ordered by match identifier.
+///
+/// Match identifiers increase with time, so each window covers a part of the run period.
+///
+/// Fails when the window count is zero, or when the run or a model fails.
+pub fn measure_counter_windows(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, windows: u64, hero_terms: bool) -> Vec<WindowEvidence>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    if windows == 0 { fail deadlock.data.Error.new("The window count must be positive") }
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let groups = deadlock.analysis.CounterGroups.from_catalog(inputs.catalog)
+    let matches = list_matches(states, deadlock.analysis.all_states(states)).ids
+    let size = matches.len() / windows
+    if matches.len() % windows != 0 { size += 1 }
+    let results: Vec<WindowEvidence> = []
+    let start: u64 = 0
+    while start < matches.len() {
+        let end = start + std.num.min(size, matches.len() - start)
+        let chunk = deadlock.analysis.ItemSet { ids: matches.slice(start, end) }
+        let selected = deadlock.analysis.select_states(states) { state => chunk.contains(state.match_id) }
+        let window = results.len()
+        std.sys.Stdio.eprintln("Measuring window $window with ${chunk.len()} matches")
+        results.push(WindowEvidence {
+            window,
+            matches: chunk.len(),
+            evidence: deadlock.analysis.measure_counter_groups(inputs.states, selected, inputs.catalog, groups, hero_terms)?,
+        })
+        start = end
+    }
+    results
+}
+
+/// The interactions of item groups with one enemy item condition at one phase.
+pub struct ConditionResult {
+    pub phase_s: u64
+    pub interactions: Vec<deadlock.analysis.CoefficientEstimate>
+    pub observations: u64
+}
+
+/// Tests whether item groups win more when the enemy team owns more of a set of items.
+///
+/// The condition of a state is the share of enemy item cost in the condition items at the
+/// landmark, standardized within the phase. Items are given by class name.
+///
+/// Fails when a class name is unknown, or when the run or a model fails.
+pub fn estimate_enemy_item_counters(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, condition_items: [str], groups: [Vec<str>], hero_terms: bool) -> Vec<ConditionResult>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let condition_set = find_item_classes(inputs.catalog, condition_items)?
+    let item_groups: Vec<deadlock.analysis.ItemSet> = []
+    for names in groups { item_groups.push(find_item_classes(inputs.catalog, names)?) }
+    let spirit_mean = deadlock.analysis.mean_enemy_spirit_share(states, deadlock.analysis.all_states(states))
+    let results: Vec<ConditionResult> = []
+    for phase_s in deadlock.analysis.PHASES {
+        let selected = deadlock.analysis.select_states(states) { state => state.landmark_s == phase_s }
+        let conditions: Vec<Vec<f64>> = [
+            deadlock.analysis.enemy_item_conditions(inputs.states, selected, inputs.catalog, condition_set),
+            deadlock.analysis.spirit_conditions(states, selected, spirit_mean),
+        ]
+        let interactions = deadlock.analysis.fit_group_interactions(states, selected, inputs.catalog, item_groups, conditions, hero_terms)?
+        interactions.truncate(item_groups.len())
+        results.push(ConditionResult { phase_s, interactions: move interactions, observations: selected.len() })
+    }
+    results
+}
+
+/// The z values of one placebo repetition of the counter test.
+pub struct PlaceboResult {
+    pub seed: u64
+    pub phase_s: u64
+    pub z_values: Vec<f64>
+}
+
+/// Repeats the counter test after the team conditions are moved to other teams at random.
+///
+/// The move removes any real relation between the conditions and the players. Thus, the z values
+/// should follow a standard normal distribution when the standard errors are correct.
+/// The z values hold the spirit block for each group, then the sustain block for each group.
+///
+/// Fails when the run, the analysis database, or a model fails.
+pub fn measure_counter_placebo(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, seeds: [u64]) -> Vec<PlaceboResult>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
+    let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
+    let groups = deadlock.analysis.CounterGroups.from_catalog(inputs.catalog)
+    let spirit_mean = deadlock.analysis.mean_enemy_spirit_share(states, deadlock.analysis.all_states(states))
+    let results: Vec<PlaceboResult> = []
+    for phase_s in deadlock.analysis.LATE_PHASES {
+        let selected = deadlock.analysis.select_states(states) { state => state.landmark_s == phase_s }
+        let spirit = deadlock.analysis.spirit_conditions(states, selected, spirit_mean)
+        let sustain = deadlock.analysis.enemy_item_conditions(inputs.states, selected, inputs.catalog, groups.sustain_items)
+        let teams: std.BTreeMap<(u64, i64), (f64, f64)> = std.BTreeMap.new()
+        for index in 0..selected.len() {
+            let state: deadlock.analysis.LandmarkState = states[selected[index]]
+            teams.insert((state.match_id, state.team_id), (spirit[index], sustain[index]))
+        }
+        let entries = teams.entries_cloned()
+        for seed in seeds {
+            let keys: Vec<u64> = []
+            for ((match_id, team_id), _) in entries { keys.push(team_key(seed, match_id, team_id)) }
+            let order = order_keys(keys)
+            let moved: std.BTreeMap<(u64, i64), (f64, f64)> = std.BTreeMap.new()
+            for target in 0..entries.len() { moved.insert(entries[target].0, entries[order[target]].1) }
+            let placebo_spirit: Vec<f64> = []
+            let placebo_sustain: Vec<f64> = []
+            for position in selected {
+                let values = moved.get_cloned((states[position].match_id, states[position].team_id)) ?? (0.0, 0.0)
+                placebo_spirit.push(values.0)
+                placebo_sustain.push(values.1)
+            }
+            let conditions: Vec<Vec<f64>> = [move placebo_spirit, move placebo_sustain]
+            let z_values: Vec<f64> = []
+            for interaction in deadlock.analysis.fit_group_interactions(states, selected, inputs.catalog, groups.items, conditions, false)? {
+                z_values.push(interaction.coefficient / interaction.standard_error)
+            }
+            results.push(PlaceboResult { seed, phase_s, z_values: move z_values })
+        }
+    }
+    results
+}

@@ -1,0 +1,34 @@
+namespace deadlock.guides
+
+test "a presentation equals the reference build" {
+    let catalog = sample_catalog()?
+    let main = build_hero_presentation(catalog.heroes[0], catalog, "snap", "My  Persona")?
+    let content = main.content()
+    assert content.name == "My Persona | Ability + Item 10"
+    assert content.description == MAIN_DESCRIPTION
+    assert [category.name.clone() for category in content.categories] == ["MAIN CORE", "VS WEAPON", "TIER 1", "TIER 2", "TIER 3", "TIER 4"]
+    assert content.categories[0].width == 175.5 && content.categories[0].height == 162.75
+    assert content.categories[1].width == 100.0 && content.categories[1].description == "From midgame"
+    assert content.categories[2].width == 256.0 && content.categories[2].height == 56.0
+    let item = content.categories[0].items[1].clone()
+    assert item.annotation == "TARGET NET WORTH: 10400\nITEM WIN RATE: 55.0% (330/600)\nPICK RATE: 60.0% (600/1000)\nSOUL WINDOW: 8k-12k"
+    assert item.imbue_target_ability_id == .Some(101)
+    let .Some(abilities) = content.abilities else { fail deadlock.data.Error.new("The abilities are absent") }
+    assert abilities.annotation == "Order at this rank. Full matches: 123."
+    let variant = build_hero_presentation(catalog.heroes[1], catalog, "snap", "My  Persona")?
+    assert variant.content().description == VARIANT_DESCRIPTION
+}
+
+test "a description that is too long fails" {
+    let catalog = sample_catalog()?
+    catalog.patch.title = std.text.repeat("p", 800)
+    let result = try build_hero_presentation(catalog.heroes[0], catalog, "snap", "Name")
+    assert result.err() == .Some(deadlock.data.Error.new("Build guidance and trailer exceed 1024 UTF-8 bytes"))
+}
+
+test "categories use the fewest rows and columns" {
+    assert compact_category_size(1) == (100.0f32, 162.75f32)
+    assert compact_category_size(6) == (502.5f32, 162.75f32)
+    assert compact_category_size(7) == (339.0f32, 282.75f32)
+    assert compact_category_size(13) == (420.75f32, 402.75f32)
+}

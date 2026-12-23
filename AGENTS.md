@@ -68,7 +68,7 @@ It makes private builds for every active hero from public ranked match data.
 Distinct build variants for the same hero are permitted. Reject duplicate hero and variant identities.
 The player buys MAIN CORE items from left to right. VS WEAPON, VS SPIRIT, and VS SUSTAIN hold tested counter items. TIER 1 to TIER 4 hold situational items.
 Each build states a short idea of what to play around and the confidence of its evidence.
-Each additional build is tested against the main build. A build that tests worse is removed, and the BEST build of each hero with several builds has a `BEST` title.
+Each additional build is tested against the main build. A build that tests worse is removed, and a star `★` marks the title of the recommended build of each hero.
 It installs the builds under Steam's **My Builds**.
 [docs/build-method.md](docs/build-method.md) describes the build method.
 The main command is:
@@ -100,26 +100,27 @@ It must not damage or discard user-owned Steam data.
 
 ## Architecture boundaries
 
-- Follow the crate ownership rules below and the import boundaries in [arch-lint.toml](arch-lint.toml).
+- Follow the package ownership rules below and the dependencies and capabilities in each `package.blood`.
   Review ownership and dependency direction before changing a boundary.
-- `deadlock-data` owns shared validation, fingerprints, ranks, traces, and artifact writes.
-- `deadlock-input` owns synchronous API access.
-- `deadlock-guides` owns the hero build artifact, descriptions, ability order selection, build tags, and the Steam presentation.
-- `deadlock-analysis` owns DuckDB extraction, item effect estimation, build assembly, and held-out evaluation.
+- `deadlock.data` owns shared validation, fingerprints, ranks, traces, and artifact writes.
+- `deadlock.input` owns synchronous API access.
+- `deadlock.guides` owns the hero build artifact, descriptions, ability order selection, build tags, and the Steam presentation.
+- `deadlock.analysis` owns DuckDB extraction, item effect estimation, build assembly, and held-out evaluation.
   It cannot import Steam storage.
-- `deadlock-steam` owns KV3, protobuf, cache installation, and recovery.
-  Errors in this crate can damage user data.
-- `deadlock-build-sync` controls workflows through the library interfaces.
+- `deadlock.steam` owns KV3, protobuf, cache installation, and recovery.
+  Errors in this package can damage user data.
+- `deadlock.cli` controls workflows through the library interfaces.
   Keep `sync` simple to use without arguments.
-- Reject cyclic crate and module dependencies.
-- Cargo manifests define crate dependencies. Arch-lint checks guide imports and module declarations.
-  Keep Arch-lint warnings at zero.
+- `deadlock.duckdb` and `deadlock.curl` own the C interfaces. Other packages contain no C code.
+- Reject cyclic package dependencies.
+- The manifests define package dependencies and capabilities. The compiler checks both.
+  Guide code cannot use the network or start processes.
 - Use a dependency only when its scope, maintenance, and implementation benefit justify its cost.
   Do not add a VDF package for the local account-name lookup.
 
 ## Verification and release requirements
 
-- Use the documented Cargo workflow and pinned Rust toolchain.
+- Use the documented Blood workflow and the toolchain that `workspace.blood` pins.
   SQLFluff runs separately through `uvx`.
   This repository has no Node package workflow.
 - Use explicit columns in every SELECT projection, including CTEs and subqueries.
@@ -127,15 +128,15 @@ It must not damage or discard user-owned Steam data.
   Use native `COPY table TO` statements for whole-table exports.
   `COUNT(*)` and arithmetic multiplication remain permitted.
   Enforce the projection ban through the documented SQLFluff parse check.
-- Use synchronous code. Do not add async functions, async blocks, await expressions, or asynchronous runtimes.
-- Forbid unsafe repository code and treat warnings as errors.
-  Keep Clippy `all`, `pedantic`, and `nursery` findings at zero.
-  Keep cognitive complexity at or below 21.
+- Use bounded worker tasks only for independent work. Do not add an event loop.
+- Keep pointers and FFI declarations in the packages that own C interfaces.
+  Treat linter warnings as errors.
+- Change the files in `packages/analysis/sql`, then run `bash scripts/generate_sql_resources.sh`.
 - Identify the checks you ran in pull request verification notes.
   State which checks passed, failed, or did not run.
   Fixture validation does not certify live builds.
-- Run Cargo tests with the existing reference fixtures. Use temporary files for all Steam writes during verification.
-- Run formatting, strict Clippy, Arch-lint, Cargo tests, SQLFluff, documentation, dependency, and default-build checks before delivery.
+- Run the Blood tests with the existing reference fixtures. Use temporary files for all Steam writes during verification.
+- Run `blood check`, `blood lint`, `blood test`, SQLFluff, and the build before delivery.
   Run `bash scripts/check_repository.sh` with the tools documented in [CONTRIBUTING.md](CONTRIBUTING.md).
   CI runs the same script with `--release`.
 - For packaging changes, inspect the release archive outside the source checkout.

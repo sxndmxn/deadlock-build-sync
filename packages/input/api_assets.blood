@@ -1,0 +1,48 @@
+namespace deadlock.input
+
+priv fn request_build_tags(
+    mut session: ApiSession,
+) -> Vec<deadlock.data.Json> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let parameters = session.asset_parameters()?
+    object_rows(session.get("/v1/assets/build-tags", parameters)?, "Build tag assets")?
+}
+
+/// Returns the heroes that a player can select in a normal match.
+///
+/// A malformed record, a duplicate ID, or an empty selection is an error.
+pub fn select_active_heroes(document: deadlock.data.Json) -> std.BTreeMap<u64, deadlock.data.Json> fails { deadlock.data.Error } {
+    let heroes: std.BTreeMap<u64, deadlock.data.Json> = std.BTreeMap.new()
+    let ids: std.BTreeSet<u64> = std.BTreeSet.new()
+    for row in deadlock.data.array(document)? {
+        let id = deadlock.data.integer(row, "id")?
+        if id == 0 || !ids.insert(id) { fail deadlock.data.Error.new("Hero IDs must be positive and unique") }
+        if !has_valid_selection_fields(row) { fail deadlock.data.Error.new("Invalid selection fields for hero $id") }
+        if is_active_hero(row) { heroes.insert(id, row.clone()) }
+    }
+    if heroes.is_empty() { fail deadlock.data.Error.new("Active hero list is empty") }
+    heroes
+}
+
+priv fn has_valid_selection_fields(row: deadlock.data.Json) -> bool {
+    if read_flag(row, "player_selectable").is_none() { return false }
+    for name in ["disabled", "in_development"] {
+        if row.get(name).is_some() && read_flag(row, name).is_none() { return false }
+    }
+    let .Some(value) = row.get("game_mode") else { return true }
+    if value.as_text() is .Some(mode) { !deadlock.data.trim_text(mode).is_empty() } else { false }
+}
+
+priv fn read_flag(row: deadlock.data.Json, name: str) -> Option<bool> {
+    if row.get(name) is .Some(value) { value.as_bool() } else { .None }
+}
+
+/// Tests the selection fields of a validated hero.
+pub fn is_active_hero(row: deadlock.data.Json) -> bool {
+    let has_id = if row.get("id") is .Some(id) { id.as_u64().is_some() } else { false }
+    let is_normal = true
+    if row.get("game_mode") is .Some(value) && value.as_text() is .Some(mode) {
+        is_normal = std.text.ascii_lower_str(mode.to_owned()) == "normal"
+    }
+    has_id && is_normal && read_flag(row, "player_selectable") == .Some(true)
+        && read_flag(row, "disabled") != .Some(true) && read_flag(row, "in_development") != .Some(true)
+}

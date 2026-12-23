@@ -1,0 +1,447 @@
+namespace deadlock.guides
+
+pub const HERO_BUILD_SCHEMA_VERSION: u64 = 14
+/// The start of the variant identifier of a build from a public build. The public identifier follows it.
+pub const COMMUNITY_VARIANT_PREFIX: str = "community-"
+pub const HERO_BUILD_METHOD: str = "purchase-windows-v3"
+/// The largest number of items in one counter panel.
+pub const MAXIMUM_COUNTER_ITEMS: u64 = 4
+/// A counter phase with a z value below this limit contradicts the counter effect.
+pub const COUNTER_CONTRADICTION_Z: f64 = -2.0
+/// An additional build with a contrast z value at or below this limit tests worse than the main
+/// build, and production removes it. See E41 in `docs/research-log.md`.
+pub const CONTRAST_REMOVAL_Z: f64 = -2.0
+/// An additional build with a contrast z value at or above this limit tests better than the
+/// main build.
+pub const CONTRAST_BETTER_Z: f64 = 2.0
+
+/// All hero builds from one source snapshot.
+@derive(Eq)
+pub struct HeroBuildCatalog {
+    pub schema_version: u64
+    pub method: str
+    /// The selection rules of this catalog. Schema 10 always records them. Older catalogs
+    /// recorded only rules that differed from their defaults. See `HeroBuildCatalog.selection_rules`.
+    pub rules: Option<BuildRules> = .None
+    pub client_version: u64
+    pub patch: deadlock.data.Patch
+    pub cohort: BuildCohort
+    /// Run evidence for each counter item group that passed its test.
+    pub counter_evidence: Vec<CounterEvidence> = []
+    pub heroes: Vec<HeroBuild>
+}
+
+/// The selection rules that production can change from the command line.
+///
+/// The defaults are the tested rules of `docs/build-method.md`. A change of a default needs a
+/// research-log entry on a second patch. E40 changed the distinct item count from 2 to 1 on one
+/// patch, at the owner's request for more build varieties. The next patch must repeat E40.
+@derive(Copy, Eq)
+pub struct BuildRules {
+    /// The expensive CORE items that an additional build and each installed build must each
+    /// have without the other.
+    pub variant_distinct_items: u64 = 1
+    /// The smallest share of the combined unique expensive item cost that must differ between
+    /// an additional build and each installed build.
+    pub variant_separation: f64 = 0.30
+}
+
+/// The default rules before catalog schema 10. An older catalog without rules used them.
+pub fn BuildRules.legacy() -> BuildRules { BuildRules { variant_distinct_items: 2, variant_separation: 0.30 } }
+
+/// A rule outside its range is an error.
+pub fn BuildRules.validate(rules: BuildRules) fails { deadlock.data.Error } {
+    if rules.variant_distinct_items == 0 {
+        fail deadlock.data.Error.new("Additional builds need at least one distinct item")
+    }
+    if !is_share(rules.variant_separation) {
+        fail deadlock.data.Error.new("The variant separation must be a share from 0 to 1")
+    }
+}
+
+/// Returns true for a value from 0 to 1. NaN is not a share.
+priv fn is_share(value: f64) -> bool { value >= 0.0 && value <= 1.0 }
+
+/// The enemy team property that a counter panel answers.
+@derive(Copy, Eq, Ord)
+pub enum CounterTarget {
+    /// The enemy team deals mostly weapon damage.
+    Weapon
+    /// The enemy team deals mostly spirit damage.
+    Spirit
+    /// The enemy team owns many healing and lifesteal items.
+    Sustain
+}
+
+pub fn CounterTarget.panel_name(target: CounterTarget) -> str {
+    match target {
+        .Weapon => "VS WEAPON",
+        .Spirit => "VS SPIRIT",
+        .Sustain => "VS SUSTAIN",
+    }
+}
+
+pub fn CounterTarget.label(target: CounterTarget) -> str {
+    match target {
+        .Weapon => "weapon",
+        .Spirit => "spirit",
+        .Sustain => "sustain",
+    }
+}
+
+/// Describes the match condition in which the panel applies.
+pub fn CounterTarget.condition(target: CounterTarget) -> str {
+    match target {
+        .Weapon => "most enemy damage is weapon damage",
+        .Spirit => "most enemy damage is spirit damage",
+        .Sustain => "the enemy team buys healing and lifesteal items",
+    }
+}
+
+/// Run evidence that the items of one group win more against one enemy team property.
+@derive(Eq)
+pub struct CounterEvidence {
+    pub target: CounterTarget
+    pub phases: Vec<CounterPhase>
+}
+
+/// The counter test of one item group at one phase landmark.
+///
+/// The coefficient is the change in log-odds for each owned group item when the enemy
+/// condition of this target is one standard deviation above its mean.
+@derive(Copy, Eq)
+pub struct CounterPhase {
+    pub phase_s: u64
+    pub coefficient: f64
+    pub standard_error: f64
+    pub observations: u64
+}
+
+/// Counter items that this hero buys against one enemy team property.
+@derive(Eq)
+pub struct CounterPanel {
+    pub target: CounterTarget
+    pub items: Vec<BuildItem>
+}
+
+/// Returns the coefficient divided by its standard error.
+pub fn CounterPhase.z(phase: CounterPhase) -> f64 { phase.coefficient / phase.standard_error }
+
+/// Returns true unless a phase contradicts the counter effect with a z value below −2.
+///
+/// Four patches confirmed the effect. Thus, a short run with weak evidence keeps the panel,
+/// and only clear contrary evidence removes it. See E7 in `docs/research-log.md`.
+pub fn CounterEvidence.is_supported(evidence: CounterEvidence) -> bool {
+    for phase in evidence.phases {
+        if !(phase.z() >= COUNTER_CONTRADICTION_Z) { return false }
+    }
+    true
+}
+
+/// Invalid values or a phase that contradicts the counter effect are an error.
+pub fn CounterEvidence.validate(evidence: CounterEvidence) fails { deadlock.data.Error } {
+    let valid = !evidence.phases.is_empty() && evidence.is_supported()
+    for phase in evidence.phases {
+        if !phase.coefficient.is_finite() || !phase.standard_error.is_finite() || phase.standard_error <= 0.0
+            || phase.observations == 0 {
+            valid = false
+        }
+    }
+    if !valid { fail deadlock.data.Error.new("Counter evidence requires valid phases without a contradiction") }
+}
+
+/// The matches that the builds use.
+@derive(Eq)
+pub struct BuildCohort {
+    pub minimum_badge: u64
+    pub maximum_badge: u64
+    /// The first match start time, as an RFC 3339 timestamp in UTC.
+    pub since: str
+    /// The last match end time, as an RFC 3339 timestamp in UTC.
+    pub as_of: str
+    pub player_matches: u64
+}
+
+/// Returns the UTC dates of the first and last match, as `YYYY-MM-DD`.
+pub fn BuildCohort.dates(cohort: BuildCohort) -> (str, str) fails { deadlock.data.Error } {
+    (deadlock.data.date_text(cohort.since)?, deadlock.data.date_text(cohort.as_of)?)
+}
+
+/// One hero build: the CORE purchase order and situational items for each tier.
+@derive(Eq)
+pub struct HeroBuild {
+    pub generic: bool = false
+    pub hero_id: u64
+    pub hero_name: str
+    /// A stable variant identity. Older builds use the main variant.
+    pub variant_id: Option<str> = .None
+    pub title: str
+    pub tag_ids: [u64; 3]
+    pub key_ability_name: Option<str>
+    pub ability_focus: Option<AbilityFocus>
+    pub core: Vec<BuildItem>
+    pub situational: Vec<BuildItem>
+    pub key_item_id: u64
+    pub power_spike_net_worth: u64
+    pub ability_ids: Vec<u64>
+    pub ability_matches: u64
+    pub evaluation: BuildEvaluation
+    pub observations: u64
+    pub counters: Vec<CounterPanel> = []
+    /// The held-out test of an additional build against the main build of its hero.
+    /// A main build has none. An additional build has none when its test has too few states.
+    pub main_contrast: Option<BuildContrast> = .None
+}
+
+/// The held-out contrast of an additional build with the main build of its hero.
+///
+/// The coefficient is the log-odds change when the player owns the items that only the additional
+/// build has, instead of the items that only the main build has, in similar game states.
+@derive(Copy, Eq)
+pub struct BuildContrast {
+    pub coefficient: f64
+    pub standard_error: f64
+    pub observations: u64
+    /// Catalogs before schema 13 did not record the match counts.
+    pub support: Option<ContrastSupport> = .None
+}
+
+/// Each match can support only one side of a comparison.
+@derive(Copy, Eq)
+pub struct ContrastSupport {
+    pub main_matches: u64
+    pub variant_matches: u64
+}
+
+pub fn ContrastSupport.is_sufficient(support: ContrastSupport, observations: u64) -> bool {
+    has_required_counts(support, observations, observations)
+}
+
+priv fn has_required_counts(support: ContrastSupport, observations: u64, hero_matches: u64) -> bool {
+    let limit = if observations < hero_matches { observations } else { hero_matches }
+    observations >= 200 && support.main_matches >= 20 && support.variant_matches >= 20
+        && support.main_matches <= limit && support.variant_matches <= limit - support.main_matches
+}
+
+/// Returns the coefficient divided by its standard error.
+pub fn BuildContrast.z(contrast: BuildContrast) -> f64 { contrast.coefficient / contrast.standard_error }
+
+/// Returns true when the additional build tests better than the main build.
+pub fn BuildContrast.is_better(contrast: BuildContrast) -> bool {
+    has_support(contrast) && contrast.z() >= CONTRAST_BETTER_Z
+}
+
+/// Returns true when the additional build tests worse than the main build.
+pub fn BuildContrast.is_worse(contrast: BuildContrast) -> bool {
+    has_support(contrast) && contrast.z() <= CONTRAST_REMOVAL_Z
+}
+
+priv fn has_support(contrast: BuildContrast) -> bool {
+    if contrast.support is .Some(support) { support.is_sufficient(contrast.observations) } else { false }
+}
+
+/// Returns the change in percentage points from a 50% baseline.
+/// This equals 100 times the difference between the logistic probability and 0.5.
+pub fn log_odds_to_win_points(log_odds: f64) -> f64 { 50.0 * std.f64.tanh(log_odds / 2.0) }
+
+/// One item with the values that place it in the build.
+@derive(Eq)
+pub struct BuildItem {
+    pub item_id: u64
+    pub name: str
+    pub tier: u64
+    pub cost: u64
+    pub phase_s: u64
+    /// Phase ownership in the assembly cohort. This value controls item selection.
+    pub adoption: f64
+    /// Phase owner win rate in the assembly cohort. Display rates use purchase statistics.
+    pub win_rate: f64
+    pub statistics: Option<ItemStatistics> = .None
+    pub effect: f64
+    pub median_net_worth: u64
+    /// The net worth at which the player can buy this CORE item in the planned order.
+    pub target_net_worth: Option<u64> = .None
+    /// The lower and upper quartile of net worth at the first purchase.
+    pub soul_window: [u64; 2]
+    pub imbue_target: Option<ImbueTarget>
+}
+
+/// Full hero cohort counts. Each player match counts once for each purchased item.
+@derive(Copy, Eq)
+pub struct ItemStatistics {
+    pub hero_matches: u64
+    pub buyer_matches: u64
+    pub buyer_wins: u64
+}
+
+/// Empty or inconsistent counts are an error.
+pub fn ItemStatistics.validate(statistics: ItemStatistics) fails { deadlock.data.Error } {
+    if statistics.buyer_wins > statistics.buyer_matches || statistics.buyer_matches > statistics.hero_matches {
+        fail deadlock.data.Error.new("Item purchase statistics have invalid counts")
+    }
+}
+
+priv fn format_rate(count: u64, total: u64) -> str fails { deadlock.data.Error } {
+    if total == 0 { return "unavailable (0/0)" }
+    let rate = 100.0 * deadlock.data.count_as_f64(count)? / deadlock.data.count_as_f64(total)?
+    "${fixed(rate, 1)}% ($count/$total)"
+}
+
+/// Formats buyer win rate and purchase rate with their counts.
+/// Legacy items without purchase counts have no display rates.
+pub fn BuildItem.describe_rates(item: BuildItem) -> (str, str) fails { deadlock.data.Error } {
+    let .Some(statistics) = item.statistics else { return ("unavailable", "unavailable") }
+    statistics.validate()?
+    (
+        format_rate(statistics.buyer_wins, statistics.buyer_matches)?,
+        format_rate(statistics.buyer_matches, statistics.hero_matches)?,
+    )
+}
+
+/// The selected native imbue target and its first-purchase evidence.
+@derive(Copy, Eq)
+pub struct ImbueTarget {
+    pub ability_id: u64
+    pub matches: u64
+    pub observations: u64
+}
+
+/// Requires at least 20 observations that support a positive target with a strict majority.
+pub fn ImbueTarget.validate(target: ImbueTarget) fails { deadlock.data.Error } {
+    if target.ability_id == 0 || target.matches < 20 || target.matches > target.observations
+        || target.matches <= target.observations / 2 {
+        fail deadlock.data.Error.new("Item imbue target has insufficient or invalid evidence")
+    }
+}
+
+/// An inferred ability focus supported by direct ability improvements in CORE.
+@derive(Eq)
+pub struct AbilityFocus {
+    pub ability_id: u64
+    pub name: str
+    pub supporting_item_ids: Vec<u64>
+}
+
+/// Held-out test of the build: the win association of following it in similar game states.
+@derive(Copy, Eq)
+pub struct BuildEvaluation {
+    pub agreement_coefficient: f64
+    pub standard_error: f64
+    pub observations: u64
+    pub confidence: Confidence
+    /// The test of this build alone, before the pull toward comparable builds of all heroes.
+    pub hero_estimate: Option<HeroEstimate> = .None
+    /// Distinct test matches with at least half the planned CORE cost at 20 minutes.
+    pub core_record: Option<CoreRecord> = .None
+}
+
+/// The results of similar purchases. The players did not necessarily use the private guide.
+@derive(Copy, Eq)
+pub struct CoreRecord {
+    pub wins: u64
+    pub matches: u64
+}
+
+/// The agreement coefficient of one build's own held-out test.
+@derive(Copy, Eq)
+pub struct HeroEstimate {
+    pub agreement_coefficient: f64
+    pub standard_error: f64
+}
+
+@derive(Copy, Eq)
+pub enum Confidence {
+    Strong
+    Moderate
+    Limited
+}
+
+/// Classifies a held-out agreement coefficient by its distance from zero.
+pub fn Confidence.classify(coefficient: f64, standard_error: f64) -> Confidence {
+    if std.f64.fma(2.0, -standard_error, coefficient) > 0.0 {
+        .Strong
+    } else if coefficient > 0.0 {
+        .Moderate
+    } else {
+        .Limited
+    }
+}
+
+pub fn Confidence.label(confidence: Confidence) -> str {
+    match confidence {
+        .Strong => "strong",
+        .Moderate => "moderate",
+        .Limited => "limited",
+    }
+}
+
+/// Returns the managed Steam build identity for this hero and variant.
+pub fn HeroBuild.path_id(build: HeroBuild) -> str {
+    let variant: str = if build.variant_id is .Some(variant) { variant.clone() } else { "main" }
+    "${build.hero_id}-$variant"
+}
+
+pub fn HeroBuild.key_item(build: HeroBuild) -> Option<view BuildItem> {
+    for index in 0..build.core.len() {
+        if build.core[index].item_id == build.key_item_id { return .Some(build.core[index]) }
+    }
+    .None
+}
+
+/// Returns true when the key item, two CORE items, or the ability order supports the focus.
+priv fn supports_ability_focus(build: HeroBuild, ability_id: u64, supporting_items: Vec<u64>) -> bool {
+    supporting_items.contains(build.key_item_id) || supporting_items.len() >= 2
+        || (try first_fully_upgraded_ability(build.ability_ids)).ok() == .Some(ability_id)
+}
+
+/// Visits the CORE, situational, and counter items of the build.
+pub fn HeroBuild.for_each_item(build: HeroBuild, visit: BuildItem -> () fails E) fails E {
+    for item in build.core { visit(item)? }
+    for item in build.situational { visit(item)? }
+    for panel in build.counters {
+        for item in panel.items { visit(item)? }
+    }
+}
+
+/// Visits the CORE, situational, and counter items of the build for changes.
+pub fn HeroBuild.for_each_item_mut(mut build: HeroBuild, visit: (mut BuildItem) -> () fails E) fails E {
+    for index in 0..build.core.len() { visit(mut build.core[index])? }
+    for index in 0..build.situational.len() { visit(mut build.situational[index])? }
+    for panel in 0..build.counters.len() {
+        for index in 0..build.counters[panel].items.len() { visit(mut build.counters[panel].items[index])? }
+    }
+}
+
+priv fn supported_contrast(build: HeroBuild) -> Option<BuildContrast> {
+    if build.main_contrast is .Some(contrast) && has_support(contrast) { .Some(contrast) } else { .None }
+}
+
+/// Returns true when this build is the BEST build of a hero with several builds.
+///
+/// The BEST build is the additional build with the largest contrast z value of 2 or more.
+/// Without such a build, the main build is the BEST build. A hero with one build has none.
+pub fn HeroBuild.is_best(build: HeroBuild, catalog: HeroBuildCatalog) -> bool {
+    is_best_with_rule(build, catalog) { contrast => contrast.is_better() }
+}
+
+priv fn is_best_with_rule(build: HeroBuild, catalog: HeroBuildCatalog, is_better: BuildContrast -> bool) -> bool {
+    let count: u64 = 0
+    let best: Option<str> = .None
+    let best_z: f64 = 0.0
+    let main: Option<str> = .None
+    for other in catalog.heroes {
+        if other.hero_id != build.hero_id { continue }
+        count += 1
+        if main.is_none() && other.variant_id.is_none() { main = .Some(other.path_id()) }
+        if other.main_contrast is .Some(contrast) && is_better(contrast) {
+            // The last build wins a tie.
+            if best.is_none() || contrast.z() >= best_z {
+                best = .Some(other.path_id())
+                best_z = contrast.z()
+            }
+        }
+    }
+    if count < 2 { return false }
+    if best.is_none() { best = move main }
+    best == .Some(build.path_id())
+}

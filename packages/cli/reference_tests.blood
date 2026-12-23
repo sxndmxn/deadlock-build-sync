@@ -1,0 +1,143 @@
+// Shared values and layers for the tests of this package.
+namespace deadlock.cli
+
+/// No test sends a request to this address, because `ReferenceApi` answers in memory.
+priv const REFERENCE_URL: str = "http://127.0.0.1:1"
+
+/// The assets that make the reference catalog valid for client 1.
+priv const REFERENCE_ASSETS: str = r#"[{"id":101,"type":"ability","ability_type":"signature","hero":1},
+{"id":102,"type":"ability","ability_type":"signature","hero":1},{"id":103,"type":"ability","ability_type":"signature","hero":1},
+{"id":104,"type":"ability","ability_type":"signature","hero":1},
+{"id":10,"type":"upgrade","shopable":true,"cost":3200,"item_tier":3,"name":"Reference core item","class_name":"item_10","imbue":"imbue_active"},
+{"id":16,"type":"upgrade","shopable":true,"cost":800,"item_tier":1,"name":"Reference ordinary item","class_name":"item_16","imbue":"imbue_active"},
+{"id":17,"type":"upgrade","shopable":true,"cost":1600,"item_tier":2,"name":"Reference situational item","class_name":"item_17","imbue":"imbue_active"}]"#
+
+priv const REFERENCE_PATCHES: str = r#"[{"title":"Reference patch","pub_date":"2026-10-10T00:00:00Z","source":"steam",
+"guid":"reference-patch","content":"Reference changes"}]"#
+
+/// One expected request and its response.
+priv struct ReferenceReply {
+    /// The path with the query.
+    path: str
+    status: u16 = 200
+    body: str
+}
+
+priv struct ReferenceApiState {
+    replies: Vec<ReferenceReply>
+    position: u64 = 0
+    unexpected: Vec<str> = []
+}
+
+priv fn new_reference_state(replies: Vec<ReferenceReply>) -> std.sync.Shared<std.sync.Mutex<ReferenceApiState>> {
+    std.sync.Shared.new_mutex<ReferenceApiState>(ReferenceApiState { replies: replies.clone() })
+}
+
+/// Reads the requests that differ from the expected requests.
+shareable service ReferenceLog {
+    /// Returns the unexpected requests and the expected requests that did not occur.
+    fn differences() -> Vec<str>;
+}
+
+/// Accepts only the expected requests in their order.
+layer ReferenceApi(move replies: Vec<ReferenceReply>): deadlock.input.HttpTransport, ReferenceLog {
+    let state: std.sync.Shared<std.sync.Mutex<ReferenceApiState>> = new_reference_state(replies)
+
+    fn get(request: deadlock.input.HttpRequest) -> deadlock.input.HttpResponse fails { deadlock.input.TransportError } {
+        std.sync.Shared.with_mutex(state) { mut server => server.answer(request.url)? }
+    }
+
+    fn differences() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut server => server.differences() }
+    }
+}
+
+priv fn ReferenceApiState.answer(mut server: ReferenceApiState, url: str) -> deadlock.input.HttpResponse fails { deadlock.input.TransportError } {
+    if server.position < server.replies.len() && url == "$REFERENCE_URL${server.replies[server.position].path}" {
+        let reply = server.replies[server.position].clone()
+        server.position += 1
+        return deadlock.input.HttpResponse { status: reply.status, retry_after: .None, body: std.bytes.of_str(reply.body) }
+    }
+    server.unexpected.push(url.clone())
+    fail deadlock.input.TransportError { failure: .Other, message: "Unexpected reference API request: $url" }
+}
+
+priv fn ReferenceApiState.differences(server: ReferenceApiState) -> Vec<str> {
+    let result = [url.clone() for url in server.unexpected]
+    for index in server.position..server.replies.len() { result.push("missing ${server.replies[index].path}") }
+    result
+}
+
+/// The four requests that compare a catalog with the current game.
+priv fn catalog_replies() -> Vec<ReferenceReply> {
+    [
+        ReferenceReply { path: "/v1/assets/client-versions", body: "[1]" },
+        ReferenceReply { path: "/v2/patches", body: REFERENCE_PATCHES },
+        ReferenceReply { path: "/v1/assets/heroes?client_version=1&only_active=true", body: "[{\"id\":1,\"player_selectable\":true}]" },
+        ReferenceReply { path: "/v1/assets/items?client_version=1", body: REFERENCE_ASSETS },
+    ]
+}
+
+/// Accepts every write, as if the game does not run.
+priv layer StoppedProcesses: deadlock.steam.ProcessInspection {
+    fn require_stopped() {}
+}
+
+/// The variables of a user whose files are all below the directory.
+priv fn reference_environment(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("HOME", std.path.join(root, "home")), ("XDG_STATE_HOME", std.path.join(root, "state"))])?
+}
+
+priv fn reference_catalog() -> deadlock.guides.HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    deadlock.guides.HeroBuildCatalog.read("tests/fixtures/imbue-catalog.json")?
+}
+
+/// The reference catalog with the patch that the reference feed gives.
+priv fn installable_catalog(feed: str) -> deadlock.guides.HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = reference_catalog()?
+    catalog.patch = deadlock.input.parse_patch_feed(deadlock.data.parse_json(feed)?, .None)?
+    catalog
+}
+
+/// The reference catalog in the current schema, with purchase counts and targets.
+priv fn current_reference_catalog() -> deadlock.guides.HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = reference_catalog()?
+    catalog.schema_version = deadlock.guides.HERO_BUILD_SCHEMA_VERSION
+    catalog.cohort.player_matches = 1200
+    catalog.method = deadlock.guides.HERO_BUILD_METHOD
+    catalog.rules = .Some(deadlock.guides.BuildRules {})
+    catalog.heroes[0].evaluation.observations = 200
+    catalog.heroes[0].for_each_item_mut { mut item =>
+        item.statistics = .Some(deadlock.guides.ItemStatistics { hero_matches: 100, buyer_matches: 40, buyer_wins: 21 })
+    }
+    set_purchase_targets(mut catalog.heroes[0])
+    catalog
+}
+
+/// Buys the CORE items in the order of their median net worth.
+priv fn set_purchase_targets(mut build: deadlock.guides.HeroBuild) {
+    build.core.sort_by { first, second => first.median_net_worth.cmp(second.median_net_worth) }
+    for item in mut build.core { item.target_net_worth = .Some(item.median_net_worth) }
+    let spike: u64 = 0
+    if build.key_item() is .Some(item) { spike = item.target_net_worth ?? 0 }
+    build.power_spike_net_worth = spike
+}
+
+/// Returns the error text, or an empty text after a success.
+priv fn error_text<T>(move result: std.Result<T, deadlock.data.Error>) -> str {
+    match move result {
+        .Ok(_) => "",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+/// Replaces the refusal text when the requests differ from the expected requests, so no expected text matches.
+priv fn describe_differences(refusal: str) -> str needs { ReferenceLog } {
+    let differences = ReferenceLog.differences()
+    if differences.is_empty() { refusal.clone() } else { "Request differences: ${std.text.join(differences, ", ")}" }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { deadlock.data.Error } { file_kind(path)?.is_some() }
+priv fn write_json_text(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    deadlock.data.atomic_write_json(path, deadlock.data.parse_json(text)?)?
+}

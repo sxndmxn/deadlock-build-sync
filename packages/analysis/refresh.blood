@@ -1,0 +1,187 @@
+namespace deadlock.analysis
+
+const RUN_LOCK_FILE: str = ".refresh.lock"
+/// A run without a lock stays for one hour after its last change.
+const UNLOCKED_RUN_MINIMUM_AGE_NS: i64 = 3_600_000_000_000
+
+/// An extracted run and the lock that keeps other processes from changing it. Close it after use.
+pub linear struct ExtractedRun {
+    pub paths: RunPaths
+    lock: std.os.Fd
+}
+
+pub fn ExtractedRun.close(move extracted: ExtractedRun) needs { std.sys.Fs } {
+    let ExtractedRun { lock, .. } = move extracted
+    // A child process can still hold the file open when the run ends.
+    std.sys.Fs.lock(lock, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// Removes the other runs whose identifier has the automatic format, and returns their count.
+///
+/// Runs with another identifier stay. A run that another process locks stays.
+/// A run that changed in the last hour stays.
+/// A failed removal prints a warning, because the build itself is complete.
+pub fn ExtractedRun.remove_other_automatic_runs(extracted: ExtractedRun) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let results = deadlock.data.parent_directory(extracted.paths.run)
+    let current = run_name(extracted.paths)
+    let entries = try { std.sys.Fs.list(results)? } catch { problem => {
+        std.sys.Stdio.eprintln("Warning: Cannot read analysis runs: ${deadlock.data.io_error(problem).message}")
+        return 0
+    } }
+    let removed: u64 = 0
+    for entry in entries {
+        if entry.name == current || !is_automatic_run_id(entry.name) { continue }
+        let path = std.path.join(results, entry.name)
+        match (try remove_unlocked_run(path)) {
+            .Ok(true) => removed += 1,
+            .Ok(false) => {},
+            .Err(problem) => {
+                if !(problem.kind is .NotFound) {
+                    std.sys.Stdio.eprintln("Warning: Cannot remove analysis run $path: ${deadlock.data.io_error(problem).message}")
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Removes a run directory unless another process can own it, and returns whether it removed it.
+///
+/// A new run creates its directory, then its lock file, and then it locks the file.
+/// Thus a run that changed in the last hour stays, also when nothing locks it.
+priv fn remove_unlocked_run(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let metadata = std.sys.Fs.lstat(path)?
+    if !(metadata.kind is .Dir) || std.sys.Clock.wall().ns - metadata.modified.ns < UNLOCKED_RUN_MINIMUM_AGE_NS { return false }
+    let lock_path = std.path.join(path, RUN_LOCK_FILE)
+    let locked: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(lock_path)?) } catch { problem => {
+        if !(problem.kind is .NotFound) { fail problem }
+        .None
+    } }
+    let .Some(lock_metadata) = locked else {
+        std.sys.Fs.remove_tree(path)?
+        return true
+    }
+    if !(lock_metadata.kind is .File) { fail std.sys.io(.Invalid, lock_path) }
+    let lock = std.sys.Fs.open(lock_path, .Read)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(problem) {
+        if problem.kind is .WouldBlock { return false }
+        fail problem.clone()
+    }
+    std.sys.Fs.remove_tree(path)?
+    true
+}
+
+/// Captures sources and extracts the cohort, or reuses a completed extraction with `resume`.
+///
+/// Fails when source capture, snapshot identity, or extraction fails.
+pub fn extract_run(request: RefreshRequest) -> ExtractedRun
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    if request.resume && request.run_id.is_none() { fail deadlock.data.Error.new("Resume requires --run-id.") }
+    request.extraction_resources.validate()?
+    request.ranks.validate()?
+    let paths = RunPaths.create(request.root, request.run_id)?
+    let lock = try { std.sys.Fs.open(std.path.join(paths.run, RUN_LOCK_FILE), .ReadWriteCreate)? } catch {
+        problem => fail deadlock.data.io_error(problem)
+    }
+    let extracted = ExtractedRun { paths: paths.clone(), lock: move lock }
+    errdefer ExtractedRun.close(move extracted)
+    if (try std.sys.Fs.lock(extracted.lock, .ExclusiveNonBlocking)) is .Err(problem) {
+        let reason = if problem.kind is .WouldBlock {
+            "try_lock failed because the operation would block"
+        } else { deadlock.data.io_error(problem).message }
+        fail deadlock.data.Error.new("Analysis run is locked: $reason")
+    }
+    if request.resume { validate_resume(paths, request)? } else { capture_run(paths, request)? }
+    extracted
+}
+
+pub fn cohort_start(requested: i64) -> i64 fails { deadlock.data.Error } {
+    std.num.max(requested, deadlock.data.parse_timestamp(RANK_RESET_AT)?)
+}
+
+priv fn validate_resume(paths: RunPaths, request: RefreshRequest) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let manifest = RunManifest.read(paths)?
+    if manifest.api_origin != request.api_base_url { fail deadlock.data.Error.new("API origin changed. Use a new --run-id") }
+    if manifest.cohort.ranks()? != request.ranks { fail deadlock.data.Error.new("Resume requires matching source ranks") }
+    validate_resume_times(manifest.cohort.since, manifest.cohort.as_of, request.since, request.as_of)?
+}
+
+pub fn validate_resume_times(recorded_start: str, recorded_end: str, requested_start: Option<i64>, requested_end: Option<i64>) fails { deadlock.data.Error } {
+    let same = true
+    if requested_start is .Some(start) { same = cohort_start(start)? == deadlock.data.parse_timestamp(recorded_start)? }
+    if same && requested_end is .Some(end) { same = end == deadlock.data.parse_timestamp(recorded_end)? }
+    if !same { fail deadlock.data.Error.new("Resume timestamps must match the source snapshot") }
+}
+
+priv fn capture_run(paths: RunPaths, request: RefreshRequest)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    if std.sys.Fs.exists(paths.manifest()) ?? false {
+        fail deadlock.data.Error.new("Use a new --run-id to preserve the previous source snapshot")
+    }
+    let as_of = request.as_of ?? deadlock.data.current_timestamp()
+    let sources = deadlock.data.trace_operation("analysis.capture_sources", .Some("capture_sources")) { => capture_sources(paths, request.api_base_url)? }
+    let patch = read_snapshot_patch(paths, as_of)?
+    // An explicit --since can start before the latest feed post, because the
+    // feed also lists posts without balance changes, such as hero releases.
+    let since = cohort_start(request.since ?? patch.start_timestamp)?
+    let cohort = Cohort { ranks: request.ranks, since, as_of }
+    let manifest = RunManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        run_id: run_name(paths),
+        api_origin: request.api_base_url.clone(),
+        database_sha256: .None,
+        api_sha256: std.BTreeMap.new(),
+        method: deadlock.guides.HERO_BUILD_METHOD,
+        rules: .None,
+        completed: false,
+        ability_start: std.num.max(since, patch.start_timestamp),
+        development_end: .None,
+        cohort: cohort.record()?,
+        sources: move sources,
+        extraction: .None,
+        extraction_sql_sha256: .Some(extraction_sql_sha256()),
+    }
+    manifest.write(paths)?
+    manifest.extraction = .Some(extract_cohort(paths, cohort, request.extraction_resources)?)
+    manifest.database_sha256 = .Some(deadlock.data.file_sha256(paths.database())?)
+    manifest.write(paths)?
+}
+
+/// Reads the patch that was current at the cutoff of the run.
+pub fn read_snapshot_patch(paths: RunPaths, as_of: i64) -> deadlock.data.Patch needs { std.sys.Fs } fails { deadlock.data.Error } {
+    deadlock.input.parse_patch_feed(deadlock.data.read_json(paths.raw_file(PATCHES_FILE))?, .Some(as_of))?
+}
+
+/// Requests the API sources and records them in the `raw` directory.
+pub fn capture_sources(paths: RunPaths, base_url: str) -> SourceRecord
+    needs { deadlock.input.HttpTransport, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { deadlock.data.Error } {
+    let responses = deadlock.input.request_source_responses(base_url)?
+    let heroes = deadlock.input.select_active_heroes(responses.heroes)?
+    let shop = select_asset_rows(responses.items) { row => is_shop_item(row) }?
+    validate_shop(shop)?
+    let hero_rows: Vec<deadlock.data.Json> = []
+    heroes.for_each { _, row => hero_rows.push(row.clone()) }
+    let record = SourceRecord {
+        client_version: responses.client_version,
+        active_heroes: heroes.len(),
+        shop_items: shop.len(),
+        source_sha256: std.BTreeMap.new(),
+    }
+    let payloads: Vec<deadlock.data.Json> = [
+        responses.client_versions.clone(),
+        .List(move hero_rows),
+        responses.items.clone(),
+        .List(shop.clone()),
+        responses.patches.clone(),
+    ]
+    for index in 0..SOURCE_FILES.len() {
+        deadlock.data.atomic_write_json(paths.raw_file(SOURCE_FILES[index]), payloads[index])?
+        record.source_sha256.insert(SOURCE_FILES[index].clone(), deadlock.data.fingerprint(payloads[index]))
+    }
+    record
+}

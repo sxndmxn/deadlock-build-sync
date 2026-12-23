@@ -1,0 +1,60 @@
+// The in-memory transport for the tests of this package.
+namespace deadlock.input
+
+priv enum TestReply {
+    Response(u16, Option<str>, str)
+    Failure(TransportFailure, str)
+}
+
+priv struct TestRequest {
+    url: str
+    headers: Vec<(str, str)>
+    timeout: std.time.Duration
+    maximum_body_bytes: u64
+    /// The clock time of the request.
+    time: u64
+}
+
+priv struct TestServerState {
+    replies: Vec<TestReply>
+    requests: Vec<TestRequest>
+}
+
+/// Reads the requests that the transport received.
+shareable service TestServer {
+    fn requests() -> Vec<TestRequest>;
+}
+
+priv fn new_test_server(replies: Vec<TestReply>) -> std.sync.Shared<std.sync.Mutex<TestServerState>> {
+    std.sync.Shared.new_mutex<TestServerState>(TestServerState { replies: replies.clone(), requests: [] })
+}
+
+/// Gives the replies in their order. The last reply repeats.
+layer TestTransport(move replies: Vec<TestReply>): HttpTransport, TestServer needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<TestServerState>> = new_test_server(replies)
+
+    fn get(request: HttpRequest) -> HttpResponse fails { TransportError } {
+        std.sync.Shared.with_mutex(state) { mut server => server.answer(request)? }
+    }
+
+    fn requests() -> Vec<TestRequest> {
+        std.sync.Shared.with_mutex(state) { mut server => server.requests.clone() }
+    }
+}
+
+priv fn TestServerState.answer(mut server: TestServerState, request: HttpRequest) -> HttpResponse needs { std.sys.Clock } fails { TransportError } {
+    let index = std.num.min(server.requests.len(), server.replies.len() - 1)
+    server.requests.push(TestRequest {
+        url: request.url.clone(),
+        headers: request.headers.clone(),
+        timeout: request.total_timeout,
+        maximum_body_bytes: request.maximum_body_bytes,
+        time: std.sys.Clock.now(),
+    })
+    match server.replies[index] {
+        .Response(status, retry_after, body) => HttpResponse { status, retry_after: retry_after.clone(), body: std.bytes.of_str(body) },
+        .Failure(failure, message) => fail TransportError { failure, message: message.clone() },
+    }
+}
+
+priv fn ok_reply(body: str) -> TestReply { .Response(200, .None, body.clone()) }

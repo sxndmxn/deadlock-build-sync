@@ -1,0 +1,121 @@
+namespace deadlock.input
+
+priv fn test_options(version: Option<u64>) -> ApiOptions {
+    ApiOptions { base_url: "http://127.0.0.1:80", client_version: version, as_of_timestamp: 2000 }
+}
+
+test "one client version serves all asset requests" {
+    let replies: Vec<TestReply> = [ok_reply("[5,0,\"9\",7,-8]"), ok_reply("[{\"id\":1}]"), ok_reply("[{\"id\":4,\"player_selectable\":true},{\"id\":2,\"player_selectable\":true}]"), ok_reply("[{}]")]
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport(replies) } {
+        let api = DeadlockApi.new(test_options(.None))?
+        assert api.build_tags()?.len() == 1
+        assert api.active_hero_ids()? == [2, 4]
+        assert api.item_assets()?.len() == 1
+        assert api.resolve_client_version()? == 7
+        assert [request.url.clone() for request in TestServer.requests()] == [
+            "http://127.0.0.1:80/v1/assets/client-versions",
+            "http://127.0.0.1:80/v1/assets/build-tags?client_version=7",
+            "http://127.0.0.1:80/v1/assets/heroes?client_version=7&only_active=true",
+            "http://127.0.0.1:80/v1/assets/items?client_version=7",
+        ]
+        assert [request.time for request in TestServer.requests()] == [0, 310_000_000, 620_000_000, 930_000_000]
+    }
+}
+
+test "a client version must exist" {
+    for (version, body, expected) in [
+        (Option.Some(6u64), "[5,7]", "Requested client version 6 is unavailable"), (.None, "[0,\"5\"]", "API returned no client versions"),
+        (.None, "{}", "Client version response must be a list"),
+    ] {
+        provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply(body)]) } {
+            let api = DeadlockApi.new(test_options(version))?
+            assert (try api.resolve_client_version()).err() == .Some(deadlock.data.Error.new(expected))
+        }
+    }
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("[5,7]")]) } {
+        let api = DeadlockApi.new(test_options(.Some(5)))?
+        assert api.resolve_client_version()? == 5
+    }
+    let refused = try DeadlockApi.new(test_options(.Some(0)))
+    assert refused is .Err(_)
+}
+
+test "ability order statistics have fixed boundaries" {
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("[{}]"), ok_reply("[{}]"), ok_reply("[1]")]) } {
+        let api = DeadlockApi.new(test_options(.None))?
+        assert api.ability_order_stats(3, 1000, 20, [])?.len() == 1
+        assert api.ability_order_stats(3, 2000, 20, [8, 9])?.len() == 1
+        let base = "http://127.0.0.1:80/v1/analytics/ability-order-stats?game_mode=normal&hero_id=3"
+        let ranks = "match_mode=ranked&max_ability_upgrades=16&max_average_badge=115&max_unix_timestamp=2000&min_ability_upgrades=1&min_average_badge=61&min_matches=20"
+        assert TestServer.requests()[0].url == "$base&$ranks&min_unix_timestamp=1000"
+        assert TestServer.requests()[1].url == "$base&include_item_ids=8&include_item_ids=9&$ranks&min_unix_timestamp=2000"
+        let malformed = try api.ability_order_stats(3, 1000, 20, [])
+        assert malformed.err() == .Some(deadlock.data.Error.new("Ability order statistics response must be a list of objects"))
+        for start in [-1i64, 2001] {
+            assert (try api.ability_order_stats(3, start, 20, [])).is_err()
+        }
+        assert TestServer.requests().len() == 3
+    }
+}
+
+priv fn count_rows(api: DeadlockApi, hero_id: u64) -> u64 needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } {
+    match (try api.ability_order_stats(hero_id, 1000, 20, [])) {
+        .Ok(rows) => rows.len(),
+        .Err(_) => 0,
+    }
+}
+
+test "parallel tasks share one request schedule" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("[{}]")]) } {
+        let api = DeadlockApi.new(test_options(.None))?
+        let counts = std.tasks.for_n_bounded(20, 4) { index => count_rows(api, index + 1) }
+        assert counts == [1 for _ in 0u64..20]
+        let times = [request.time for request in TestServer.requests()]
+        times.sort()
+        for index in 0u64..20 { assert times[index] >= index * 310_000_000 }
+    }
+}
+
+test "source responses use the latest client version" {
+    let replies: Vec<TestReply> = [ok_reply("[5,7,\"x\"]"), ok_reply("[1]"), ok_reply("[2]"), ok_reply("[3]")]
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport(replies) } {
+        let sources = request_source_responses("http://127.0.0.1:80/")?
+        assert sources.client_version == 7
+        assert sources.heroes == .List([.Unsigned(1)]) && sources.items == .List([.Unsigned(2)]) && sources.patches == .List([.Unsigned(3)])
+        assert [request.url.clone() for request in TestServer.requests()] == [
+            "http://127.0.0.1:80/v1/assets/client-versions",
+            "http://127.0.0.1:80/v1/assets/heroes?client_version=7&only_active=true",
+            "http://127.0.0.1:80/v1/assets/items?client_version=7",
+            "http://127.0.0.1:80/v2/patches",
+        ]
+        assert TestServer.requests()[0].timeout == std.time.seconds(120)
+    }
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("[\"x\"]")]) } {
+        let result = try request_source_responses("http://127.0.0.1:80/")
+        assert result is .Err(problem) && problem.message == "Client version response has no numeric version"
+    }
+}
+
+test "the public index requests complete hours in windows of 31 days" {
+    let replies: Vec<TestReply> = [
+        ok_reply("[{\"hero_id\":1,\"hero_build_id\":900,\"wins\":1},{\"hero_id\":0,\"hero_build_id\":7},{\"hero_id\":1,\"hero_build_id\":0}]"),
+        ok_reply("[{\"hero_id\":2,\"hero_build_id\":901}]"), ok_reply("[{\"hero_id\":1}]"),
+    ]
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport(replies) } {
+        let options = test_options(.None)
+        options.as_of_timestamp = 2_682_000 + 3599
+        let api = DeadlockApi.new(options)?
+        let builds = api.published_builds(1)?
+        assert builds.len() == 1 && builds.contains((1, 900))
+        let base = "http://127.0.0.1:80/v1/analytics/hero-build-stats?game_mode=normal&match_mode=ranked&max_average_badge=115"
+        assert [request.url.clone() for request in TestServer.requests()] == [
+            "$base&max_unix_timestamp=2682000&min_average_badge=61&min_matches=1&min_unix_timestamp=3600",
+        ]
+        options = test_options(.None)
+        options.as_of_timestamp = 2_689_200
+        api = DeadlockApi.new(options)?
+        assert (try api.published_builds(3600)).is_err()
+        assert TestServer.requests()[1].url.contains("max_unix_timestamp=2682000") && TestServer.requests()[2].url.contains("min_unix_timestamp=2682000")
+        assert (try api.published_builds(-1)).is_err() && TestServer.requests().len() == 3
+    }
+}

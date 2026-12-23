@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repository_directory=$(git rev-parse --show-toplevel)
-pushd "$repository_directory" >/dev/null
-trap 'popd >/dev/null' EXIT
+cd "$(git rev-parse --show-toplevel)"
 
 check_release=false
 install_tools=false
@@ -14,73 +12,63 @@ case "${1:-}" in
     *) printf 'Usage: bash scripts/check_repository.sh [--release | --install-tools]\n' >&2; exit 1 ;;
 esac
 test "$#" -le 1
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
-export CARGO_INCREMENTAL=0
 
-require_version() {
-    local expected=$1
-    shift
-    local actual installed
-    actual=$("$@" --version)
-    read -r _ installed _ <<<"$actual"
-    if [[ "$installed" != "$expected" ]]; then
-        printf 'Required tool version: %s. Installed version: %s\n' "$expected" "$actual" >&2
-        return 1
-    fi
-}
-
-manage_tool() {
-    local policy=$1 package=$2 version=$3
-    shift 3
-    if "$install_tools"; then
-        cargo install "$package" --version "$version" --locked
-    elif [[ "$policy" == pinned ]]; then
-        require_version "$version" "$@"
-    else
-        command -v "$1" >/dev/null
-    fi
-}
-
-rust_version=$(awk -F'"' '/^channel[[:space:]]*=/ {print $2}' rust-toolchain.toml)
-require_version "$rust_version" cargo
-manage_tool pinned arch-lint-cli 0.6.0 arch-lint
-manage_tool pinned cargo-deny 0.20.2 cargo deny
-manage_tool available jaq 3.1.1 jaq
-manage_tool available ripgrep 15.1.0 rg
+blood_version=$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+test -n "$blood_version"
 
 if "$install_tools"; then
+    installer=$(mktemp)
+    trap 'rm -f "$installer"' EXIT
+    curl --fail --silent --show-error --location --proto '=https' --output "$installer" \
+        "https://raw.githubusercontent.com/anomalyco/blood/v$blood_version/tools/install/install.sh"
+    sh "$installer" --version "$blood_version"
+    cargo install jaq --version 3.1.1 --locked
     exit 0
 fi
 
+read -r _ installed _ <<<"$(blood --version)"
+if [[ "$installed" != "$blood_version" ]]; then
+    printf 'Required Blood version: %s. Installed version: %s\n' "$blood_version" "$installed" >&2
+    exit 1
+fi
+command -v jaq >/dev/null
+command -v uvx >/dev/null
+
 readonly sqlfluff_package=sqlfluff==4.3.0
+readonly sql_directory=packages/analysis/sql
 python_paths=$(git ls-files --cached --others --exclude-standard -- '*.py' '*.pyi' '*.pyc' '*.pyo' '*.whl' pyproject.toml uv.lock .python-version)
 if [ -n "$python_paths" ]; then
     printf 'Python files are prohibited:\n%s\n' "$python_paths" >&2
     exit 1
 fi
 
-cargo deny --locked check --deny warnings
-cargo deny --locked --target wasm32-unknown-unknown check advisories --deny warnings
-cargo fmt --all --check
-cargo lint
-arch-lint --config arch-lint.toml check --engine syn .
-uvx --from "$sqlfluff_package" sqlfluff lint crates/deadlock-analysis/sql
-uvx --from "$sqlfluff_package" sqlfluff parse crates/deadlock-analysis/sql --format json --code-only |
+bash scripts/generate_sql_resources.sh --check
+uvx --from "$sqlfluff_package" sqlfluff lint "$sql_directory"
+uvx --from "$sqlfluff_package" sqlfluff parse "$sql_directory" --format json --code-only |
     jaq -e 'all(.. | objects; has("wildcard_expression") | not)'
-cargo doc --workspace --all-features --no-deps --locked
-cargo test --workspace --no-fail-fast --locked
-cargo build --package deadlock-build-sync --locked
-debug_directory=${CARGO_TARGET_DIR:-target}/debug
-cli_path="$debug_directory/deadlock-build-sync"
+
+bash scripts/build_duckdb.sh
+blood check
+# The linter reports warnings with exit status 0.
+findings=$(blood lint)
+printf '%s\n' "$findings"
+if grep -q ': warning lint\[' <<<"$findings"; then
+    printf 'The linter reported warnings.\n' >&2
+    exit 1
+fi
+blood test
+
+mkdir -p target
+cli_path=$PWD/target/deadlock-build-sync
+blood build deadlock.cli.main -o "$cli_path"
+blood build deadlock.research.main -o "$PWD/target/research"
+./target/research --help >/dev/null
 "$cli_path" --help >/dev/null
-for command in sync build install status restore; do
+for command in sync build install status restore trace-summary; do
     "$cli_path" "$command" --help >/dev/null
 done
 
 if "$check_release"; then
-    cargo build --package deadlock-build-sync --release --locked
-    release_binary=$(realpath "${CARGO_TARGET_DIR:-target}/release/deadlock-build-sync")
-    host_target=$(rustc -vV | awk '/^host:/ {print $2}')
-    sh scripts/package_release.sh "$release_binary" "$host_target"
+    sh scripts/package_release.sh "$cli_path" "$(uname -m)-unknown-linux-gnu"
 fi
 printf 'Repository checks passed.\n'

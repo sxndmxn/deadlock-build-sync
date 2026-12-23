@@ -1,0 +1,173 @@
+namespace deadlock.cli
+
+/// One request to generate builds: the match extraction, the selection rules, and the output.
+pub struct BuildRequest {
+    pub refresh: deadlock.analysis.RefreshRequest
+    pub rules: deadlock.guides.BuildRules
+    /// The artifact directory that receives `hero-builds.json` and the Markdown builds.
+    pub artifacts: str
+}
+
+/// The result of a build request.
+pub struct GeneratedBuilds {
+    pub catalog: deadlock.guides.HeroBuildCatalog
+    /// The analysis run directory.
+    pub run: str
+    /// The number of other automatic runs that the request removed.
+    pub removed_runs: u64
+}
+
+/// Extracts matches, produces a build for every hero, and replaces the artifact directory.
+///
+/// Fails when extraction, production, validation, or the artifact write fails.
+pub fn generate_builds(request: BuildRequest) -> GeneratedBuilds
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    prepare_artifacts(request.artifacts)?
+    let run = extract_traced_run(request.refresh)?
+    defer deadlock.analysis.ExtractedRun.close(move run)
+    let catalog = deadlock.data.trace_operation("analysis.produce_builds", .Some("produce_builds")) { =>
+        deadlock.analysis.produce_hero_builds(run.paths, request.refresh.extraction_resources, request.refresh.api_base_url, request.rules)?
+    }
+    write_build_artifacts(request.artifacts, catalog)?
+    let removed_runs = run.remove_other_automatic_runs()
+    GeneratedBuilds { catalog: move catalog, run: run.paths.run.clone(), removed_runs }
+}
+
+/// Extracts a run and records the trace stage. The run is linear, so `trace_operation` cannot return it.
+priv fn extract_traced_run(request: deadlock.analysis.RefreshRequest) -> deadlock.analysis.ExtractedRun from {}
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    let started = std.sys.Clock.now()
+    let span = deadlock.data.Trace.begin("analysis.extract_run", .Some("extract_run"))
+    errdefer deadlock.data.Trace.end(span, std.sys.Clock.now() - started, true)
+    let run = deadlock.analysis.extract_run(request)?
+    deadlock.data.Trace.end(span, std.sys.Clock.now() - started, false)
+    run
+}
+
+/// Writes the catalog and all builds in each hero's Markdown file, then replaces the directory.
+///
+/// Fails when validation or the guarded directory replacement fails.
+pub fn write_build_artifacts(directory: str, catalog: deadlock.guides.HeroBuildCatalog)
+    needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let transaction = ArtifactTransaction.new(directory)?
+    if (try write_staged_artifacts(transaction.staged(), catalog)) is .Err(problem) {
+        ArtifactTransaction.discard(move transaction)
+        fail problem.clone()
+    }
+    ArtifactTransaction.commit(move transaction)?
+}
+
+priv fn write_staged_artifacts(staged: str, catalog: deadlock.guides.HeroBuildCatalog)
+    needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let path = std.path.join(staged, CATALOG_FILE)
+    catalog.write(path)?
+    let hashes: Vec<(str, deadlock.data.Json)> = [(CATALOG_FILE, deadlock.data.Json.text(deadlock.data.file_sha256(path)?))]
+    try { std.sys.Fs.create_dir(std.path.join(staged, "builds"))? } catch { problem => fail deadlock.data.io_error(problem) }
+    for (name, text) in build_documents(catalog, false)?.entries_cloned() {
+        let relative = "builds/$name.md"
+        deadlock.data.atomic_write(std.path.join(staged, relative), text)?
+        hashes.push((relative, deadlock.data.Json.text(deadlock.data.sha256(text))))
+    }
+    deadlock.data.atomic_write_json(std.path.join(staged, MANIFEST_FILE), deadlock.data.Json.object(move hashes))?
+}
+
+/// The comparison of a catalog with the current game.
+pub enum CatalogCheck {
+    /// The catalog matches. The value has the active heroes.
+    Current(Vec<u64>)
+    /// The reason that the catalog is stale.
+    Stale(str)
+}
+
+/// Compares the catalog with the current patch, client, heroes, and assets.
+///
+/// Fails when the API is unavailable.
+pub fn check_catalog(catalog: deadlock.guides.HeroBuildCatalog, base_url: str) -> CatalogCheck
+    needs { deadlock.input.HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let options = deadlock.input.ApiOptions.default()
+    options.base_url = base_url.clone()
+    let api = deadlock.input.DeadlockApi.new(move options)?
+    let client = api.resolve_client_version()?
+    let patch = api.current_patch()?
+    if catalog.client_version != client { return .Stale("Hero builds use another client version") }
+    if catalog.patch.identity != patch.identity { return .Stale("Hero builds use another patch") }
+    let expected = api.active_hero_ids()?
+    expected.sort()
+    let heroes: std.BTreeSet<u64> = std.BTreeSet.new()
+    for build in catalog.heroes { heroes.insert(build.hero_id) }
+    let present: Vec<u64> = []
+    heroes.for_each { id => present.push(id) }
+    if present != expected { return .Stale("Hero catalog differs from the active hero list") }
+    let assets = api.item_assets()?
+    if (try deadlock.analysis.validate_catalog_assets(catalog, assets)) is .Err(problem) { return .Stale(problem.message.clone()) }
+    .Current(expected)
+}
+
+/// Returns the snapshot identity of a catalog: the fingerprint of its JSON document.
+pub fn catalog_snapshot(catalog: deadlock.guides.HeroBuildCatalog) -> deadlock.steam.BuildSnapshot {
+    deadlock.steam.BuildSnapshot {
+        snapshot_id: deadlock.data.fingerprint(catalog.to_json()),
+        document: deadlock.data.Json.object([
+            ("method", deadlock.data.Json.text(catalog.method)),
+            ("client_version", deadlock.data.Json.Unsigned(catalog.client_version)),
+            ("patch", catalog.patch.to_json()),
+            ("cohort", catalog.cohort.to_json()),
+        ]),
+    }
+}
+
+/// Returns the Steam persona from the argument or from local Steam files.
+///
+/// Fails when no persona is available.
+pub fn resolve_persona(location: deadlock.steam.CacheLocation, configured: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    if configured is .Some(name) && !deadlock.data.trim_text(name).is_empty() { return name.clone() }
+    let roots = deadlock.steam.steam_roots(deadlock.data.home_directory()?)?
+    if deadlock.steam.local_steam_persona(location.account_id, roots) is .Some(name) && !deadlock.data.trim_text(name).is_empty() { return name }
+    fail deadlock.data.Error.new("Cannot resolve the local Steam persona. Supply --persona NAME")
+}
+
+/// Installs every managed build path. Builds for heroes in the catalog replace older managed builds.
+///
+/// Fails when the catalog is malformed or stale, or the guarded installation fails.
+pub fn install_catalog(directory: str, location: deadlock.steam.CacheLocation, catalog: deadlock.guides.HeroBuildCatalog, persona: str, base_url: str)
+    -> deadlock.steam.InstallResult
+    needs { deadlock.input.HttpTransport, deadlock.data.Trace, deadlock.steam.FileMetadata, deadlock.steam.ProcessInspection, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env }
+    fails { deadlock.data.Error } {
+    catalog.validate()?
+    let expected = std.BTreeSet.new<u64>()
+    match check_catalog(catalog, base_url)? {
+        .Stale(reason) => fail deadlock.data.Error.new("$reason. Run deadlock-build-sync sync"),
+        .Current(heroes) => for hero in heroes { expected.insert(hero) },
+    }
+    let snapshot = catalog_snapshot(catalog)
+    let builds: Vec<deadlock.steam.ManagedBuild> = []
+    for build in catalog.heroes { builds.push(create_managed_build(build, catalog, snapshot, persona)?) }
+    let publication = lock_catalog(directory, catalog)?
+    defer ArtifactLock.release(move publication)
+    let original = deadlock.steam.read_cache(location.cache_path)?
+    let request = deadlock.steam.CacheUpdateRequest {
+        builds: move builds,
+        account_id: location.account_id,
+        timestamp: std.num.max(deadlock.data.current_timestamp(), 0).to_u64(),
+        snapshot: move snapshot,
+        expected_hero_ids: move expected,
+    }
+    let state = deadlock.data.state_directory()?
+    let update = deadlock.data.trace_operation("steam.prepare_update", .Some("prepare_steam_update")) { =>
+        deadlock.steam.prepare_cache_update(original, request)?
+    }
+    deadlock.data.trace_operation("steam.install_update", .Some("install_steam_update")) { =>
+        deadlock.steam.install_cache_update(location, update, state)?
+    }
+}
+
+priv fn create_managed_build(build: deadlock.guides.HeroBuild, catalog: deadlock.guides.HeroBuildCatalog, snapshot: deadlock.steam.BuildSnapshot, persona: str)
+    -> deadlock.steam.ManagedBuild fails { deadlock.data.Error } {
+    deadlock.steam.ManagedBuild.new(
+        deadlock.guides.build_hero_presentation(build, catalog, snapshot.snapshot_id, persona)?,
+        deadlock.steam.BuildIdentity { snapshot_id: snapshot.snapshot_id.clone(), build_fingerprint: deadlock.data.fingerprint(build.to_json()) },
+    )?
+}

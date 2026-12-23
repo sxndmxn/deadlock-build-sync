@@ -1,0 +1,104 @@
+namespace deadlock.steam
+
+@derive(Copy)
+pub struct Counts {
+    pub bytes: u64
+    pub shorts: u64 = 0
+    pub integers: u64
+    pub doubles: u64
+}
+
+pub struct Header {
+    pub version: u8
+    pub format: [u8; 16]
+    pub compression: u32
+    pub frame_size: u64
+    pub counts: Counts
+    pub type_size: u64
+    pub decoded_size: u64
+    pub encoded_size: u64
+    pub blob_count: u64
+    pub blob_size: u64
+    pub blob_frame_count: u64
+    pub version5: Option<Version5>
+}
+
+pub struct Version5 {
+    pub decoded0: u64
+    pub encoded0: u64
+    pub decoded1: u64
+    pub encoded1: u64
+    pub counts: Counts
+    pub object_count: u64
+}
+
+pub fn read_header(mut input: BinaryCursor, bytes: [u8]) -> Header fails { deadlock.data.Error } {
+    let magic = input.read_u32(bytes)?
+    let version = (magic & 0xff).to_u8()
+    if magic >> 8 != 0x4b5633 || version < 2 || version > 5 {
+        fail deadlock.data.Error.new("Expected binary KV3 version 2, 3, 4, or 5")
+    }
+    let format = input.read_format(bytes)?
+    let compression = input.read_u32(bytes)?
+    let dictionary = input.read_u16(bytes)?
+    let frame_size = input.read_u16(bytes)?.to_u64()
+    validate_compression(compression, dictionary, frame_size)?
+    let byte_count = input.read_length(bytes)?
+    let integer_count = input.read_count(bytes)?
+    let double_count = input.read_count(bytes)?
+    let counts = Counts { bytes: byte_count, integers: integer_count, doubles: double_count }
+    let type_size = input.read_length(bytes)?
+    let _ = input.split(4)?
+    let decoded_size = input.read_length(bytes)?
+    let encoded_size = input.read_length(bytes)?
+    let blob_count = input.read_count(bytes)?
+    let blob_size = input.read_length(bytes)?
+    let _ = checked_total([decoded_size, blob_size])?
+    let blob_frame_count: u64 = 0
+    if version >= 4 {
+        counts.shorts = input.read_count(bytes)?
+        let frame_bytes = input.read_length(bytes)?
+        if frame_bytes % 2 != 0 {
+            fail deadlock.data.Error.new("KV3 compressed blob size table has an odd length")
+        }
+        blob_frame_count = frame_bytes / 2
+    }
+    let version5: Option<Version5> = .None
+    if version == 5 { version5 = .Some(read_version5(mut input, bytes)?) }
+    Header {
+        version, format, compression, frame_size, counts, type_size, decoded_size, encoded_size,
+        blob_count, blob_size, blob_frame_count, version5,
+    }
+}
+
+priv fn read_version5(mut input: BinaryCursor, bytes: [u8]) -> Version5 fails { deadlock.data.Error } {
+    let decoded0 = input.read_length(bytes)?
+    let encoded0 = input.read_length(bytes)?
+    let decoded1 = input.read_length(bytes)?
+    let encoded1 = input.read_length(bytes)?
+    let _ = checked_total([decoded0, decoded1])?
+    let byte_count = input.read_length(bytes)?
+    let shorts = input.read_count(bytes)?
+    let integers = input.read_count(bytes)?
+    let doubles = input.read_count(bytes)?
+    let _ = input.split(4)?
+    let object_count = input.read_count(bytes)?
+    let _ = input.split(8)?
+    Version5 {
+        decoded0, encoded0, decoded1, encoded1,
+        counts: Counts { bytes: byte_count, shorts, integers, doubles },
+        object_count,
+    }
+}
+
+priv fn validate_compression(method: u32, dictionary: u16, frame_size: u64) fails { deadlock.data.Error } {
+    if dictionary != 0 { fail deadlock.data.Error.new("KV3 compression dictionaries are not supported") }
+    let is_supported = match method {
+        0 | 2 => frame_size == 0,
+        1 => frame_size == 16_384,
+        _ => false,
+    }
+    if !is_supported {
+        fail deadlock.data.Error.new("Unsupported KV3 compression method $method with frame size $frame_size")
+    }
+}

@@ -1,0 +1,433 @@
+/// The guarded replacement of the artifact directory, with recovery after an interruption.
+namespace deadlock.cli
+
+/// The catalog file that identifies an artifact directory.
+pub const CATALOG_FILE: str = "hero-builds.json"
+pub const MANIFEST_FILE: str = "artifact-sha256.json"
+const RETAINED_PREFIX: str = ".deadlock-artifacts."
+
+/// The lock of an artifact directory. Release it after use.
+pub linear struct ArtifactLock {
+    descriptor: std.os.Fd
+}
+
+pub fn ArtifactLock.release(move lock: ArtifactLock) needs { std.sys.Fs } {
+    let ArtifactLock { descriptor } = move lock
+    // A child process can briefly hold this file open after a fork.
+    std.sys.Fs.lock(descriptor, .Unlock) ?? ()
+    std.sys.Fs.close_quiet(move descriptor)
+}
+
+/// A new artifact directory that is not public yet. Commit it or discard it.
+pub linear struct ArtifactTransaction {
+    destination: str
+    retained: str
+    lock: ArtifactLock
+}
+
+priv fn file_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        problem => if problem.kind is .NotFound { .None } else { fail deadlock.data.io_error(problem) }
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } fails { deadlock.data.Error } { file_kind(path)? is .Some(kind) && kind is .File }
+
+priv fn list_names(directory: str) -> Vec<str> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let listing = try { std.sys.Fs.list_lossless(directory)? } catch { problem => fail deadlock.data.io_error(problem) }
+    // A name that is not UTF-8 is not an artifact, so its replacement text is a safe description.
+    let names: Vec<str> = [entry.name.clone() for entry in listing.entries]
+    for name in listing.invalid { names.push(std.text.from_utf8_lossy(name)) }
+    names
+}
+
+priv fn rename_path(from: str, to: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    try { std.sys.Fs.rename(from, to)? } catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+/// Keeps the publication fixed from the final catalog check through the Steam write.
+pub fn lock_catalog(destination: str, selected: deadlock.guides.HeroBuildCatalog) -> ArtifactLock from {}
+    needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let (parent, name) = artifact_location(destination)?
+    let lock = lock_artifact_directory(parent, name)?
+    errdefer ArtifactLock.release(move lock)
+    recover_pending_artifacts(destination)?
+    if read_catalog(destination)? != selected {
+        fail deadlock.data.Error.new("The catalog changed during installation. Check $destination")
+    }
+    lock
+}
+
+/// Fails when the destination is unsafe or the staging directory is unavailable.
+pub fn ArtifactTransaction.new(destination: str) -> ArtifactTransaction from {}
+    needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let (parent, name) = artifact_location(destination)?
+    try { std.sys.Fs.make_dir_all(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
+    let lock = lock_artifact_directory(parent, name)?
+    errdefer ArtifactLock.release(move lock)
+    recover_pending_artifacts(destination)?
+    require_artifact_directory(destination)?
+    let retained = std.path.join(parent, "$RETAINED_PREFIX${deadlock.data.random_suffix()?}")
+    try {
+        std.sys.Fs.create_dir_mode(retained, 0o700)?
+        std.sys.Fs.create_dir(std.path.join(retained, "new"))?
+    } catch { problem => {
+        std.sys.Fs.remove_tree(retained) ?? ()
+        fail deadlock.data.io_error(problem)
+    } }
+    ArtifactTransaction { destination: destination.clone(), retained, lock: move lock }
+}
+
+/// The directory that receives the new artifacts.
+pub fn ArtifactTransaction.staged(transaction: ArtifactTransaction) -> str { std.path.join(transaction.retained, "new") }
+
+/// Removes the staged artifacts and releases the lock.
+pub fn ArtifactTransaction.discard(move transaction: ArtifactTransaction) needs { std.sys.Fs } {
+    let ArtifactTransaction { retained, lock, .. } = move transaction
+    std.sys.Fs.remove_tree(retained) ?? ()
+    ArtifactLock.release(move lock)
+}
+
+/// Completes an interrupted installation.
+///
+/// Fails when recovery files are invalid or the artifact lock is unavailable.
+pub fn recover_artifacts(destination: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let (parent, name) = artifact_location(destination)?
+    if file_kind(journal_path(parent, name))? is .None && file_kind(lock_path(parent, name))? is .None { return }
+    let lock = lock_artifact_directory(parent, name)?
+    defer ArtifactLock.release(move lock)
+    recover_pending_artifacts(destination)?
+}
+
+/// Completes an interrupted installation and checks that a new installation can replace
+/// the destination. Call it before a long generation, so a refusal comes first.
+///
+/// Fails when recovery fails or the destination holds other files.
+pub fn prepare_artifacts(destination: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let (parent, name) = artifact_location(destination)?
+    try { std.sys.Fs.make_dir_all(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
+    let lock = lock_artifact_directory(parent, name)?
+    defer ArtifactLock.release(move lock)
+    recover_pending_artifacts(destination)?
+    require_artifact_directory(destination)?
+}
+
+/// Replaces the destination with the staged directory.
+///
+/// Fails when the directory replacement or recovery fails.
+pub fn ArtifactTransaction.commit(move transaction: ArtifactTransaction)
+    needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let ArtifactTransaction { destination, retained, lock } = move transaction
+    defer ArtifactLock.release(move lock)
+    let had_previous = try { write_journal(destination, retained)? } catch { problem => {
+        std.sys.Fs.remove_tree(retained) ?? ()
+        fail problem
+    } }
+    // The journal now owns the retained directory.
+    if (try install_staged(destination, retained, had_previous)) is .Err(problem) {
+        if (try recover_pending_artifacts(destination)) is .Err(recovery) {
+            fail deadlock.data.Error.new("Artifact installation failed: ${problem.message}. Recovery failed: ${recovery.message}. Recovery files: $retained")
+        }
+        fail problem.context("Artifact installation failed. Recovery completed")
+    }
+    recover_pending_artifacts(destination)?
+}
+
+/// Records the replacement before the first rename. Returns whether a previous directory exists.
+priv fn write_journal(destination: str, retained: str) -> bool needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let staged = std.path.join(retained, "new")
+    require_artifact_directory(destination)?
+    require_artifact_directory(staged)?
+    let had_previous = file_kind(destination)?.is_some()
+    let (parent, name) = artifact_location(destination)?
+    deadlock.data.synchronize_directory(retained)?
+    let previous_digest = if catalog_digest(destination)? is .Some(digest) { deadlock.data.Json.text(digest) } else { deadlock.data.Json.Null }
+    deadlock.data.atomic_write_json(journal_path(parent, name), deadlock.data.Json.object([
+        ("schema_version", deadlock.data.Json.Unsigned(2)),
+        ("destination", deadlock.data.Json.text(name)),
+        ("directory", deadlock.data.Json.text(std.path.file_name(retained) ?? "")),
+        ("catalog_sha256", deadlock.data.Json.text(deadlock.data.file_sha256(std.path.join(staged, CATALOG_FILE))?)),
+        ("previous_sha256", move previous_digest),
+        ("had_previous", deadlock.data.Json.Bool(had_previous)),
+    ]))?
+    had_previous
+}
+
+priv fn install_staged(destination: str, retained: str, had_previous: bool) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let parent = deadlock.data.parent_directory(destination)
+    if had_previous {
+        let previous = std.path.join(retained, "previous")
+        rename_path(destination, previous)?
+        require_artifact_directory(previous)?
+        deadlock.data.synchronize_directory(retained)?
+        deadlock.data.synchronize_directory(parent)?
+    }
+    rename_path(std.path.join(retained, "new"), destination)?
+    deadlock.data.synchronize_directory(retained)?
+    deadlock.data.synchronize_directory(parent)?
+}
+
+/// Installation replaces the complete destination, so it must be absent, empty, or an
+/// artifact directory with a catalog. Other directories are user data.
+priv fn require_artifact_directory(destination: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let .Some(kind) = file_kind(destination)? else { return }
+    if !(kind is .Dir) { fail deadlock.data.Error.new("The artifact destination must be a directory. Check $destination") }
+    if list_names(destination)?.is_empty() { return }
+    let actual = artifact_files(destination)?
+    let catalog = std.path.join(destination, CATALOG_FILE)
+    let problems = actual.clone()
+    let reason = "has unexpected or modified files"
+    if !actual.contains(catalog) {
+        reason = "has other files and no hero-builds.json"
+    } else if is_file(catalog)? {
+        if (try read_documents(catalog)) is .Ok(documents) { check_artifact_files(destination, actual, documents, mut problems)? }
+    }
+    if problems.is_empty() { return }
+    let paths: Vec<str> = []
+    problems.for_each { path => paths.push(path.clone()) }
+    fail deadlock.data.Error.new("The artifact directory $destination $reason. Preserve these paths.\n${std.text.join(paths, "\n")}")
+}
+
+/// The catalog and the current Markdown text of each file name.
+priv struct CatalogDocuments {
+    catalog: deadlock.guides.HeroBuildCatalog
+    documents: std.BTreeMap<str, str>
+}
+
+priv fn read_documents(path: str) -> CatalogDocuments needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = deadlock.guides.HeroBuildCatalog.read(path)?
+    let documents = build_documents(catalog, false)?
+    CatalogDocuments { catalog: move catalog, documents: move documents }
+}
+
+/// Removes the verified files from the problems, and adds each modified or missing file.
+priv fn check_artifact_files(destination: str, actual: std.BTreeSet<str>, expected: CatalogDocuments, mut problems: std.BTreeSet<str>)
+    needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = std.path.join(destination, CATALOG_FILE)
+    let hashes: Vec<(str, deadlock.data.Json)> = [(CATALOG_FILE, deadlock.data.Json.text(deadlock.data.file_sha256(catalog)?))]
+    problems.remove(catalog)
+    let legacy: Option<std.BTreeMap<str, str>> = .None
+    for (name, text) in expected.documents.entries_cloned() {
+        let relative = "builds/$name.md"
+        let path = std.path.join(destination, relative)
+        let bytes: Vec<u8> = if actual.contains(path) && is_file(path)? { read_file(path)? } else { [] }
+        let matches = bytes == std.bytes.of_str(text)
+        if !matches {
+            if legacy is .None { legacy = .Some(build_documents(expected.catalog, true)?) }
+            if legacy is .Some(documents) && documents.get_cloned(name) is .Some(old) { matches = bytes == std.bytes.of_str(old) }
+        }
+        if matches { problems.remove(path) } else { problems.insert(path) }
+        hashes.push((relative, deadlock.data.Json.text(deadlock.data.sha256(bytes))))
+    }
+    let manifest = std.path.join(destination, MANIFEST_FILE)
+    if !actual.contains(manifest) || !is_file(manifest)? { return }
+    let .Ok(saved) = try deadlock.data.read_json(manifest) else { return }
+    let recorded = deadlock.data.Json.object(hashes.clone())
+    if saved == recorded {
+        problems.remove(manifest)
+        return
+    }
+    for (path, hash) in hashes {
+        let same = saved.get(path) is .Some(value) && value == hash
+        if !same { problems.insert(std.path.join(destination, path)) }
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    try { std.sys.Fs.read(path)? } catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+/// Renders the Markdown file of each hero, by file name without extension.
+///
+/// Fails when a build cannot be rendered, or when two heroes have the same file name.
+pub fn build_documents(catalog: deadlock.guides.HeroBuildCatalog, legacy: bool) -> std.BTreeMap<str, str> fails { deadlock.data.Error } {
+    let documents: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let owners: Map<str, u64> = Map.new()
+    for build in catalog.heroes {
+        let name = markdown_name(build.hero_name)
+        if owners.lookup(name) is .Some(owner) && owner != build.hero_id {
+            fail deadlock.data.Error.new("Different heroes have the same Markdown file name")
+        }
+        owners.insert(name.clone(), build.hero_id)
+        let text = documents.get_cloned(name) ?? ""
+        if !text.is_empty() { text.push("\n") }
+        text.push(if legacy { catalog.render_legacy_build_markdown(build)? } else { deadlock.guides.render_build_markdown(build, catalog)? })
+        documents.insert(name, text)
+    }
+    documents
+}
+
+/// Keeps ASCII letters and digits. A hyphen replaces each other character.
+priv fn markdown_name(hero_name: str) -> str {
+    let name = std.bytes.Bytes.new()
+    for character in hero_name.chars() {
+        let is_kept = character < 128 && std.text.is_ascii_alnum(character.to_u8())
+        name.push_byte(if is_kept { std.text.ascii_lower(character.to_u8()) } else { '-' })
+    }
+    name.to_str() ?? ""
+}
+
+priv fn artifact_files(directory: str) -> std.BTreeSet<str> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let files: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in list_names(directory)? {
+        let path = std.path.join(directory, name)
+        let is_directory = name == "builds" && file_kind(path)? is .Some(kind) && kind is .Dir
+        let documents: Vec<str> = if is_directory { list_names(path)? } else { [] }
+        for document in documents { files.insert(std.path.join(path, document)) }
+        if documents.is_empty() { files.insert(path) }
+    }
+    files
+}
+
+pub fn check_destination(destination: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    // A trailing slash can make the operating system follow the final link.
+    let (parent, name) = split_destination(destination)?
+    let path = std.path.join(parent, name)
+    if file_kind(path)? is .Some(kind) && kind is .Symlink {
+        let target = try { std.sys.Fs.read_link(path)? } catch { problem => fail deadlock.data.io_error(problem) }
+        fail deadlock.data.Error.new("The artifact directory is a symbolic link. Preserve $path and its target $target")
+    }
+}
+
+priv fn split_destination(destination: str) -> (str, str) fails { deadlock.data.Error } {
+    let end = destination.len()
+    while end > 1 && destination.byte(end - 1) == '/' { end -= 1 }
+    let path = destination[0..end].clone()
+    let name = std.path.file_name(path) ?? ""
+    if name.is_empty() || name == "." || name == ".." || name == "/" {
+        fail deadlock.data.Error.new("Specify an artifact directory with a final directory name")
+    }
+    (deadlock.data.parent_directory(path), name)
+}
+
+priv fn artifact_location(destination: str) -> (str, str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    check_destination(destination)?
+    split_destination(destination)?
+}
+
+priv fn lock_artifact_directory(parent: str, name: str) -> ArtifactLock from {} needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let descriptor = try { std.sys.Fs.open(lock_path(parent, name), .ReadWriteCreate)? } catch {
+        problem => fail deadlock.data.io_error(problem)
+    }
+    let lock = ArtifactLock { descriptor: move descriptor }
+    errdefer ArtifactLock.release(move lock)
+    if (try std.sys.Fs.lock(lock.descriptor, .ExclusiveNonBlocking)) is .Err(problem) {
+        let reason = if problem.kind is .WouldBlock { "try_lock failed because the operation would block" } else { deadlock.data.io_error(problem).message }
+        fail deadlock.data.Error.new("Cannot lock the artifact directory: $reason")
+    }
+    lock
+}
+
+priv fn lock_path(parent: str, name: str) -> str { std.path.join(parent, ".$name.lock") }
+priv fn journal_path(parent: str, name: str) -> str { std.path.join(parent, ".$name.transaction.json") }
+
+priv fn recover_pending_artifacts(destination: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let (parent, name) = artifact_location(destination)?
+    let journal = journal_path(parent, name)
+    let .Some(kind) = file_kind(journal)? else { return }
+    if !(kind is .File) { fail deadlock.data.Error.new("Artifact recovery journal must be a regular file") }
+    let record = deadlock.data.read_json(journal)?
+    let directory = deadlock.data.text(record, "directory")?.to_owned()
+    let recorded: Option<bool> = if record.get("had_previous") is .Some(value) { value.as_bool() } else { .None }
+    let .Some(had_previous) = recorded else { fail deadlock.data.Error.new("Artifact recovery journal has no previous-directory state") }
+    let version = schema_version(record)
+    let same_destination = record.get("destination") is .Some(value) && value == deadlock.data.Json.text(name)
+    if version != 1 && version != 2 || !same_destination || directory == name || !directory.starts_with(RETAINED_PREFIX) || directory.contains("/") {
+        fail deadlock.data.Error.new("Artifact recovery journal has an invalid identity")
+    }
+    let retained = std.path.join(parent, directory)
+    let previous = std.path.join(retained, "previous")
+    require_directory_or_missing(retained)?
+    require_directory_or_missing(destination)?
+    require_directory_or_missing(previous)?
+    if !had_previous && file_kind(previous)?.is_some() {
+        fail deadlock.data.Error.new("Artifact recovery journal contradicts the previous directory")
+    }
+    verify_recovery_state(destination, retained, record, had_previous)?
+    if had_previous && file_kind(destination)?.is_none() {
+        if file_kind(previous)?.is_none() { fail deadlock.data.Error.new("Previous artifact directory is missing during recovery") }
+        rename_path(previous, destination)?
+        deadlock.data.synchronize_directory(retained)?
+    }
+    deadlock.data.synchronize_directory(parent)?
+    if file_kind(retained)?.is_some() {
+        require_artifact_directory(destination)?
+        for entry in list_names(retained)? {
+            let path = std.path.join(retained, entry)
+            if entry != "previous" && entry != "new" { fail deadlock.data.Error.new("Unexpected recovery path $path") }
+            require_artifact_directory(path)?
+        }
+    }
+    try { std.sys.Fs.remove(journal)? } catch { problem => fail deadlock.data.io_error(problem) }
+    deadlock.data.synchronize_directory(parent)?
+    if file_kind(retained)?.is_some() {
+        try { std.sys.Fs.remove_tree(retained)? } catch { problem => fail deadlock.data.io_error(problem) }
+        deadlock.data.synchronize_directory(parent)?
+    }
+}
+
+priv fn schema_version(record: deadlock.data.Json) -> u64 {
+    if record.get("schema_version") is .Some(value) { value.as_u64() ?? 0 } else { 0 }
+}
+
+priv fn require_directory_or_missing(path: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if file_kind(path)? is .Some(kind) && !(kind is .Dir) {
+        fail deadlock.data.Error.new("The recovery path must be a directory. Check $path")
+    }
+}
+
+/// Empty previous directories have no catalog.
+priv fn catalog_digest(directory: str) -> Option<str> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let path = std.path.join(directory, CATALOG_FILE)
+    let .Some(kind) = file_kind(path)? else { return .None }
+    if !(kind is .File) { fail deadlock.data.Error.new("Expected a regular file at $path") }
+    .Some(deadlock.data.file_sha256(path)?)
+}
+
+pub fn read_catalog(directory: str) -> deadlock.guides.HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    check_destination(directory)?
+    let path = std.path.join(directory, CATALOG_FILE)
+    let .Some(digest) = catalog_digest(directory)? else { fail deadlock.data.Error.new("Missing catalog at $path") }
+    let manifest = std.path.join(directory, MANIFEST_FILE)
+    if file_kind(manifest)? is .Some(kind) {
+        let same = false
+        if kind is .File {
+            let saved = deadlock.data.read_json(manifest)?
+            same = saved.get(CATALOG_FILE) is .Some(value) && value == deadlock.data.Json.text(digest)
+        }
+        if !same { fail deadlock.data.Error.new("The catalog differs from the artifact record. Check $path and $manifest") }
+    }
+    deadlock.guides.HeroBuildCatalog.read(path)?
+}
+
+/// Identifies the two sides of each rename before recovery changes any path.
+priv fn verify_recovery_state(destination: str, retained: str, record: deadlock.data.Json, had_previous: bool)
+    needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let previous = std.path.join(retained, "previous")
+    let staged = std.path.join(retained, "new")
+    require_directory_or_missing(staged)?
+    let inconsistent = deadlock.data.Error.new("Cannot verify artifact recovery. Preserve these paths.\n$destination\n$previous\n$staged")
+    let has_destination = file_kind(destination)?.is_some()
+    let has_previous = file_kind(previous)?.is_some()
+    let has_staged = file_kind(staged)?.is_some()
+    let new_path = staged.clone()
+    let old_path = previous.clone()
+    if has_destination && !has_previous && has_staged && had_previous {
+        // The previous directory is still in place, or recovery restored it.
+        old_path = destination.clone()
+    } else if has_destination && !has_staged && has_previous == had_previous {
+        new_path = destination.clone()
+    } else if has_destination || !has_staged || has_previous != had_previous {
+        // In the remaining state, the process did not publish the new directory.
+        fail inconsistent
+    }
+    let .Some(digest) = catalog_digest(new_path)? else { fail inconsistent }
+    if schema_version(record) == 2 {
+        let old_digest = if catalog_digest(old_path)? is .Some(old) { deadlock.data.Json.text(old) } else { deadlock.data.Json.Null }
+        let same_new = record.get("catalog_sha256") is .Some(value) && value == deadlock.data.Json.text(digest)
+        let same_old = if record.get("previous_sha256") is .Some(value) { value == old_digest } else { old_digest.is_null() }
+        if !same_new || !same_old { fail inconsistent }
+    }
+    require_artifact_directory(new_path)?
+    require_artifact_directory(old_path)?
+}

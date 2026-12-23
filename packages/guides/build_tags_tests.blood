@@ -1,0 +1,73 @@
+namespace deadlock.guides
+
+priv fn tag_assets() -> Vec<deadlock.data.Json> {
+    let assets: Vec<deadlock.data.Json> = []
+    let classes: Vec<str> = [
+        "weapon", "spirit", "vitality", "damage", "utility", "healing", "crowd_control", "mobility", "melee", "headshots", "debuff",
+        "complexity_1", "complexity_2", "complexity_3",
+    ]
+    for index in 0..classes.len() {
+        assets.push(deadlock.data.Json.object([
+            ("class_name", .Text("citadel_build_tag_${classes[index]}")),
+            ("label", .Text("Label")),
+            ("id", .Unsigned(900 + index)),
+        ]))
+    }
+    assets
+}
+
+priv fn source_assets(imbue: str, property: str) -> deadlock.data.Json fails { deadlock.data.Error } {
+    deadlock.data.parse_json("""
+        [{"id":101,"type":"ability","hero":1,"class_name":"a","name":" Fire "},
+        {"id":10,"type":"upgrade","class_name":"b","name":"Key","cost":3200,"description":"Adds <b>lifesteal</b>","item_slot_type":"spirit",
+        "imbue":"$imbue","properties":{"$property":{"value":"+1.5"}}},
+        {"id":16,"type":"upgrade","class_name":"c","name":"Other","cost":800,"description":{"z":"Stuns","a":["enemy"]}}]
+        """)?
+}
+
+test "a tag catalog refuses missing and repeated tags" {
+    let assets = tag_assets()
+    assert BuildTagCatalog.from_assets(assets)?.require("citadel_build_tag_debuff")? == 910
+    let last = std.Vec.pop(mut assets)?
+    let missing = try BuildTagCatalog.from_assets(assets)
+    assert missing is .Err(problem) && problem.message == "Missing build tag: citadel_build_tag_complexity_3"
+    last.set("id", .Unsigned(900))
+    assets.push(move last)
+    let repeated = try BuildTagCatalog.from_assets(assets)
+    assert repeated is .Err(problem) && problem.message == "Build tag catalog repeats a class or identifier"
+    assets[13].set("id", .Unsigned(0))
+    let malformed = try BuildTagCatalog.from_assets(assets)
+    assert malformed is .Err(problem) && problem.message == "Build tag catalog contains a malformed tag"
+}
+
+test "tags name the first maximum ability, the key item, and the function" {
+    let catalog = BuildTagCatalog.from_assets(tag_assets())?
+    let build = sample_catalog()?.heroes[0].clone()
+    let assets = source_assets("imbue_active", "ImbuedTechPower")?
+    assign_build_tags(mut build, [], deadlock.data.array(assets)?, catalog)?
+    assert build.tag_ids == [101, 10, 905] && build.key_ability_name == .Some("Fire")
+    build.ability_ids = []
+    assign_build_tags(mut build, [], deadlock.data.array(assets)?, catalog)?
+    assert build.tag_ids == [10, 16, 905] && build.key_ability_name.is_none()
+}
+
+test "a focus needs a direct ability improvement" {
+    let build = sample_catalog()?.heroes[0].clone()
+    let assets = source_assets("imbue_active", "ImbuedTechPower")?
+    assign_build_focus(mut build, deadlock.data.array(assets)?)?
+    assert build.ability_focus == .Some(AbilityFocus { ability_id: 101, name: "Fire", supporting_item_ids: [10] })
+    assert build.title == "Fire + Item 10"
+    for (imbue, property) in [("imbue_modifier_value", "TechDamagePercent"), ("imbue_active", "AmmoReloadPercent"), ("other", "ImbuedTechPower")] {
+        let weak = source_assets(imbue, property)?
+        assign_build_focus(mut build, deadlock.data.array(weak)?)?
+        assert build.ability_focus.is_none() && build.title == "Fire Ball + Item 10"
+    }
+    build.key_item_id = 5
+    assert (try assign_build_focus(mut build, deadlock.data.array(assets)?)).is_err()
+}
+
+test "an effect phrase needs word boundaries" {
+    assert contains_effect_phrase("a heal, b", "heal") && contains_effect_phrase("heal", "heal")
+    assert contains_effect_phrase("heals heal", "heal")
+    assert !contains_effect_phrase("healer", "heal") && !contains_effect_phrase("éheal", "heal") && !contains_effect_phrase("heal2", "heal")
+}

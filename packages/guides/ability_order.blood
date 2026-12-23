@@ -1,0 +1,197 @@
+namespace deadlock.guides
+
+/// A hero has four abilities, and each one takes four upgrades.
+pub const ABILITY_COUNT: u64 = 4
+pub const UPGRADES_PER_ABILITY: u64 = 4
+/// A complete ability order has sixteen upgrades.
+pub const ABILITY_ORDER_LENGTH: u64 = 16
+
+/// Counts one more entry of the key and returns the new count.
+priv fn count_entry(mut counts: std.BTreeMap<u64, u64>, key: u64) -> u64 {
+    let count = (counts.get_cloned(key) ?? 0) + 1
+    counts.insert(key, count)
+    count
+}
+
+/// Returns true when the order upgrades four distinct positive abilities four times each.
+pub fn is_complete_ability_order(ability_ids: [u64]) -> bool {
+    if ability_ids.len() != ABILITY_ORDER_LENGTH { return false }
+    let counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for ability in ability_ids {
+        if ability == 0 || count_entry(mut counts, ability) > UPGRADES_PER_ABILITY { return false }
+    }
+    counts.len() == ABILITY_COUNT
+}
+
+pub fn first_fully_upgraded_ability(path: [u64]) -> u64 fails { deadlock.data.Error } {
+    if !is_complete_ability_order(path) {
+        fail deadlock.data.Error.new("Ability path is not a complete four-ability path")
+    }
+    let counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for id in path {
+        if count_entry(mut counts, id) == UPGRADES_PER_ABILITY { return id }
+    }
+    fail deadlock.data.Error.new("Ability path does not complete an ability")
+}
+
+/// A complete ability order and the matches that follow it to the end.
+@derive(Eq)
+pub struct AbilityPath {
+    pub ability_ids: Vec<u64>
+    pub matches: u64
+    /// The mean time of each upgrade, or an empty list if no valid times exist.
+    pub average_upgrade_times_s: Vec<f64>
+}
+
+/// The combined observations of one complete ability order.
+priv struct PathObservations {
+    ability_ids: Vec<u64>
+    matches: u64 = 0
+    timed_matches: f64 = 0.0
+    mean_times: Vec<f64> = []
+}
+
+priv struct Observation {
+    path: Vec<u64>
+    counts: deadlock.data.ObservationCounts
+}
+
+/// Selects the complete order with the most observed matches.
+///
+/// A count that exceeds the range for summation or weighting is an error.
+pub fn select_ability_path(rows: [deadlock.data.Json]) -> Option<AbilityPath> fails { deadlock.data.Error } {
+    let paths: Vec<PathObservations> = []
+    let positions: Map<str, u64> = Map.new()
+    for row in rows {
+        let .Some(observation) = parse_observation(row) else { continue }
+        if !is_complete_ability_order(observation.path) { continue }
+        let key = std.text.join(["$id" for id in observation.path], ",")
+        let position = positions.lookup(key) ?? paths.len()
+        if position == paths.len() {
+            positions.insert(move key, position)
+            paths.push(PathObservations { ability_ids: observation.path.clone() })
+        }
+        let matches = observation.counts.matches
+        if matches > std.u64.MAX - paths[position].matches {
+            fail deadlock.data.Error.new("Ability path count exceeds 64 bits")
+        }
+        paths[position].matches += matches
+        record_upgrade_times(mut paths[position], row, matches)?
+    }
+    if paths.is_empty() { return .None }
+    let best: u64 = 0
+    for index in 1..paths.len() {
+        // The order with the smallest first different ability wins a tie.
+        if paths[index].matches > paths[best].matches
+            || paths[index].matches == paths[best].matches && precedes(paths[index].ability_ids, paths[best].ability_ids) {
+            best = index
+        }
+    }
+    .Some(AbilityPath {
+        ability_ids: paths[best].ability_ids.clone(),
+        matches: paths[best].matches,
+        average_upgrade_times_s: paths[best].mean_times.clone(),
+    })
+}
+
+/// Compares two orders of equal length by their first different ability.
+priv fn precedes(first: [u64], second: [u64]) -> bool {
+    for index in 0..first.len() {
+        if first[index] != second[index] { return first[index] < second[index] }
+    }
+    false
+}
+
+/// Reads the upgrade times of a row. A row without sixteen valid times gives an empty list.
+priv fn read_upgrade_times(row: deadlock.data.Json) -> Vec<f64> {
+    let times: Vec<f64> = []
+    if row.get("avg_upgrade_times_s") is .Some(list) && list is .List(values) {
+        if values.len() != ABILITY_ORDER_LENGTH { return [] }
+        for value in values {
+            let .Some(time) = value.as_f64() else { return [] }
+            if !time.is_finite() || time < 0.0 { return [] }
+            times.push(time)
+        }
+    }
+    times
+}
+
+priv fn record_upgrade_times(mut path: PathObservations, row: deadlock.data.Json, matches: u64) fails { deadlock.data.Error } {
+    let times = read_upgrade_times(row)
+    if times.is_empty() { return }
+    let weight = deadlock.data.count_as_f64(matches)?
+    path.timed_matches += weight
+    while path.mean_times.len() < times.len() { path.mean_times.push(0.0) }
+    for index in 0..times.len() {
+        let mean = path.mean_times[index]
+        path.mean_times[index] = mean + (times[index] - mean) * (weight / path.timed_matches)
+    }
+}
+
+/// A sum of 64-bit counts that cannot overflow.
+@derive(Copy, Eq, Ord)
+priv struct WideCount {
+    high: u64 = 0
+    low: u64 = 0
+}
+
+/// Selects the first fully upgraded ability with the most support in the available orders.
+pub fn select_first_maximum(rows: [deadlock.data.Json]) -> Option<u64> {
+    let matches: std.BTreeMap<u64, WideCount> = std.BTreeMap.new()
+    for row in rows {
+        let .Some(observation) = parse_observation(row) else { continue }
+        let levels: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+        for ability in observation.path {
+            if count_entry(mut levels, ability) == UPGRADES_PER_ABILITY {
+                let total = matches.get_cloned(ability) ?? WideCount {}
+                let low = total.low.wrapping_add(observation.counts.matches)
+                let carry: u64 = if low < total.low { 1 } else { 0 }
+                matches.insert(ability, WideCount { high: total.high + carry, low })
+                break
+            }
+        }
+    }
+    let best: Option<u64> = .None
+    let best_count = WideCount {}
+    matches.for_each { ability, count =>
+        // The smallest identifier wins a tie.
+        if best.is_none() || count > best_count {
+            best = .Some(ability)
+            best_count = count
+        }
+    }
+    best
+}
+
+priv fn parse_observation(row: deadlock.data.Json) -> Option<Observation> {
+    let path: Vec<u64> = []
+    let ranks: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    if row.get("abilities") is .Some(list) && list is .List(values) {
+        if values.len() > ABILITY_ORDER_LENGTH { return .None }
+        for value in values {
+            let .Some(ability) = value.as_u64() else { return .None }
+            if ability == 0 || count_entry(mut ranks, ability) > UPGRADES_PER_ABILITY { return .None }
+            path.push(ability)
+        }
+    }
+    if path.is_empty() || ranks.len() > ABILITY_COUNT { return .None }
+    let .Some(matches) = member_u64(row, "matches") else { return .None }
+    let .Some(wins) = member_u64(row, "wins") else { return .None }
+    let .Some(losses) = member_u64(row, "losses") else { return .None }
+    let counts = deadlock.data.ObservationCounts { matches, wins, losses }
+    if (try counts.validate()).is_err() || matches == 0 { return .None }
+    .Some(Observation { path, counts })
+}
+
+/// Returns the signature and ultimate abilities for one hero, in ascending order without duplicates.
+pub fn hero_ability_ids(hero_id: u64, assets: [deadlock.data.Json]) -> Vec<u64> {
+    let ids: std.BTreeSet<u64> = std.BTreeSet.new()
+    for asset in assets {
+        let has_type = member_is(asset, "type", "ability")
+            && (member_is(asset, "ability_type", "signature") || member_is(asset, "ability_type", "ultimate"))
+        if has_type && belongs_to_hero(asset, hero_id) && member_u64(asset, "id") is .Some(id) {
+            if id > 0 { let _ = ids.insert(id) }
+        }
+    }
+    ids.to_vec_cloned()
+}

@@ -1,0 +1,132 @@
+namespace deadlock.steam
+
+/// Encodes a validated presentation as a Steam hero build.
+///
+/// Fails for an invalid build identity, ability order, or excessive output size.
+pub fn encode_hero_build(presentation: deadlock.guides.BuildPresentation, build_id: u64, account_id: u32, timestamp: u64) -> Vec<u8> fails { deadlock.data.Error } {
+    if build_id == 0 || account_id == 0 { fail deadlock.data.Error.new("Build and account IDs must be positive") }
+    let content = presentation.content()
+    let build = HeroBuild {
+        build_id: .Some(build_id),
+        hero_id: .Some(content.hero_id),
+        author_account_id: .Some(account_id.to_u64()),
+        timestamp: .Some(timestamp),
+        name: .Some(content.name.clone()),
+        description: .Some(content.description.clone()),
+        update_timestamp: .Some(0),
+        version: .Some(0),
+        source_build_id: .Some(0),
+        details: .Some(build_presentation_details(content)?),
+        tag_ids: content.tag_ids.to_vec(),
+        published: .Some(false),
+    }
+    let output = build.encode()
+    let _ = checked_total([output.len()])?
+    std.bytes.Bytes.into_vec(move output)
+}
+
+/// Puts a build in a Steam envelope. Fails when the envelope exceeds the binary size limit.
+pub fn wrap_hero_build(build: [u8]) -> Vec<u8> fails { deadlock.data.Error } {
+    let _ = checked_total([build.len()])?
+    let output = encode_envelope(build)
+    let _ = checked_total([output.len()])?
+    std.bytes.Bytes.into_vec(move output)
+}
+
+/// Compares two builds without their timestamps and default values.
+pub fn same_build_content(previous: [u8], current: [u8]) -> bool fails { deadlock.data.Error } {
+    comparable_build(previous)? == comparable_build(current)?
+}
+
+priv fn comparable_build(bytes: [u8]) -> HeroBuild fails { deadlock.data.Error } {
+    let build = decode_hero_build(bytes)?
+    build.timestamp = .None
+    omit_zero(mut build.update_timestamp)
+    omit_zero(mut build.version)
+    omit_zero(mut build.source_build_id)
+    omit_false(mut build.published)
+    normalize_details(mut build.details)
+    build
+}
+
+pub fn matches_presentation(bytes: [u8], presentation: deadlock.guides.BuildPresentation) -> bool fails { deadlock.data.Error } {
+    let installed = decode_hero_build(bytes)?
+    let expected = presentation.content()
+    let expected_details: Option<Details> = .Some(build_presentation_details(expected)?)
+    normalize_details(mut expected_details)
+    normalize_details(mut installed.details)
+    installed.hero_id == .Some(expected.hero_id)
+        && installed.description == .Some(expected.description.clone())
+        && installed.tag_ids == expected.tag_ids.to_vec()
+        && installed.details == expected_details
+}
+
+/// Steam may omit optional scalar fields whose value equals the protobuf default.
+priv fn normalize_details(mut value: Option<Details>) {
+    let .Some(details) = std.mem.take(mut value) else { return }
+    for category in mut details.categories {
+        omit_empty(mut category.description)
+        omit_false(mut category.optional)
+        for item in mut category.items { omit_empty(mut item.annotation) }
+    }
+    if std.mem.take(mut details.abilities) is .Some(order) {
+        let abilities = order
+        for purchase in mut abilities.purchases { omit_empty(mut purchase.annotation) }
+        details.abilities = .Some(move abilities)
+    }
+    value = .Some(move details)
+}
+
+priv fn omit_zero(mut field: Option<u64>) { if field is .Some(0) { field = .None } }
+
+priv fn omit_false(mut field: Option<bool>) { if field is .Some(false) { field = .None } }
+
+priv fn omit_empty(mut field: Option<str>) { if field is .Some("") { field = .None } }
+
+priv fn build_presentation_details(content: deadlock.guides.PresentationContent) -> Details fails { deadlock.data.Error } {
+    let details = Details { categories: [build_category(category) for category in content.categories] }
+    if content.abilities is .Some(abilities) { details.abilities = .Some(build_ability_order(abilities)?) }
+    details
+}
+
+priv fn build_item_modification(value: deadlock.guides.PresentationItem) -> ItemModification {
+    ItemModification {
+        item_id: .Some(value.item_id),
+        annotation: .Some(value.annotation.clone()),
+        required_flex_slots: value.required_flex_slots,
+        sell_priority: value.sell_priority,
+        imbue_target_ability_id: value.imbue_target_ability_id,
+    }
+}
+
+priv fn build_category(value: deadlock.guides.PresentationCategory) -> Category {
+    Category {
+        items: [build_item_modification(item) for item in value.items],
+        name: .Some(value.name.clone()),
+        description: .Some(value.description.clone()),
+        width: .Some(value.width),
+        height: .Some(value.height),
+        optional: .Some(value.optional),
+    }
+}
+
+priv fn build_ability_order(value: deadlock.guides.PresentationAbilities) -> AbilityOrder fails { deadlock.data.Error } {
+    let counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let purchases: Vec<AbilityPurchase> = []
+    for ability_id in value.ability_ids {
+        let count = counts.get_cloned(ability_id) ?? 0
+        let (currency_type, delta): (u32, i64) = match count {
+            0 => (2, -1),
+            1 => (1, -1),
+            2 => (1, -2),
+            3 => (1, -5),
+            _ => fail deadlock.data.Error.new("Ability order contains more than four purchases for one ability"),
+        }
+        counts.insert(ability_id, count + 1)
+        let annotation: Option<str> = if purchases.is_empty() { .Some(value.annotation.clone()) } else { .None }
+        purchases.push(AbilityPurchase {
+            ability_id: .Some(ability_id), currency_type: .Some(currency_type), delta: .Some(delta), annotation,
+        })
+    }
+    AbilityOrder { purchases: move purchases }
+}

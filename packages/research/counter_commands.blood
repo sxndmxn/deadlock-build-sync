@@ -1,0 +1,189 @@
+/// The commands that test item groups against the enemy team.
+namespace deadlock.research
+
+const SPIRIT_DEFENSE: str = "Spirit Shielding,Enchanter's Emblem,Spirit Resilience,Counterspell,Witchmail,Dispel Magic"
+const WEAPON_DEFENSE: str = "Weapon Shielding,Battle Vest,Bullet Resilience,Metal Skin,Plated Armor,Return Fire"
+
+/// Tests whether defensive items win more against the matching enemy damage type.
+///
+/// Options: `[SPIRIT_ITEMS WEAPON_ITEMS]`. The options are comma-separated item names that
+/// replace the default groups. The output has one line for each phase.
+/// A positive spirit defense coefficient and a negative weapon defense coefficient
+/// agree with the hypothesis.
+priv fn run_estimate_counter_interactions(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    if options.len() != 0 && options.len() != 2 {
+        fail deadlock.data.Error.new("Usage: estimate_counter_interactions RUN_DIRECTORY [SPIRIT_ITEMS WEAPON_ITEMS]")
+    }
+    let spirit_items = if options.is_empty() { SPIRIT_DEFENSE } else { options[0] }
+    let weapon_items = if options.is_empty() { WEAPON_DEFENSE } else { options[1] }
+    write_line("phase_s\tspirit_defense\tstandard_error\tweapon_defense\tstandard_error\tobservations")?
+    for result in estimate_counter_interactions(paths, deadlock.analysis.ExtractionResources {}, spirit_items.split(","), weapon_items.split(","))? {
+        let spirit = "${fixed(result.spirit_defense.coefficient, 4)}\t${fixed(result.spirit_defense.standard_error, 4)}"
+        let weapon = "${fixed(result.weapon_defense.coefficient, 4)}\t${fixed(result.weapon_defense.standard_error, 4)}"
+        write_line("${result.phase_s}\t$spirit\t$weapon\t${result.observations}")?
+    }
+}
+
+/// Tests whether item groups win more when the enemy team owns more of a set of items.
+///
+/// Options: `CONDITION_CLASSES GROUP_CLASSES... [hero-terms]`. Each class list is comma-separated
+/// item class names. The condition is the share of enemy item cost in the condition items at the
+/// landmark, standardized within the phase. The model also adjusts for the enemy spirit share.
+/// The output has one line for each phase and group.
+priv fn run_estimate_enemy_item_counters(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let hero_terms = options.len() > 1 && options[options.len() - 1] == "hero-terms"
+    let end = if hero_terms { options.len() - 1 } else { options.len() }
+    if end < 2 { fail deadlock.data.Error.new("Usage: estimate_enemy_item_counters RUN_DIRECTORY CONDITION_CLASSES GROUP_CLASSES... [hero-terms]") }
+    let groups: Vec<Vec<str>> = []
+    for index in 1..end { groups.push(options[index].split(",")) }
+    write_line("phase_s\tgroup\tcoefficient\tstandard_error\tz\tobservations")?
+    for result in estimate_enemy_item_counters(paths, deadlock.analysis.ExtractionResources {}, options[0].split(","), groups, hero_terms)? {
+        for group in 0..result.interactions.len() {
+            let value: deadlock.analysis.CoefficientEstimate = result.interactions[group]
+            write_line("${result.phase_s}\t$group\t${interaction_columns(value, 1)}\t${result.observations}")?
+        }
+    }
+}
+
+/// The coefficient, its standard error, and its z value.
+priv fn interaction_columns(value: deadlock.analysis.CoefficientEstimate, z_decimals: u64) -> str {
+    "${fixed(value.coefficient, 4)}\t${fixed(value.standard_error, 4)}\t${fixed(value.coefficient / value.standard_error, z_decimals)}"
+}
+
+/// Repeats the counter test after the team conditions are moved to other teams at random.
+///
+/// Options: `REPETITIONS`. The output has one line for each z value. With correct standard
+/// errors, about 5% of the z values are beyond ±2.
+priv fn run_measure_counter_placebo(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let usage = "Usage: measure_counter_placebo RUN_DIRECTORY REPETITIONS"
+    if options.len() != 1 { fail deadlock.data.Error.new(usage) }
+    let seeds = list_seeds(parse_count(options[0], usage)?)
+    write_line("seed\tphase_s\tterm\tz")?
+    for result in measure_counter_placebo(paths, deadlock.analysis.ExtractionResources {}, seeds)? {
+        for term in 0..result.z_values.len() { write_line("${result.seed}\t${result.phase_s}\t$term\t${fixed(result.z_values[term], 3)}")? }
+    }
+}
+
+/// Measures the counter item groups in time windows of one extracted run.
+///
+/// Options: `WINDOWS [hero-terms]`. The output has one line for each window, group, and phase.
+/// A positive coefficient means that the group wins more against its damage type.
+priv fn run_measure_counter_windows(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let usage = "Usage: measure_counter_windows RUN_DIRECTORY WINDOWS [hero-terms]"
+    let hero_terms = options.len() == 2 && options[1] == "hero-terms"
+    if options.len() != 1 && !hero_terms { fail deadlock.data.Error.new(usage) }
+    let windows = parse_count(options[0], usage)?
+    write_line("window\tmatches\ttarget\tphase_s\tcoefficient\tstandard_error\tobservations")?
+    for window in measure_counter_windows(paths, deadlock.analysis.ExtractionResources {}, windows, hero_terms)? {
+        for evidence in window.evidence {
+            for phase in evidence.phases {
+                let model = "${fixed(phase.coefficient, 4)}\t${fixed(phase.standard_error, 4)}\t${phase.observations}"
+                write_line("${window.window}\t${window.matches}\t${evidence.target.label()}\t${phase.phase_s}\t$model")?
+            }
+        }
+    }
+}
+
+/// Tests whether item groups win less or more against specific enemy heroes (E38).
+///
+/// Options: `HERO_IDS GROUP_CLASSES... [hero=ID] [parity=0|1] [placebo=REPETITIONS] [screen]`.
+/// `HERO_IDS` is a comma-separated list of enemy hero identifiers. Its condition is the count of
+/// these heroes in the enemy team, standardized within the phase. Each group is a
+/// comma-separated list of item class names. `hero=ID` uses the states of one hero only.
+/// `parity=0` or `parity=1` uses only the matches with an even or odd identifier.
+/// `placebo=REPETITIONS` repeats the test after the enemy teams move to other teams at random.
+/// `screen` ignores `HERO_IDS` and tests each enemy hero alone, on all matches and on the even
+/// and odd match halves.
+priv fn run_estimate_enemy_hero_counters(paths: deadlock.analysis.RunPaths, options: [str])
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let usage = "Usage: estimate_enemy_hero_counters RUN_DIRECTORY HERO_IDS GROUP_CLASSES... [hero=ID] [parity=0|1] [placebo=REPETITIONS] [screen]"
+    if options.is_empty() { fail deadlock.data.Error.new(usage) }
+    let request = EnemyHeroTest { standardize: true, groups: [] }
+    let repetitions: u64 = 0
+    let screen = false
+    for option in options[1..] {
+        if (try option.strip_prefix("hero=")).ok() is .Some(value) {
+            request.hero_id = .Some(parse_count(value, usage)?)
+        } else if (try option.strip_prefix("parity=")).ok() is .Some(value) {
+            request.match_parity = .Some(parse_count(value, usage)? % 2)
+        } else if (try option.strip_prefix("placebo=")).ok() is .Some(value) {
+            repetitions = parse_count(value, usage)?
+        } else if option == "screen" {
+            screen = true
+        } else {
+            request.groups.push(option.split(","))
+        }
+    }
+    if request.groups.is_empty() { fail deadlock.data.Error.new(usage) }
+    let study = EnemyHeroStudy.load(paths, deadlock.analysis.ExtractionResources {})?
+    if screen {
+        request.standardize = false
+        run_screen(study, request)?
+        return
+    }
+    let selected = deadlock.analysis.ItemSet {}
+    for value in options[0].split(",") { selected.insert(parse_count(value, usage)?) }
+    request.conditions = [move selected]
+    write_line("test\tphase_s\tgroup\tcoefficient\tstandard_error\tz\tobservations")?
+    print_results("real", study.measure(request)?, [])?
+    for seed in 1..=repetitions {
+        request.placebo_seed = .Some(seed)
+        print_results("placebo-$seed", study.measure(request)?, [])?
+    }
+}
+
+/// Tests each enemy hero alone, on all matches and on each match half.
+priv fn run_screen(study: EnemyHeroStudy, base: EnemyHeroTest)
+    needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    let enemies = study.hero_ids().ids
+    let request = base.clone()
+    request.conditions = [deadlock.analysis.ItemSet { ids: [hero] } for hero in enemies]
+    write_line("test\tphase_s\tenemy_hero_id\tgroup\tcoefficient\tstandard_error\tz\tobservations")?
+    // The screen uses its own match halves in place of the parity option.
+    request.match_parity = .None
+    print_results("all", study.measure(request)?, enemies)?
+    request.match_parity = .Some(0)
+    let even = study.measure(request)?
+    print_results("even", even, enemies)?
+    request.match_parity = .Some(1)
+    let odd = study.measure(request)?
+    print_results("odd", odd, enemies)?
+    let pairs: Vec<(f64, f64)> = []
+    for phase in 0..std.num.min(even.len(), odd.len()) {
+        for condition in 0..enemies.len() {
+            for group in 0..request.groups.len() {
+                pairs.push((even[phase].interactions[condition][group].coefficient, odd[phase].interactions[condition][group].coefficient))
+            }
+        }
+    }
+    write_line("# halves: ${pairs.len()} pairs, correlation ${fixed(correlate_halves(pairs)?, 3)}")?
+}
+
+/// Prints one line for each interaction. A screen gives the enemy hero of each condition.
+priv fn print_results(name: str, results: [EnemyHeroResult], enemies: [u64]) needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    for result in results {
+        for condition in 0..result.interactions.len() {
+            let prefix = if enemies.is_empty() { "$name\t${result.phase_s}" } else { "$name\t${result.phase_s}\t${enemies[condition]}" }
+            for group in 0..result.interactions[condition].len() {
+                let value: deadlock.analysis.CoefficientEstimate = result.interactions[condition][group]
+                write_line("$prefix\t$group\t${interaction_columns(value, 2)}\t${result.observations}")?
+            }
+        }
+    }
+}
+
+/// The sums of the means are divided by the count.
+priv fn correlate_halves(pairs: [(f64, f64)]) -> f64 fails { deadlock.data.Error } {
+    let count = deadlock.data.count_as_f64(std.num.max(pairs.len(), 1))?
+    let first_sum = -0.0
+    let second_sum = -0.0
+    for (first, second) in pairs {
+        first_sum += first
+        second_sum += second
+    }
+    correlate_from(pairs, first_sum / count, second_sum / count)
+}

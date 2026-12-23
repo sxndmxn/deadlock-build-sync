@@ -1,0 +1,211 @@
+namespace deadlock.analysis
+
+priv fn create_item(id: u64, tier: u64, cost: u64) -> ItemAsset {
+    ItemAsset { item_id: id, item_name: "Item $id", class_name: "item_$id", tier, cost, slot: "weapon", is_active: false, component_items_json: "[]" }
+}
+
+priv fn create_items() -> ItemCatalog fails { deadlock.data.Error } {
+    let ids: Vec<u64> = [1, 2, 3, 10, 11, 12, 20, 21, 22, 30, 31, 32, 40, 41, 42]
+    ItemCatalog.new([create_item(id, if id < 10 { 1 } else { 3 }, if id < 10 { 800 } else { 3200 }) for id in ids])?
+}
+
+priv fn item_adoption(id: u64, phase: u64) -> f64 {
+    if id < 10 { return 1.0 }
+    if phase == 540 { return 0.0 }
+    if id < 20 { return 0.7 }
+    // The shared item of the three strategies is too rare to be a key item.
+    if id == 22 { 0.02 } else { 0.15 }
+}
+
+priv fn create_effects(catalog: ItemCatalog, hero_id: u64) -> std.BTreeMap<(u64, u64), HeroLandmarkEffects> {
+    let table: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
+    let count = catalog.items.len()
+    for phase in PHASES {
+        table.insert((hero_id, phase), HeroLandmarkEffects {
+            effects: std.Vec.filled<f64>(count, 0.1), adoption: [item_adoption(item.item_id, phase) for item in catalog.items],
+            owner_win_rates: std.Vec.filled<f64>(count, 0.5), inventory: InventoryEffects {},
+            median_spend: if phase == 540 { 2400 } else { 12_000 }, observations: 360,
+        })
+    }
+    table
+}
+
+/// Adds the states of players who own one item group at the late phases.
+priv fn add_group_states(mut states: Vec<LandmarkState>, groups: [Vec<u64>], owners: u64, fold: str, first_match: u64) {
+    for group in 0..groups.len() {
+        for owner in 0..owners {
+            for landmark_s in PHASES {
+                let item_ids: Vec<u64> = [1, 2, 3]
+                if landmark_s > 540 { for id in groups[group] { item_ids.push(id) } }
+                states.push(LandmarkState {
+                    match_id: first_match + group * owners + owner, player_slot: 0, team_id: 0, hero_id: 1, fold: fold.clone(), landmark_s,
+                    won: owner % 2 == 0, average_badge: 80, net_worth: 15_000, owned_cost: 12_000, team_lead: 0.0,
+                    item_ids: move item_ids, enemy_inventory: 0, enemy_spirit_share: 0.4,
+                })
+            }
+        }
+    }
+}
+
+priv fn separate_groups() -> Vec<Vec<u64>> { [[10, 11, 12], [20, 21, 22], [30, 31, 32]] }
+
+priv fn shared_groups() -> Vec<Vec<u64>> { [[20, 21, 22], [30, 31, 22], [40, 41, 22]] }
+
+priv fn all_positions(states: [LandmarkState]) -> Vec<u64> { [index for index in 0..states.len()] }
+
+priv fn no_medians() -> std.BTreeMap<(u64, u64), PurchaseMedian> { std.BTreeMap.new() }
+
+priv fn default_rule() -> VariantSelection { VariantSelection.from_rules(deadlock.guides.BuildRules {}) }
+
+priv fn require_main(effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog) -> AssembledBuild fails { deadlock.data.Error } {
+    let .Some(main) = assemble_build(1, effects, catalog, no_medians(), ItemScoring {}) else { fail deadlock.data.Error.new("The main build is missing") }
+    main
+}
+
+priv fn same_phase_sets(first: AssembledBuild, second: AssembledBuild) -> bool {
+    if first.phase_sets.len() != second.phase_sets.len() { return false }
+    for index in 0..first.phase_sets.len() {
+        if first.phase_sets[index].phase_s != second.phase_sets[index].phase_s || first.phase_sets[index].items != second.phase_sets[index].items { return false }
+    }
+    true
+}
+
+test "the selector finds separate strategies in any row order" {
+    let catalog = create_items()?
+    let effects = create_effects(catalog, 1)
+    let main = require_main(effects, catalog)?
+    let states: Vec<LandmarkState> = []
+    add_group_states(mut states, separate_groups(), 120, "development", 0)
+    let positions = all_positions(states)
+    let reversed: Vec<u64> = [states.len() - 1 - index for index in 0..states.len()]
+    for order in [positions, reversed] {
+        let variants = select_item_variants(1, states, order, effects, catalog, no_medians(), main, default_rule())?.selected
+        let keys: Vec<u64> = [variant.build.key_item_id for variant in variants]
+        assert keys == [20, 30]
+        // Repeated landmarks do not increase the owner count.
+        for variant in variants { assert variant.owners == 120 }
+    }
+    // One observed strategy gives no additional build.
+    let single = select_states(states) { state => state.match_id < 120 }
+    assert select_item_variants(1, states, single, effects, catalog, no_medians(), main, default_rule())?.selected.is_empty()
+}
+
+test "a variant uses only the items of its own owners" {
+    let catalog = create_items()?
+    let effects = create_effects(catalog, 1)
+    let states: Vec<LandmarkState> = []
+    add_group_states(mut states, separate_groups(), 120, "development", 0)
+    let keys: [u64; 2] = [20, 30]
+    for key in keys {
+        let (_, variant) = describe_item_variant(1, key, states, all_positions(states), effects, catalog, no_medians())?
+        let .Some(built) = move variant else { fail deadlock.data.Error.new("The variant is missing") }
+        let expensive: Vec<u64> = [item.item_id for item in built.build.core if item.tier >= 3]
+        assert expensive == [key, key + 1, key + 2]
+        for item in built.build.situational {
+            for core in built.build.core { assert core.item_id != item.item_id }
+        }
+        assert built.build.phase_sets[0].phase_s == 540 && built.build.phase_sets[0].items.ids == [1, 2, 3]
+    }
+    for index in 0..states.len() { states[index].hero_id = 2 }
+    let (_, foreign) = describe_item_variant(1, 20, states, all_positions(states), effects, catalog, no_medians())?
+    assert foreign.is_none()
+    // 60 owners in two copies stay 60 owners.
+    let sparse: Vec<LandmarkState> = []
+    add_group_states(mut sparse, separate_groups(), 60, "development", 0)
+    add_group_states(mut sparse, separate_groups(), 60, "development", 0)
+    let (_, repeated) = describe_item_variant(1, 20, sparse, all_positions(sparse), effects, catalog, no_medians())?
+    assert repeated.is_none()
+}
+
+/// Returns the gates of the three key items.
+priv fn key_gates(result: VariantResult) -> Vec<VariantGate> {
+    [candidate.gate for candidate in result.candidates if candidate.item_id == 20 || candidate.item_id == 30 || candidate.item_id == 40]
+}
+
+test "the distinct items and the cost share decide the selection" {
+    let catalog = create_items()?
+    let effects = create_effects(catalog, 1)
+    let main = require_main(effects, catalog)?
+    let states: Vec<LandmarkState> = []
+    add_group_states(mut states, shared_groups(), 120, "development", 1000)
+    let positions = all_positions(states)
+    let rule = default_rule()
+    assert !VariantSelection { minimum_separation: 0.0, ..rule }.is_distinct(main, main, catalog)
+    let result = select_item_variants(1, states, positions, effects, catalog, no_medians(), main, rule)?
+    assert key_gates(result) == [.Selected, .Selected, .BuildLimit]
+    for candidate in result.candidates {
+        if candidate.item_id == 20 { assert candidate.separation_minimum == .Some(1.0) }
+        if candidate.item_id == 40 { assert std.f64.abs((candidate.separation_minimum ?? 0.0) - 0.8) < 1e-9 }
+    }
+    let strict_items = VariantSelection { minimum_distinct_items: 3, ..rule }
+    let strict_share = VariantSelection { minimum_separation: 0.9, ..rule }
+    for strict in [strict_items, strict_share] {
+        assert key_gates(select_item_variants(1, states, positions, effects, catalog, no_medians(), main, strict)?) == [.Selected, .Similar, .Similar]
+    }
+}
+
+test "production drops a strategy that all folds make similar" {
+    let catalog = create_items()?
+    let effects = create_effects(catalog, 1)
+    let states: Vec<LandmarkState> = []
+    let groups = shared_groups()
+    add_group_states(mut states, groups[..2], 120, "development", 1000)
+    // Test players own the second key item with the items of the first strategy.
+    add_group_states(mut states, [[20, 21, 22, 30]], 200, TEST_FOLD, 5000)
+    let positions = all_positions(states)
+    let rule = default_rule()
+    let development = select_development_builds(1, states, positions, effects, catalog, no_medians(), rule)?
+    let assembly = refit_builds(1, states, positions, effects, catalog, no_medians(), rule, development.variants)?
+    let installed: Vec<u64> = [variant.build.key_item_id for variant in assembly.variants]
+    assert installed == [20] && !assembly.generic
+    assert assembly.dropped.len() == 1 && assembly.dropped[0].0 == 30 && assembly.dropped[0].1 == .Similar
+}
+
+test "a hero without effects gets the generic build" {
+    provide { std.sys.Host } {
+        let catalog = create_items()?
+        let own = create_effects(catalog, 1)
+        let generic = create_effects(catalog, ALL_HEROES)
+        assert assemble_build(2, generic, catalog, no_medians(), ItemScoring {}).is_none()
+        assert assemble_fallback_build(2, own, catalog, no_medians()).is_none()
+        let .Some(fallback) = assemble_fallback_build(2, generic, catalog, no_medians()) else { fail deadlock.data.Error.new("The generic build is missing") }
+        assert same_phase_sets(fallback, require_main(own, catalog)?)
+        let artifact = read_catalog_fixture()?
+        artifact.schema_version = deadlock.guides.HERO_BUILD_SCHEMA_VERSION
+        artifact.method = deadlock.guides.HERO_BUILD_METHOD
+        artifact.rules = .Some(deadlock.guides.BuildRules {})
+        artifact.heroes[0].hero_id = 2
+        artifact.heroes[0].generic = true
+        artifact.heroes[0].evaluation = deadlock.guides.BuildEvaluation { agreement_coefficient: 0.0, standard_error: 0.0, observations: 0, confidence: .Limited }
+        artifact.heroes[0].ability_focus = .None
+        artifact.heroes[0].core = fallback.core.clone()
+        artifact.heroes[0].situational = fallback.situational.clone()
+        artifact.heroes[0].key_item_id = fallback.key_item_id
+        artifact.heroes[0].power_spike_net_worth = 0
+        attach_item_statistics(mut artifact.heroes[0], HeroItemStatistics { purchases: std.BTreeMap.new(), hero_matches: std.BTreeMap.new() })?
+        artifact.validate()?
+    }
+}
+
+test "a build obeys the inventory limits and the upgrade order" {
+    let items: Vec<ItemAsset> = []
+    for id in 1..=18 {
+        let item = create_item(id, if id == 3 { 3 } else { 1 }, 800)
+        item.is_active = id >= 4 && id <= 9
+        if id == 2 || id == 3 { item.component_items_json = "[\"item_${id - 1}\"]" }
+        items.push(item)
+    }
+    let catalog = ItemCatalog.new(move items)?
+    let effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
+    for phase in PHASES {
+        effects.insert((1, phase), HeroLandmarkEffects {
+            effects: [if index == 2 { 0.5 } else { 0.1 } for index in 0..18], adoption: std.Vec.filled<f64>(18, 0.8),
+            owner_win_rates: std.Vec.filled<f64>(18, 0.5), inventory: InventoryEffects {}, median_spend: 20_000, observations: 360,
+        })
+    }
+    for set in require_main(effects, catalog)?.phase_sets {
+        assert set.items.len() == (if set.phase_s == PHASES[0] { 9 } else { 12 })
+        assert set.items.contains(3) && !set.items.contains(1) && !set.items.contains(2)
+        assert [id for id in set.items.ids if id >= 4 && id <= 9].len() == 4
+    }
+}

@@ -1,0 +1,353 @@
+/// Compares the purchases from public builds with the generated builds of each hero.
+///
+/// Only the development matches can change the contents of a candidate.
+/// The test matches decide whether the hero gets the candidate.
+namespace deadlock.analysis
+
+/// The comparison report in the `raw` directory of a run.
+pub const COMMUNITY_COMPARISON_FILE: str = "community-comparison.json"
+const COMMUNITY_MINIMUM_PLAYERS: u64 = 20
+
+/// An installed build and its purchase order from the development fold.
+pub struct GeneratedBuild {
+    pub build: deadlock.guides.HeroBuild
+    pub development: Option<AssembledBuild>
+}
+
+/// The run data for the assembly and the test of the candidates.
+pub struct CommunityContext {
+    pub states: [LandmarkState]
+    pub catalog: ItemCatalog
+    /// The item effects and the purchase medians of the development fold.
+    pub effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>
+    pub medians: std.BTreeMap<(u64, u64), PurchaseMedian>
+    pub selection: VariantSelection
+}
+
+/// The development matches of one hero with one public build.
+struct CommunitySample {
+    hero_id: u64
+    hero_build_id: u64
+    matches: u64
+    players: u64
+    wins: u64
+    hero_matches: u64
+    hero_wins: u64
+    match_ids: Vec<u64>
+}
+
+fn CommunitySample.from_json(row: deadlock.data.Json) -> CommunitySample fails { deadlock.data.Error } {
+    let match_ids: Vec<u64> = []
+    for value in deadlock.data.array(deadlock.data.field(row, "match_ids")?)? {
+        let .Some(id) = value.as_u64() else { fail deadlock.data.Error.new("Invalid match identifier") }
+        match_ids.push(id)
+    }
+    CommunitySample {
+        hero_id: deadlock.data.integer(row, "hero_id")?,
+        hero_build_id: deadlock.data.integer(row, "hero_build_id")?,
+        matches: deadlock.data.integer(row, "matches")?,
+        players: deadlock.data.integer(row, "players")?,
+        wins: deadlock.data.integer(row, "wins")?,
+        hero_matches: deadlock.data.integer(row, "hero_matches")?,
+        hero_wins: deadlock.data.integer(row, "hero_wins")?,
+        match_ids: move match_ids,
+    }
+}
+
+/// Returns true for a sample with sufficient matches and players and a win rate above the hero average.
+fn CommunitySample.has_support(sample: CommunitySample) -> bool {
+    sample.match_ids.len() == sample.matches && sample.matches >= MINIMUM_OBSERVATIONS
+        && sample.players >= COMMUNITY_MINIMUM_PLAYERS && sample.wins * sample.hero_matches > sample.hero_wins * sample.matches
+}
+
+/// Assembles a build from the development purchases of the sample. Each phase needs sufficient observations.
+priv fn CommunitySample.assemble(sample: CommunitySample, development: [u64], context: CommunityContext) -> Option<AssembledBuild>
+    fails { deadlock.data.Error } {
+    let matches: Set<u64> = Set.new()
+    for id in sample.match_ids { matches.insert(id) }
+    let rows = filter_states(context.states, development) { state => matches.contains(state.match_id) }
+    let effects = condition_item_adoption(sample.hero_id, context.states, rows, context.effects, context.catalog)?
+    for phase in PHASES {
+        if effects.get_view((sample.hero_id, phase)) is .None { return .None }
+    }
+    assemble_build(sample.hero_id, effects, context.catalog, context.medians, ItemScoring {})
+}
+
+/// Returns the required score. It limits the normal upper tail to the original threshold divided by the number of candidates.
+fn required_score(comparisons: u64) -> f64 {
+    std.f64.sqrt(4.0 + 2.0 * std.f64.ln(std.num.max(comparisons, 1).to_f64()))
+}
+
+/// Returns true when a candidate wins against the main build and against a leading generated alternative.
+fn supports_promotion(score: f64, incumbent: Option<f64>, direct: Option<f64>, required: f64) -> bool {
+    if !score.is_finite() || score < required { return false }
+    let .Some(other) = incumbent else { return true }
+    if direct is .Some(z) { score > other && z.is_finite() && z >= required } else { false }
+}
+
+/// The result of one candidate. The names are part of the report.
+@derive(Copy, Eq)
+enum CommunityDecision {
+    InsufficientPurchases
+    SimilarToMain
+    InsufficientTest
+    BelowThreshold
+    NoDirectAdvantage
+    WeakerThanWinner
+    SimilarAfterRefit
+    Selected
+}
+
+priv fn CommunityDecision.name(decision: CommunityDecision) -> str {
+    match decision {
+        .InsufficientPurchases => "insufficient_purchases",
+        .SimilarToMain => "similar_to_main",
+        .InsufficientTest => "insufficient_test",
+        .BelowThreshold => "below_threshold",
+        .NoDirectAdvantage => "no_direct_advantage",
+        .WeakerThanWinner => "weaker_than_winner",
+        .SimilarAfterRefit => "similar_after_refit",
+        .Selected => "selected",
+    }
+}
+
+struct CommunityCandidate {
+    sample: CommunitySample
+    core: Vec<str> = []
+    against_main: Option<deadlock.guides.BuildContrast> = .None
+    against_alternative: Option<deadlock.guides.BuildContrast> = .None
+    decision: CommunityDecision = .InsufficientPurchases
+    proposed: Option<AssembledBuild> = .None
+}
+
+priv fn contrast_json(contrast: Option<deadlock.guides.BuildContrast>) -> deadlock.data.Json {
+    if contrast is .Some(value) { value.to_json() } else { .Null }
+}
+
+/// Writes the counts of the sample. The report omits the match identifiers.
+fn CommunityCandidate.to_json(candidate: CommunityCandidate) -> deadlock.data.Json {
+    let sample = candidate.sample
+    deadlock.data.Json.object([
+        ("hero_id", .Unsigned(sample.hero_id)),
+        ("hero_build_id", .Unsigned(sample.hero_build_id)),
+        ("matches", .Unsigned(sample.matches)),
+        ("players", .Unsigned(sample.players)),
+        ("wins", .Unsigned(sample.wins)),
+        ("hero_matches", .Unsigned(sample.hero_matches)),
+        ("hero_wins", .Unsigned(sample.hero_wins)),
+        ("core", .List([deadlock.data.Json.text(name) for name in candidate.core])),
+        ("against_main", contrast_json(candidate.against_main)),
+        ("against_alternative", contrast_json(candidate.against_alternative)),
+        ("decision", deadlock.data.Json.text(candidate.decision.name())),
+    ])
+}
+
+/// The comparison of one hero.
+struct CommunityComparison {
+    hero_name: str = ""
+    generated_best: str = ""
+    selected: str = ""
+    test_matches: u64 = 0
+    minimum_z: f64 = 0.0
+    public_samples: u64 = 0
+    candidates: Vec<CommunityCandidate> = []
+}
+
+priv fn CommunityComparison.to_json(comparison: CommunityComparison) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("hero_name", deadlock.data.Json.text(comparison.hero_name)),
+        ("generated_best", deadlock.data.Json.text(comparison.generated_best)),
+        ("selected", deadlock.data.Json.text(comparison.selected)),
+        ("test_matches", .Unsigned(comparison.test_matches)),
+        ("minimum_z", deadlock.data.Json.float(comparison.minimum_z)),
+        ("public_samples", .Unsigned(comparison.public_samples)),
+        ("candidates", .List([candidate.to_json() for candidate in comparison.candidates])),
+    ])
+}
+
+/// The public candidates and the comparison results of each hero.
+pub struct CommunityBuilds {
+    priv index_available: bool
+    priv heroes: std.BTreeMap<u64, CommunityComparison>
+}
+
+/// Reads the development samples of the published builds from the open run database.
+///
+/// Without an available index, no hero has a candidate.
+/// Fails when the recorded inputs or the query are invalid.
+pub fn CommunityBuilds.load(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, paths: RunPaths) -> CommunityBuilds
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock } fails { deadlock.data.Error } {
+    let community = CommunityBuilds { index_available: false, heroes: std.BTreeMap.new() }
+    let inputs = ApiInputs.read(paths.raw_file(DEVELOPMENT_INPUTS_FILE))?
+    let .Some(recorded) = inputs.public_builds else { return community }
+    let .Available(published) = recorded else { return community }
+    community.index_available = true
+    let limits = parameters.clone()
+    limits.insert("minimum_matches", .Unsigned(MINIMUM_OBSERVATIONS))
+    for row in database.query_rows(SELECT_COMMUNITY_BUILDS, limits)? {
+        let sample = CommunitySample.from_json(row)?
+        if !published.contains((sample.hero_id, sample.hero_build_id)) { continue }
+        let comparison = community.heroes.remove(sample.hero_id) ?? CommunityComparison {}
+        comparison.public_samples += 1
+        let hero_id = sample.hero_id
+        if sample.has_support() { comparison.candidates.push(CommunityCandidate { sample: move sample }) }
+        community.heroes.insert(hero_id, move comparison)
+    }
+    community
+}
+
+/// Writes the comparison report and prints its totals.
+pub fn CommunityBuilds.write(community: CommunityBuilds, paths: RunPaths)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { deadlock.data.Error } {
+    let path = paths.raw_file(COMMUNITY_COMPARISON_FILE)
+    let heroes: Vec<(str, deadlock.data.Json)> = []
+    let tested: u64 = 0
+    let selected: u64 = 0
+    community.heroes.for_each { hero_id, comparison =>
+        // The matches can include a hero that is not active and has no builds.
+        if comparison.selected.is_empty() { return }
+        heroes.push(("$hero_id", comparison.to_json()))
+        if comparison.selected != comparison.generated_best { selected += 1 }
+        for candidate in comparison.candidates {
+            if candidate.against_main.is_some() { tested += 1 }
+        }
+    }
+    deadlock.data.atomic_write_json(path, deadlock.data.Json.object([
+        ("index_available", .Bool(community.index_available)),
+        ("heroes", deadlock.data.Json.object(move heroes)),
+    ]))?
+    std.sys.Stdio.eprintln("Compared $tested public builds. Selected $selected. See $path")
+}
+
+/// Compares the candidates of one hero and returns the installed builds of the hero.
+///
+/// `own` has the positions of the hero states. The main build must be in the group.
+/// A winner replaces the generated additional builds that are similar to it, and the
+/// hero keeps at most the maximum number of additional builds.
+///
+/// Fails when the group has no main build or a model fails.
+pub fn CommunityBuilds.select(mut community: CommunityBuilds, move group: Vec<GeneratedBuild>, own: [u64], context: CommunityContext)
+    -> Vec<deadlock.guides.HeroBuild> needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    let hero_id = group[main_position(group)?].build.hero_id
+    let comparison = community.heroes.remove(hero_id) ?? CommunityComparison {}
+    let winner = comparison.compare(group, own, context)?
+    community.heroes.insert(hero_id, move comparison)
+    let .Some(selected) = move winner else { return [entry.build.clone() for entry in group] }
+    std.sys.Stdio.eprintln("Selected ${selected.path_id()} for ${selected.hero_name}")
+    let builds: Vec<deadlock.guides.HeroBuild> = []
+    for entry in group {
+        let kept = entry.build.variant_id.is_none() || context.selection.has_distinct_core(selected.core, entry.build.core, context.catalog)
+        if kept && builds.len() < context.selection.maximum_additional_builds { builds.push(entry.build.clone()) }
+    }
+    builds.push(move selected)
+    builds
+}
+
+priv fn main_position(group: [GeneratedBuild]) -> u64 fails { deadlock.data.Error } {
+    for index in 0..group.len() {
+        if group[index].build.variant_id.is_none() { return index }
+    }
+    fail deadlock.data.Error.new("The community comparison needs a generated main build")
+}
+
+/// Tests the candidates and returns the build with the best qualifying score.
+fn CommunityComparison.compare(mut comparison: CommunityComparison, group: [GeneratedBuild], own: [u64], context: CommunityContext)
+    -> Option<deadlock.guides.HeroBuild> fails { deadlock.data.Error } {
+    let main = main_position(group)?
+    let alternative: Option<(u64, f64)> = .None
+    for index in 0..group.len() {
+        let .Some(contrast) = group[index].build.main_contrast else { continue }
+        if !contrast.is_better() { continue }
+        // The last build wins a tie, as in the choice of the recommended build.
+        if alternative is .Some(best) && contrast.z() < best.1 { continue }
+        alternative = .Some((index, contrast.z()))
+    }
+    comparison.hero_name = group[main].build.hero_name.clone()
+    comparison.generated_best = group[if alternative is .Some(best) { best.0 } else { main }].build.path_id()
+    comparison.selected = comparison.generated_best.clone()
+    let .Some(original) = group[main].development.clone() else { return .None }
+    let development = filter_states(context.states, own) { state => !state.is_test() }
+    let proposed: u64 = 0
+    for candidate in mut comparison.candidates {
+        candidate.prepare(development, original, context)?
+        if candidate.proposed.is_some() { proposed += 1 }
+    }
+    comparison.minimum_z = required_score(proposed)
+    let held_out = filter_states(context.states, own) { state => state.is_test() }
+    let matches: Set<u64> = Set.new()
+    for position in held_out { matches.insert(context.states[position].match_id) }
+    comparison.test_matches = matches.len()
+    let incumbent: Option<f64> = .None
+    let other: Option<AssembledBuild> = .None
+    if alternative is .Some(best) {
+        incumbent = .Some(best.1)
+        other = group[best.0].development.clone()
+    }
+    let ranked: Vec<(f64, u64)> = []
+    for index in 0..comparison.candidates.len() {
+        let score = comparison.candidates[index].score(held_out, original, incumbent, other, context, comparison.minimum_z)?
+        if score is .Some(z) { ranked.push((z, index)) }
+    }
+    // The candidates are in ascending order of public ID, so the lower ID wins a tie.
+    ranked.sort_by { first, second =>
+        if first.0 > second.0 { .Less } else if first.0 < second.0 { .Greater } else { first.1.cmp(second.1) }
+    }
+    for (_, index) in ranked {
+        if comparison.candidates[index].finish(held_out, group[main].build, context)? is .Some(build) {
+            comparison.selected = build.path_id()
+            return .Some(build)
+        }
+    }
+    .None
+}
+
+/// Assembles the candidate from the development fold and compares it with the main build.
+priv fn CommunityCandidate.prepare(mut candidate: CommunityCandidate, development: [u64], main: AssembledBuild, context: CommunityContext)
+    fails { deadlock.data.Error } {
+    let .Some(build) = candidate.sample.assemble(development, context)? else { return }
+    candidate.core = [item.name.clone() for item in build.core]
+    if context.selection.is_distinct(build, main, context.catalog) {
+        candidate.proposed = .Some(move build)
+    } else {
+        candidate.decision = .SimilarToMain
+    }
+}
+
+/// Returns the score against the main build when the candidate can replace the generated choice.
+priv fn CommunityCandidate.score(
+    mut candidate: CommunityCandidate, held_out: [u64], main: AssembledBuild, incumbent: Option<f64>, alternative: Option<AssembledBuild>,
+    context: CommunityContext, required: f64,
+) -> Option<f64> fails { deadlock.data.Error } {
+    let .Some(proposed) = candidate.proposed.clone() else { return .None }
+    candidate.decision = .InsufficientTest
+    candidate.against_main = evaluate_contrast(context.states, held_out, main.phase_sets, proposed.phase_sets, context.catalog)?
+    let .Some(contrast) = candidate.against_main else { return .None }
+    let direct: Option<f64> = .None
+    if incumbent.is_some() {
+        let .Some(other) = alternative else { return .None }
+        candidate.against_alternative = evaluate_contrast(context.states, held_out, other.phase_sets, proposed.phase_sets, context.catalog)?
+        let .Some(against) = candidate.against_alternative else { return .None }
+        direct = .Some(against.z())
+    }
+    let score = contrast.z()
+    candidate.decision = if score < required { .BelowThreshold } else { .NoDirectAdvantage }
+    if !contrast.is_better() || !supports_promotion(score, incumbent, direct, required) { return .None }
+    candidate.decision = .WeakerThanWinner
+    .Some(score)
+}
+
+/// Creates the installed build. The purchases stay as tested, and only the main build has a refit.
+priv fn CommunityCandidate.finish(mut candidate: CommunityCandidate, held_out: [u64], main: deadlock.guides.HeroBuild, context: CommunityContext)
+    -> Option<deadlock.guides.HeroBuild> fails { deadlock.data.Error } {
+    let .Some(proposed) = candidate.proposed.clone() else { return .None }
+    if !context.selection.has_distinct_core(proposed.core, main.core, context.catalog) {
+        candidate.decision = .SimilarAfterRefit
+        return .None
+    }
+    let evaluation = evaluate_build(context.states, held_out, proposed.phase_sets, context.catalog)?.evaluation
+    let variant = "${deadlock.guides.COMMUNITY_VARIANT_PREFIX}${candidate.sample.hero_build_id}"
+    let build = create_hero_build(main.hero_id, main.hero_name, proposed, evaluation, candidate.sample.matches, .Some(variant))
+    build.main_contrast = candidate.against_main
+    candidate.decision = .Selected
+    .Some(move build)
+}

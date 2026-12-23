@@ -1,0 +1,189 @@
+namespace deadlock.steam
+
+pub const MAX_BINARY_BYTES: u64 = 134_217_728
+pub const MAX_VALUE_COUNT: u64 = 1_000_000
+pub const MAX_VALUE_DEPTH: u64 = 64
+
+const INTEGER_RANGE_ERROR: str = "out of range integral type conversion attempted"
+
+/// A range of a byte buffer. Each operation takes the buffer that the range belongs to.
+@derive(Copy)
+pub struct BinaryCursor {
+    pub offset: u64 = 0
+    pub end: u64 = 0
+}
+
+pub fn BinaryCursor.new(bytes: [u8]) -> BinaryCursor { BinaryCursor { offset: 0, end: bytes.len() } }
+
+pub fn BinaryCursor.remaining(cursor: BinaryCursor) -> u64 {
+    if cursor.offset > cursor.end { 0 } else { cursor.end - cursor.offset }
+}
+
+/// Reads bytes. This is the only function that takes a slice from an untrusted buffer.
+pub fn BinaryCursor.read(mut cursor: BinaryCursor, bytes: [u8], length: u64) -> [u8] from { bytes } fails { deadlock.data.Error } {
+    if length > cursor.remaining() || cursor.end > bytes.len() {
+        fail deadlock.data.Error.new("Binary data ends before the declared length")
+    }
+    let start = cursor.offset
+    cursor.offset = start + length
+    bytes[start..start + length]
+}
+
+/// Removes a part from the front of the range.
+pub fn BinaryCursor.split(mut cursor: BinaryCursor, length: u64) -> BinaryCursor fails { deadlock.data.Error } {
+    if length > cursor.remaining() {
+        fail deadlock.data.Error.new("Binary data ends before the declared length")
+    }
+    let start = cursor.offset
+    cursor.offset = start + length
+    BinaryCursor { offset: start, end: start + length }
+}
+
+/// Reads a little-endian unsigned integer of at most eight bytes.
+priv fn read_integer(mut cursor: BinaryCursor, bytes: [u8], width: u64) -> u64 fails { deadlock.data.Error } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    for byte in cursor.read(bytes, width)? {
+        value |= byte.to_u64() << shift
+        shift += 8
+    }
+    value
+}
+
+pub fn BinaryCursor.read_byte(mut cursor: BinaryCursor, bytes: [u8]) -> u8 fails { deadlock.data.Error } {
+    read_integer(mut cursor, bytes, 1)?.to_u8()
+}
+
+pub fn BinaryCursor.read_u16(mut cursor: BinaryCursor, bytes: [u8]) -> u16 fails { deadlock.data.Error } {
+    read_integer(mut cursor, bytes, 2)?.to_u16()
+}
+
+pub fn BinaryCursor.read_u32(mut cursor: BinaryCursor, bytes: [u8]) -> u32 fails { deadlock.data.Error } {
+    read_integer(mut cursor, bytes, 4)?.to_u32()
+}
+
+pub fn BinaryCursor.read_i32(mut cursor: BinaryCursor, bytes: [u8]) -> i32 fails { deadlock.data.Error } {
+    cursor.read_u32(bytes)?.to_i32()
+}
+
+pub fn BinaryCursor.read_u64(mut cursor: BinaryCursor, bytes: [u8]) -> u64 fails { deadlock.data.Error } {
+    read_integer(mut cursor, bytes, 8)?
+}
+
+pub fn BinaryCursor.read_format(mut cursor: BinaryCursor, bytes: [u8]) -> [u8; 16] fails { deadlock.data.Error } {
+    let format: [u8; 16] = [0; 16]
+    let index: u64 = 0
+    for byte in cursor.read(bytes, 16)? {
+        format[index] = byte
+        index += 1
+    }
+    format
+}
+
+pub fn BinaryCursor.read_length(mut cursor: BinaryCursor, bytes: [u8]) -> u64 fails { deadlock.data.Error } {
+    let length = cursor.read_u32(bytes)?.to_u64()
+    if length > MAX_BINARY_BYTES { fail deadlock.data.Error.new("Binary length exceeds 128 MiB") }
+    length
+}
+
+pub fn BinaryCursor.read_count(mut cursor: BinaryCursor, bytes: [u8]) -> u64 fails { deadlock.data.Error } {
+    let count = cursor.read_length(bytes)?
+    check_count(count)?
+    count
+}
+
+/// Moves to a multiple of the alignment from the start of the buffer.
+pub fn BinaryCursor.align(mut cursor: BinaryCursor, alignment: u64) fails { deadlock.data.Error } {
+    let _ = cursor.split((alignment - cursor.offset % alignment) % alignment)?
+}
+
+/// Reads a string that ends with a zero byte.
+pub fn BinaryCursor.read_string(mut cursor: BinaryCursor, bytes: [u8]) -> str fails { deadlock.data.Error } {
+    let rest = cursor
+    let length: u64 = 0
+    let found = for byte in rest.read(bytes, cursor.remaining())? {
+        if byte == 0 { break true }
+        length += 1
+    } else { false }
+    if !found { fail deadlock.data.Error.new("KV3 string has no terminator") }
+    let text = utf8_text(cursor.read(bytes, length)?)?
+    let _ = cursor.split(1)?
+    text
+}
+
+pub fn BinaryCursor.finish(cursor: BinaryCursor, label: str) fails { deadlock.data.Error } {
+    if cursor.remaining() != 0 {
+        fail deadlock.data.Error.new("$label contains ${cursor.remaining()} unused bytes")
+    }
+}
+
+pub fn BinaryCursor.trailing_padding(mut cursor: BinaryCursor, bytes: [u8]) -> u8 fails { deadlock.data.Error } {
+    let length = cursor.remaining()
+    let is_valid = length <= 15
+    if is_valid {
+        for byte in cursor.read(bytes, length)? {
+            if byte != 0 { is_valid = false }
+        }
+    }
+    if !is_valid { fail deadlock.data.Error.new("KV3 file has invalid trailing data") }
+    length.to_u8()
+}
+
+pub fn check_count(count: u64) fails { deadlock.data.Error } {
+    if count > MAX_VALUE_COUNT { fail deadlock.data.Error.new("KV3 value count exceeds 1,000,000") }
+}
+
+pub fn check_depth(depth: u64) fails { deadlock.data.Error } {
+    if depth > MAX_VALUE_DEPTH { fail deadlock.data.Error.new("KV3 nesting depth exceeds 64") }
+}
+
+pub fn checked_total(lengths: [u64]) -> u64 fails { deadlock.data.Error } {
+    let total: u64 = 0
+    for length in lengths {
+        if length > std.u64.MAX - total {
+            fail deadlock.data.Error.new("Binary lengths exceed the address range")
+        }
+        total += length
+    }
+    if total > MAX_BINARY_BYTES { fail deadlock.data.Error.new("Combined binary length exceeds 128 MiB") }
+    total
+}
+
+/// Fails for a number that a narrower integer type cannot hold.
+pub fn require_range(is_valid: bool) fails { deadlock.data.Error } {
+    if !is_valid { fail deadlock.data.Error.new(INTEGER_RANGE_ERROR) }
+}
+
+/// Copies UTF-8 text. An invalid sequence gives its position.
+pub fn utf8_text(bytes: [u8]) -> str fails { deadlock.data.Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch { _ => fail describe_utf8_error(bytes) }
+}
+
+priv fn describe_utf8_error(bytes: [u8]) -> deadlock.data.Error {
+    let index: u64 = 0
+    while index < bytes.len() {
+        match (try std.bytes.utf8_step(bytes, index)) {
+            .Ok(width) if width > 0 => { index += width }
+            _ => { break }
+        }
+    }
+    let cursor = BinaryCursor { offset: index, end: bytes.len() }
+    match invalid_sequence_length(mut cursor, bytes) {
+        .Some(length) => deadlock.data.Error.new("invalid utf-8 sequence of $length bytes from index $index"),
+        .None => deadlock.data.Error.new("incomplete utf-8 byte sequence from index $index"),
+    }
+}
+
+/// The length of the invalid sequence. An incomplete sequence at the end has none.
+priv fn invalid_sequence_length(mut cursor: BinaryCursor, bytes: [u8]) -> Option<u64> {
+    let first = cursor.read_byte(bytes) ?? 0
+    if first < 0xc2 || first > 0xf4 { return .Some(1) }
+    let width: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    for position in 1..width {
+        let .Some(byte) = (try cursor.read_byte(bytes)).ok() else { return .None }
+        let low: u8 = if position != 1 { 0x80 } else if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 }
+        let high: u8 = if position != 1 { 0xbf } else if first == 0xed { 0x9f } else if first == 0xf4 { 0x8f } else { 0xbf }
+        if byte < low || byte > high { return .Some(position) }
+    }
+    .Some(width)
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "deadlock.guides"
+    version: "0.2.0"
+    // Guide code cannot use the network or start processes.
+    caps: [.Fs, .Random]
+    test_caps: [.Env]
+    deps: [Dep { name: "deadlock.data" }]
+}

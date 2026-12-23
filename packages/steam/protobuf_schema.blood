@@ -1,0 +1,164 @@
+namespace deadlock.steam
+
+@derive(Eq)
+pub struct ItemModification {
+    pub item_id: Option<u64> = .None
+    pub annotation: Option<str> = .None
+    pub required_flex_slots: Option<u32> = .None
+    pub sell_priority: Option<u32> = .None
+    pub imbue_target_ability_id: Option<u64> = .None
+}
+
+@derive(Eq)
+pub struct Category {
+    pub items: Vec<ItemModification> = []
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub width: Option<f32> = .None
+    pub height: Option<f32> = .None
+    pub optional: Option<bool> = .None
+}
+
+@derive(Eq)
+pub struct AbilityPurchase {
+    pub ability_id: Option<u64> = .None
+    pub currency_type: Option<u32> = .None
+    pub delta: Option<i64> = .None
+    pub annotation: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct AbilityOrder {
+    pub purchases: Vec<AbilityPurchase> = []
+}
+
+@derive(Eq)
+pub struct Details {
+    pub categories: Vec<Category> = []
+    pub abilities: Option<AbilityOrder> = .None
+}
+
+@derive(Eq)
+pub struct HeroBuild {
+    pub build_id: Option<u64> = .None
+    pub hero_id: Option<u64> = .None
+    pub author_account_id: Option<u64> = .None
+    pub timestamp: Option<u64> = .None
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub update_timestamp: Option<u64> = .None
+    pub version: Option<u64> = .None
+    pub source_build_id: Option<u64> = .None
+    pub details: Option<Details> = .None
+    pub tag_ids: Vec<u64> = []
+    pub published: Option<bool> = .None
+}
+
+// Encoding. Each field that is present is written, also when it has the default value.
+
+priv fn push_varint(mut output: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        output.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest >>= 7
+    }
+    output.push_byte(rest.to_u8())
+}
+
+priv fn push_integer_field(mut output: std.bytes.Bytes, number: u64, value: Option<u64>) {
+    let .Some(integer) = value else { return }
+    push_varint(mut output, number << 3)
+    push_varint(mut output, integer)
+}
+
+priv fn push_small_field(mut output: std.bytes.Bytes, number: u64, value: Option<u32>) {
+    if value is .Some(integer) { push_integer_field(mut output, number, .Some(integer.to_u64())) }
+}
+
+priv fn push_flag_field(mut output: std.bytes.Bytes, number: u64, value: Option<bool>) {
+    if value is .Some(flag) { push_integer_field(mut output, number, .Some(if flag { 1 } else { 0 })) }
+}
+
+priv fn push_float_field(mut output: std.bytes.Bytes, number: u64, value: Option<f32>) {
+    let .Some(float) = value else { return }
+    push_varint(mut output, number << 3 | 5)
+    output.push_u32_le(float.to_bits())
+}
+
+priv fn push_bytes_field(mut output: std.bytes.Bytes, number: u64, bytes: [u8]) {
+    push_varint(mut output, number << 3 | 2)
+    push_varint(mut output, bytes.len())
+    output.push_bytes(bytes)
+}
+
+priv fn push_text_field(mut output: std.bytes.Bytes, number: u64, value: Option<str>) {
+    if value is .Some(text) { push_bytes_field(mut output, number, text) }
+}
+
+priv fn encode_item(item: ItemModification) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    push_integer_field(mut output, 1, item.item_id)
+    push_text_field(mut output, 2, item.annotation)
+    push_small_field(mut output, 3, item.required_flex_slots)
+    push_small_field(mut output, 4, item.sell_priority)
+    push_integer_field(mut output, 5, item.imbue_target_ability_id)
+    output
+}
+
+priv fn encode_category(category: Category) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    for item in category.items { push_bytes_field(mut output, 1, encode_item(item)) }
+    push_text_field(mut output, 2, category.name)
+    push_text_field(mut output, 3, category.description)
+    push_float_field(mut output, 4, category.width)
+    push_float_field(mut output, 5, category.height)
+    push_flag_field(mut output, 6, category.optional)
+    output
+}
+
+priv fn encode_purchase(purchase: AbilityPurchase) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    push_integer_field(mut output, 1, purchase.ability_id)
+    push_small_field(mut output, 2, purchase.currency_type)
+    if purchase.delta is .Some(delta) { push_integer_field(mut output, 3, .Some(delta.to_u64())) }
+    push_text_field(mut output, 4, purchase.annotation)
+    output
+}
+
+priv fn encode_details(details: Details) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    for category in details.categories { push_bytes_field(mut output, 1, encode_category(category)) }
+    if details.abilities is .Some(abilities) {
+        let order = std.bytes.Bytes.new()
+        for purchase in abilities.purchases { push_bytes_field(mut order, 1, encode_purchase(purchase)) }
+        push_bytes_field(mut output, 2, order)
+    }
+    output
+}
+
+pub fn HeroBuild.encode(build: HeroBuild) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    push_integer_field(mut output, 1, build.build_id)
+    push_integer_field(mut output, 2, build.hero_id)
+    push_integer_field(mut output, 3, build.author_account_id)
+    push_integer_field(mut output, 4, build.timestamp)
+    push_text_field(mut output, 5, build.name)
+    push_text_field(mut output, 6, build.description)
+    push_integer_field(mut output, 7, build.update_timestamp)
+    push_integer_field(mut output, 8, build.version)
+    push_integer_field(mut output, 9, build.source_build_id)
+    if build.details is .Some(details) { push_bytes_field(mut output, 10, encode_details(details)) }
+    for tag_id in build.tag_ids { push_integer_field(mut output, 11, .Some(tag_id)) }
+    push_flag_field(mut output, 12, build.published)
+    output
+}
+
+/// Encodes the Steam envelope with empty user data, status 0, and timestamp 0.
+priv fn encode_envelope(build: [u8]) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    push_bytes_field(mut output, 1, build)
+    push_bytes_field(mut output, 2, [])
+    push_integer_field(mut output, 3, .Some(0))
+    push_integer_field(mut output, 8, .Some(0))
+    output
+}

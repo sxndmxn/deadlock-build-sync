@@ -1,0 +1,327 @@
+namespace deadlock.steam
+
+priv struct ScalarStreams {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    shorts: std.bytes.Bytes = std.bytes.Bytes.new()
+    integers: std.bytes.Bytes = std.bytes.Bytes.new()
+    doubles: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Encoder {
+    version: u8
+    primary: ScalarStreams = ScalarStreams {}
+    auxiliary: ScalarStreams = ScalarStreams {}
+    types: std.bytes.Bytes = std.bytes.Bytes.new()
+    object_lengths: std.bytes.Bytes = std.bytes.Bytes.new()
+    strings: std.bytes.Bytes = std.bytes.Bytes.new()
+    identifiers: std.BTreeMap<str, i32> = std.BTreeMap.new()
+    blobs: std.bytes.Bytes = std.bytes.Bytes.new()
+    blob_lengths: std.bytes.Bytes = std.bytes.Bytes.new()
+    object_count: u64 = 0
+    array_count: u64 = 0
+    value_count: u64 = 0
+    value_bytes: u64 = 0
+}
+
+priv fn append_stream(mut output: std.bytes.Bytes, bytes: [u8], width: u64, force_alignment: bool) {
+    if !force_alignment && bytes.len() == 0 { return }
+    while output.len() % width != 0 { output.push_byte(0) }
+    output.push_bytes(bytes)
+}
+
+priv fn append_streams(mut output: std.bytes.Bytes, streams: ScalarStreams, force_alignment: bool) {
+    append_stream(mut output, streams.bytes, 1, force_alignment)
+    append_stream(mut output, streams.shorts, 2, force_alignment)
+    append_stream(mut output, streams.integers, 4, force_alignment)
+    append_stream(mut output, streams.doubles, 8, force_alignment)
+}
+
+priv fn find_string_id(mut encoder: Encoder, value: str) -> u32 fails { deadlock.data.Error } {
+    encoder.value_bytes = checked_total([encoder.value_bytes, value.len()])?
+    if value.is_empty() { return 0xffff_ffff }
+    if value.contains("\0") { fail deadlock.data.Error.new("KV3 string contains a null byte") }
+    if encoder.identifiers.get_cloned(value) is .Some(identifier) { return identifier.to_u32() }
+    let count = encoder.identifiers.len()
+    require_range(count <= 0x7fff_ffff)?
+    encoder.identifiers.insert(value.clone(), count.to_i32())
+    encoder.strings.push_str(value)
+    encoder.strings.push_byte(0)
+    count.to_u32()
+}
+
+priv fn push_integer(mut stream: std.bytes.Bytes, value: u64, width: u64) {
+    let rest = value
+    for _ in 0..width {
+        stream.push_byte((rest & 0xff).to_u8())
+        rest >>= 8
+    }
+}
+
+/// Writes a scalar to the stream of its width. The legacy format has one stream.
+priv fn write_scalar(mut encoder: Encoder, value: u64, width: u64, auxiliary: bool) {
+    if encoder.version == 0 {
+        push_integer(mut encoder.types, value, width)
+    } else if auxiliary {
+        write_lane(mut encoder.auxiliary, value, width)
+    } else {
+        write_lane(mut encoder.primary, value, width)
+    }
+}
+
+priv fn write_lane(mut lane: ScalarStreams, value: u64, width: u64) {
+    match width {
+        1 => push_integer(mut lane.bytes, value, width),
+        2 => push_integer(mut lane.shorts, value, width),
+        4 => push_integer(mut lane.integers, value, width),
+        _ => push_integer(mut lane.doubles, value, width),
+    }
+}
+
+priv fn write_signed(mut encoder: Encoder, value: i64, width: u64, auxiliary: bool) fails { deadlock.data.Error } {
+    let limit: i64 = match width {
+        1 => 0x7f,
+        2 => 0x7fff,
+        4 => 0x7fff_ffff,
+        _ => std.i64.MAX,
+    }
+    require_range(value <= limit && value >= -limit - 1)?
+    write_scalar(mut encoder, value.to_u64(), width, auxiliary)
+}
+
+priv fn write_unsigned(mut encoder: Encoder, value: u64, width: u64, auxiliary: bool) fails { deadlock.data.Error } {
+    let limit: u64 = match width {
+        1 => 0xff,
+        2 => 0xffff,
+        4 => 0xffff_ffff,
+        _ => std.u64.MAX,
+    }
+    require_range(value <= limit)?
+    write_scalar(mut encoder, value, width, auxiliary)
+}
+
+/// The number of data bytes of a signed integer type.
+priv fn signed_width(tag: u8) -> u64 {
+    match tag {
+        3 => 8,
+        11 => 4,
+        20 => 2,
+        22 => 1,
+        _ => 0,
+    }
+}
+
+/// The number of data bytes of an unsigned integer type.
+priv fn unsigned_width(tag: u8) -> u64 {
+    match tag {
+        4 => 8,
+        12 => 4,
+        21 => 2,
+        23 => 1,
+        _ => 0,
+    }
+}
+
+priv fn write_kv3_value(mut encoder: Encoder, node: Kv3Value, depth: u64, typed: bool, auxiliary: bool) fails { deadlock.data.Error } {
+    check_depth(depth)?
+    encoder.value_count += 1
+    if encoder.value_count > MAX_VALUE_COUNT { fail deadlock.data.Error.new("KV3 value count exceeds the limit") }
+    let tag = node.tag
+    if !typed { node.flag.write_type(mut encoder.types, tag) }
+    match node.kind {
+        .Null if tag == 1 => {}
+        .Boolean(value) if tag == (if value { 13 } else { 14 }) => {}
+        .Boolean(value) if tag == 2 => write_scalar(mut encoder, if value { 1 } else { 0 }, 1, auxiliary),
+        .Signed(value) if (value == 0 && tag == 15) || (value == 1 && tag == 16) => {}
+        .Signed(value) if signed_width(tag) != 0 => write_signed(mut encoder, value, signed_width(tag), auxiliary)?,
+        .Unsigned(value) if unsigned_width(tag) != 0 => write_unsigned(mut encoder, value, unsigned_width(tag), auxiliary)?,
+        .Float64(bits) if (bits == 0 && tag == 17) || (bits == 0x3ff0_0000_0000_0000 && tag == 18) => {}
+        .Float64(bits) if tag == 5 => write_scalar(mut encoder, bits, 8, auxiliary),
+        .Float32(bits) if tag == 19 => write_scalar(mut encoder, bits.to_u64(), 4, auxiliary),
+        .String(value) if tag == 6 => {
+            let identifier = find_string_id(mut encoder, value)?
+            write_scalar(mut encoder, identifier.to_u64(), 4, false)
+        }
+        .Blob(bytes) if tag == 7 => write_blob(mut encoder, bytes)?,
+        .Array(values) if tag == 8 || tag == 10 || tag == 24 || tag == 25 => write_array(mut encoder, node, values, depth)?,
+        .Object(members) if tag == 9 => write_object(mut encoder, members, depth)?,
+        _ => fail deadlock.data.Error.new("KV3 value differs from its type tag"),
+    }
+}
+
+priv fn write_blob(mut encoder: Encoder, bytes: [u8]) fails { deadlock.data.Error } {
+    encoder.value_bytes = checked_total([encoder.value_bytes, bytes.len()])?
+    if encoder.version > 1 {
+        push_integer(mut encoder.blob_lengths, bytes.len(), 4)
+        encoder.blobs.push_bytes(bytes)
+        return
+    }
+    write_scalar(mut encoder, bytes.len(), 4, false)
+    if encoder.version == 0 {
+        encoder.types.push_bytes(bytes)
+    } else {
+        encoder.primary.bytes.push_bytes(bytes)
+    }
+}
+
+priv fn write_array(mut encoder: Encoder, node: Kv3Value, values: [Kv3Value], depth: u64) fails { deadlock.data.Error } {
+    encoder.array_count += 1
+    check_count(values.len())?
+    write_unsigned(mut encoder, values.len(), if node.tag >= 24 { 1 } else { 4 }, false)?
+    if node.element_type is .Some(element) {
+        element.1.write_type(mut encoder.types, element.0)
+        for value in values {
+            if value.tag != element.0 || value.flag != element.1 {
+                fail deadlock.data.Error.new("KV3 array member has an incorrect type")
+            }
+        }
+    }
+    for value in values {
+        write_kv3_value(mut encoder, value, depth + 1, node.element_type.is_some(), node.tag == 25)?
+    }
+}
+
+priv fn write_object(mut encoder: Encoder, members: [(str, Kv3Value)], depth: u64) fails { deadlock.data.Error } {
+    encoder.object_count += 1
+    check_count(members.len())?
+    if encoder.version == 5 {
+        push_integer(mut encoder.object_lengths, members.len(), 4)
+    } else {
+        write_scalar(mut encoder, members.len(), 4, false)
+    }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for member in members {
+        if member.0.is_empty() || !names.insert(member.0.clone()) {
+            fail deadlock.data.Error.new("KV3 object has an empty or duplicate field name")
+        }
+        let identifier = find_string_id(mut encoder, member.0)?
+        write_scalar(mut encoder, identifier.to_u64(), 4, false)
+        write_kv3_value(mut encoder, member.1, depth + 1, false, false)?
+    }
+}
+
+priv fn write_counts(mut output: std.bytes.Bytes, counts: [u64]) fails { deadlock.data.Error } {
+    for count in counts {
+        require_range(count <= 0xffff_ffff)?
+        push_integer(mut output, count, 4)
+    }
+}
+
+priv fn encode_legacy(encoder: Encoder, document: Kv3Document) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    output.push_bytes(b"VKV\x03")
+    output.push_bytes(RAW_ENCODING)
+    output.push_bytes(document.format)
+    push_integer(mut output, encoder.identifiers.len(), 4)
+    output.push_bytes(encoder.strings)
+    output.push_bytes(encoder.types)
+    push_integer(mut output, 0xffff_ffff, 4)
+    output
+}
+
+/// Puts the string count before the integers of the streams that hold the string table.
+priv fn prepend_string_count(mut streams: ScalarStreams, count: u64) {
+    let integers = std.bytes.Bytes.new()
+    push_integer(mut integers, count, 4)
+    integers.push_bytes(streams.integers)
+    streams.integers = move integers
+}
+
+priv fn append_types(mut output: std.bytes.Bytes, encoder: Encoder) {
+    output.push_bytes(encoder.types)
+    output.push_bytes(encoder.blob_lengths)
+    push_integer(mut output, TRAILER.to_u64(), 4)
+}
+
+priv fn encode_document(move encoder: Encoder, document: Kv3Document) -> std.bytes.Bytes fails { deadlock.data.Error } {
+    if encoder.version == 0 { return encode_legacy(encoder, document) }
+    let string_count = encoder.identifiers.len()
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    let has_two_buffers = encoder.version == 5
+    if has_two_buffers {
+        let bytes = std.mem.replace(mut encoder.strings, std.bytes.Bytes.new())
+        bytes.push_bytes(encoder.auxiliary.bytes)
+        encoder.auxiliary.bytes = move bytes
+        prepend_string_count(mut encoder.auxiliary, string_count)
+        append_streams(mut first, encoder.auxiliary, false)
+        second.push_bytes(encoder.object_lengths)
+        append_streams(mut second, encoder.primary, false)
+        append_types(mut second, encoder)
+    } else {
+        prepend_string_count(mut encoder.primary, string_count)
+        append_streams(mut first, encoder.primary, true)
+        first.push_bytes(encoder.strings)
+        append_types(mut first, encoder)
+    }
+    let size = checked_total([first.len(), second.len()])?
+    let output = std.bytes.Bytes.new()
+    output.push_byte(encoder.version)
+    output.push_bytes(b"3VK")
+    output.push_bytes(document.format)
+    push_integer(mut output, 0, 4)
+    if encoder.version > 1 { push_integer(mut output, 0, 4) }
+    if has_two_buffers {
+        write_stream_counts(mut output, encoder.auxiliary)?
+    } else {
+        write_stream_counts(mut output, encoder.primary)?
+    }
+    if encoder.version == 1 {
+        write_counts(mut output, [size])?
+    } else {
+        write_sizes(mut output, encoder, size)?
+        if has_two_buffers {
+            write_counts(mut output, [
+                first.len(), 0, second.len(), 0,
+                encoder.primary.bytes.len(), encoder.primary.shorts.len() / 2,
+                encoder.primary.integers.len() / 4, encoder.primary.doubles.len() / 8,
+                0, encoder.object_count, encoder.array_count, 0,
+            ])?
+        }
+    }
+    output.push_bytes(first)
+    output.push_bytes(second)
+    if encoder.blob_lengths.len() != 0 {
+        output.push_bytes(encoder.blobs)
+        push_integer(mut output, TRAILER.to_u64(), 4)
+    }
+    output
+}
+
+priv fn write_stream_counts(mut output: std.bytes.Bytes, streams: ScalarStreams) fails { deadlock.data.Error } {
+    write_counts(mut output, [streams.bytes.len(), streams.integers.len() / 4, streams.doubles.len() / 8])?
+}
+
+/// Writes the header fields from the type size to the blob frame size.
+priv fn write_sizes(mut output: std.bytes.Bytes, encoder: Encoder, size: u64) fails { deadlock.data.Error } {
+    let has_two_buffers = encoder.version == 5
+    // Version 5 keeps the strings in the first data buffer. That move leaves this stream empty.
+    write_counts(mut output, [encoder.types.len() + encoder.strings.len()])?
+    let objects = if has_two_buffers { 0 } else { encoder.object_count }
+    let arrays = if has_two_buffers { 0 } else { encoder.array_count }
+    require_range(objects <= 0xffff && arrays <= 0xffff)?
+    push_integer(mut output, objects, 2)
+    push_integer(mut output, arrays, 2)
+    write_counts(mut output, [
+        size, if has_two_buffers { 0 } else { size }, encoder.blob_lengths.len() / 4, encoder.blobs.len(),
+    ])?
+    if encoder.version >= 4 {
+        let shorts = if has_two_buffers { encoder.auxiliary.shorts.len() } else { encoder.primary.shorts.len() }
+        write_counts(mut output, [shorts / 2, 0])?
+    }
+}
+
+/// Encodes a document with its source version and value types.
+///
+/// Fails when the document exceeds a format limit.
+pub fn encode_kv3(document: Kv3Document) -> Vec<u8> fails { deadlock.data.Error } {
+    let _ = document.root.object()?
+    if document.trailing_zero_bytes > 15 || document.version > 5 {
+        fail deadlock.data.Error.new("KV3 version or trailing padding is invalid")
+    }
+    let encoder = Encoder { version: document.version }
+    write_kv3_value(mut encoder, document.root, 0, false, false)?
+    let output = encode_document(move encoder, document)?
+    let _ = checked_total([output.len(), document.trailing_zero_bytes.to_u64()])?
+    for _ in 0..document.trailing_zero_bytes { output.push_byte(0) }
+    std.bytes.Bytes.into_vec(move output)
+}
