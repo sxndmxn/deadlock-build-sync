@@ -71,7 +71,10 @@ test "only the test matches select a public build" {
         GeneratedBuild { build: create_hero_build(1, "Hero", main, evaluation, 100, .None), development: .Some(main.clone()) },
     ]
     for expected in ["1-community-17", "1-main"] {
-        let comparison = CommunityComparison { candidates: [CommunityCandidate { sample: community_sample() }] }
+        // The assembly must ignore the purchases of a test match, also when the sample names it.
+        let sample = community_sample()
+        sample.match_ids = [id for id in 0..200]
+        let comparison = CommunityComparison { candidates: [CommunityCandidate { sample: move sample }] }
         let context = CommunityContext { states, catalog: catalog.clone(), effects: effects.clone(), medians: medians.clone(), selection: default_rule() }
         let winner = comparison.compare(group, all_positions(states), context)?
         assert comparison.test_matches == 200 && comparison.generated_best == "1-main"
@@ -112,6 +115,35 @@ test "a winner replaces a similar additional build" {
             ]
             let paths = [build.path_id() for build in community.select(move group, all_positions(states), context)?]
             assert paths == ["1-main", if has_candidate { "1-community-17" } else { "1-item-2" }]
+        }
+    }
+}
+
+test "only published builds become candidates" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let directory = std.test.TempDir.with_prefix("community")?
+        defer directory.close_quiet()
+        let paths = RunPaths { run: directory.path().clone(), raw: directory.path().clone(), cache: directory.path().clone() }
+        let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 512, threads: 1 })?
+        defer AnalysisDatabase.close(move database)
+        // Each public build has 100 matches and a win rate above the hero average.
+        database.run(r##"CREATE TABLE match_folds AS SELECT i AS match_id, 'development' AS fold FROM range(300) AS t(i);
+        CREATE TABLE source_players AS SELECT i AS match_id, i AS account_id, 1 AS hero_id,
+        CASE WHEN i < 100 THEN 17 WHEN i < 200 THEN 900 END AS hero_build_id, i < 200 AS won,
+        80 AS average_badge, 0 AS player_rank_initial_calibration_games FROM range(300) AS t(i)"##)?
+        let limits = bind_parameters([("minimum_badge", .Unsigned(61)), ("maximum_badge", .Unsigned(115))])
+        for is_available in [true, false] {
+            let inputs = ApiInputs.new()
+            let published: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+            published.insert((1, 900))
+            // The same build identifier for another hero is not a match.
+            published.insert((2, 17))
+            inputs.record_public_builds(if is_available { .Ok(move published) } else { .Err(deadlock.data.Error.new("Request timeout")) })
+            inputs.write(paths.raw_file(DEVELOPMENT_INPUTS_FILE))?
+            let community = CommunityBuilds.load(database, limits, paths)?
+            assert community.index_available == is_available
+            let candidates = [candidate.sample.hero_build_id for candidate in (community.heroes.remove(1) ?? CommunityComparison {}).candidates]
+            assert candidates == (if is_available { [900] } else { [] })
         }
     }
 }
