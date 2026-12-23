@@ -25,6 +25,6 @@ test "database rows decode as JSON and errors have a context" {
     }
 }
 
-test "extraction SQL has the fingerprint of the Rust build" {
-    assert extraction_sql_sha256() == "56f0e156e1bd97603beb9e251f2aa8d95bfac9cece8a45587d15ae18c3ff19f1"
+test "the extraction SQL has the recorded fingerprint" {
+    assert extraction_sql_sha256() == "ced36e1ab26081fa856d3501b02d41e8e531acfd62bccafef216a092face0306"
 }

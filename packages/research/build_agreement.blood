@@ -31,7 +31,7 @@ priv fn hero_states(states: [deadlock.analysis.LandmarkState], selected: [u64], 
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_item_scoring(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, rules: [deadlock.analysis.ItemScoring]) -> Vec<ScoringResult>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let held_out = deadlock.analysis.test_states(inputs.states.rows)
     let effects = deadlock.analysis.estimate_development_effects(inputs)?
@@ -104,7 +104,7 @@ priv struct AgreementSamples {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_variant_agreement(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, selection: deadlock.analysis.VariantSelection) -> AgreementPair
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
@@ -138,7 +138,7 @@ pub fn compare_variant_agreement(paths: deadlock.analysis.RunPaths, resources: d
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_scoring_pair(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, base: deadlock.analysis.ItemScoring, alternative: deadlock.analysis.ItemScoring) -> AgreementPair
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     if base.effect_scale == alternative.effect_scale && base.adoption_floor == alternative.adoption_floor {
         fail deadlock.data.Error.new("The comparison requires two different scoring rules")
     }
@@ -155,7 +155,7 @@ pub fn compare_scoring_pair(paths: deadlock.analysis.RunPaths, resources: deadlo
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn measure_pair_placebo(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, base: deadlock.analysis.ItemScoring, alternative: deadlock.analysis.ItemScoring, seeds: [u64]) -> Vec<f64>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let result = build_scoring_samples(inputs, base, alternative)?
@@ -189,7 +189,7 @@ pub fn measure_pair_placebo(paths: deadlock.analysis.RunPaths, resources: deadlo
 
 /// Returns the test states with the agreements of two score rules, and the hero count.
 priv fn build_scoring_samples(inputs: deadlock.analysis.AssemblyInputs, base: deadlock.analysis.ItemScoring, alternative: deadlock.analysis.ItemScoring) -> AgreementSamples
-    needs { std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { std.sys.Stdio } fails { deadlock.data.Error } {
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
     let effects = deadlock.analysis.estimate_development_effects(inputs)?
@@ -267,7 +267,7 @@ pub struct LabelHalves {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn measure_label_halves(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> Vec<LabelHalves>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
@@ -298,7 +298,7 @@ pub struct LandmarkAgreement {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_scoring_by_landmark(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, rules: [deadlock.analysis.ItemScoring]) -> Vec<LandmarkAgreement>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
@@ -338,7 +338,7 @@ pub struct FractionResult {
 ///
 /// Fails when a fraction is outside (0, 1], or when the run or a model fails.
 pub fn compare_training_fractions(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, fractions: [f64]) -> Vec<FractionResult>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
@@ -382,7 +382,7 @@ pub fn compare_training_fractions(paths: deadlock.analysis.RunPaths, resources: 
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_situational_signal(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> AgreementPair
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
@@ -423,7 +423,7 @@ pub struct BuildStability {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn measure_build_stability(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, scoring: deadlock.analysis.ItemScoring, cumulative: bool) -> Vec<BuildStability>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let development = deadlock.analysis.development_states(states)
@@ -471,7 +471,7 @@ priv fn core_items(build: deadlock.analysis.AssembledBuild) -> deadlock.analysis
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn measure_label_placebo(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, seeds: [u64]) -> Vec<f64>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
@@ -512,7 +512,7 @@ pub fn measure_label_placebo(paths: deadlock.analysis.RunPaths, resources: deadl
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_key_item_signal(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> AgreementPair
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)
@@ -559,7 +559,7 @@ pub struct VariantContrast {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_variant_contrasts(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, selection: deadlock.analysis.VariantSelection, seeds: [u64]) -> Vec<VariantContrast>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let held_out = deadlock.analysis.test_states(states)

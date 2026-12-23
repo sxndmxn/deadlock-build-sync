@@ -1,8 +1,8 @@
--- Each insert copies the cohort rows of one remote file. DuckLake reads only that file.
+-- Each insert copies the cohort rows of one remote file.
 -- The start time has no upper limit, so that later runs can use the same rows.
 INSERT INTO remote_cache.players
 SELECT
-    filename AS data_file,
+    $data_file AS data_file,
     match_id,
     account_id,
     player_slot,
@@ -23,17 +23,17 @@ SELECT
     "stats.net_worth",
     created_at,
     TRUE AS in_cohort
-FROM remote."main".match_player
+FROM read_vortex($data_file)
 WHERE
-    filename = $data_file
-    AND start_time >= $since::TIMESTAMPTZ
+    start_time >= $since::TIMESTAMPTZ
     AND match_mode = $match_mode
     AND game_mode = $game_mode
     AND average_badge BETWEEN $minimum_badge AND $maximum_badge
 UNION ALL
 -- Excluded revisions need only a key and a timestamp to supersede older rows.
+-- The Vortex extension cannot convert IS NOT TRUE, so coalesce handles an unknown rank.
 SELECT
-    filename AS data_file,
+    $data_file AS data_file,
     match_id,
     account_id,
     NULL AS player_slot,
@@ -54,12 +54,12 @@ SELECT
     NULL AS "stats.net_worth",
     created_at,
     FALSE AS in_cohort
-FROM remote."main".match_player
+FROM read_vortex($data_file)
 WHERE
-    filename = $data_file
-    AND start_time >= $since::TIMESTAMPTZ
-    AND (
+    start_time >= $since::TIMESTAMPTZ
+    AND NOT coalesce(
         match_mode = $match_mode
         AND game_mode = $game_mode
-        AND average_badge BETWEEN $minimum_badge AND $maximum_badge
-    ) IS NOT TRUE;
+        AND average_badge BETWEEN $minimum_badge AND $maximum_badge,
+        FALSE
+    );

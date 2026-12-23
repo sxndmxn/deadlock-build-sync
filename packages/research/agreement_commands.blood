@@ -25,7 +25,7 @@ priv fn print_pair(header: str, base: str, alternative: str, result: AgreementPa
 /// Options: `[SCALE[:FLOOR] ...]`. The output has one line for each rule.
 /// The effect scale `inf` selects items by adoption only.
 priv fn run_compare_item_scoring(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let rules = parse_rules(options)?
     if rules.is_empty() {
         for effect_scale in DEFAULT_EFFECT_SCALES { rules.push(deadlock.analysis.ItemScoring { effect_scale, adoption_floor: 0.0 }) }
@@ -45,7 +45,7 @@ priv fn run_compare_item_scoring(paths: deadlock.analysis.RunPaths, options: [st
 ///
 /// The output has one line for each coefficient.
 priv fn run_compare_key_item_signal(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     refuse_options(options)?
     print_pair("value", "core", "key_item", compare_key_item_signal(paths, deadlock.analysis.ExtractionResources {})?)?
 }
@@ -54,7 +54,7 @@ priv fn run_compare_key_item_signal(paths: deadlock.analysis.RunPaths, options: 
 ///
 /// Options: `SCALE[:FLOOR]...`. The output has one line for each rule and landmark.
 priv fn run_compare_scoring_by_landmark(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     if options.is_empty() { fail deadlock.data.Error.new("Usage: compare_scoring_by_landmark RUN_DIRECTORY SCALE[:FLOOR]...") }
     let rules = parse_rules(options)?
     write_line("rule\tlandmark_s\tagreement_coefficient\tstandard_error\tobservations")?
@@ -69,7 +69,7 @@ priv fn run_compare_scoring_by_landmark(paths: deadlock.analysis.RunPaths, optio
 /// Options: `BASE_RULE ALTERNATIVE_RULE`. The output has one line for each agreement coefficient.
 /// The comparison requires independent variation in the alternative agreement.
 priv fn run_compare_scoring_pair(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     if options.len() != 2 { fail deadlock.data.Error.new("Usage: compare_scoring_pair RUN_DIRECTORY BASE_RULE ALTERNATIVE_RULE") }
     let rules = parse_rules(options)?
     print_pair("agreement", options[0], options[1], compare_scoring_pair(paths, deadlock.analysis.ExtractionResources {}, rules[0], rules[1])?)?
@@ -79,7 +79,7 @@ priv fn run_compare_scoring_pair(paths: deadlock.analysis.RunPaths, options: [st
 ///
 /// The output has one line for each coefficient.
 priv fn run_compare_situational_signal(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     refuse_options(options)?
     print_pair("value", "core", "situational", compare_situational_signal(paths, deadlock.analysis.ExtractionResources {})?)?
 }
@@ -88,7 +88,7 @@ priv fn run_compare_situational_signal(paths: deadlock.analysis.RunPaths, option
 ///
 /// Options: `FRACTION...`. The output has one line for each fraction.
 priv fn run_compare_training_fractions(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let fractions: Vec<f64> = []
     for option in options { fractions.push(parse_number(option, "Usage: compare_training_fractions RUN_DIRECTORY FRACTION...")?) }
     write_line("fraction\tdevelopment_matches\tagreement_coefficient\tstandard_error\tobservations")?
@@ -102,7 +102,7 @@ priv fn run_compare_training_fractions(paths: deadlock.analysis.RunPaths, option
 ///
 /// Options: `[SCALE[:FLOOR] [cumulative]]`. The output has one line for each hero.
 priv fn run_measure_build_stability(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let scoring = if options.is_empty() { deadlock.analysis.ItemScoring {} } else { deadlock.analysis.ItemScoring.parse(options[0])? }
     let cumulative = options.len() > 1 && options[1] == "cumulative"
     write_line("hero_id\tcore_overlap\tsame_key_item")?
@@ -115,7 +115,7 @@ priv fn run_measure_build_stability(paths: deadlock.analysis.RunPaths, options: 
 ///
 /// The output has one line for each hero.
 priv fn run_measure_label_halves(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     refuse_options(options)?
     write_line("hero_id\teven_coefficient\teven_standard_error\teven_label\todd_coefficient\todd_standard_error\todd_label")?
     for halves in measure_label_halves(paths, deadlock.analysis.ExtractionResources {})? {
@@ -132,7 +132,7 @@ priv fn half_text(evaluation: deadlock.guides.BuildEvaluation) -> str {
 /// Options: `REPETITIONS`. The output has one z value for each line. With correct standard errors,
 /// about 5% of the z values are beyond ±2.
 priv fn run_measure_label_placebo(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let usage = "Usage: measure_label_placebo RUN_DIRECTORY REPETITIONS"
     if options.len() != 1 { fail deadlock.data.Error.new(usage) }
     let seeds = list_seeds(parse_count(options[0], usage)?)
@@ -145,7 +145,7 @@ priv fn run_measure_label_placebo(paths: deadlock.analysis.RunPaths, options: [s
 /// Options: `BASE_RULE ALTERNATIVE_RULE REPETITIONS`. The output has one z value for each repetition.
 /// With correct standard errors, about 5% of the z values are beyond ±2.
 priv fn run_measure_pair_placebo(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let usage = "Usage: measure_pair_placebo RUN_DIRECTORY BASE_RULE ALTERNATIVE_RULE REPETITIONS"
     if options.len() != 3 { fail deadlock.data.Error.new(usage) }
     let seeds = list_seeds(parse_count(options[2], usage)?)

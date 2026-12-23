@@ -4,34 +4,26 @@ CREATE TABLE IF NOT EXISTS remote_cache.files (
     visibility VARCHAR NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS remote_cache.snapshot_identity (
-    snapshot_id BIGINT PRIMARY KEY,
-    snapshot_time TIMESTAMPTZ NOT NULL,
-    schema_version BIGINT NOT NULL
+CREATE TABLE IF NOT EXISTS remote_cache.players (
+    data_file VARCHAR,
+    match_id UBIGINT,
+    account_id UINTEGER,
+    player_slot UINTEGER,
+    team VARCHAR,
+    hero_id UTINYINT,
+    average_badge UINTEGER,
+    won BOOLEAN,
+    start_time TIMESTAMPTZ,
+    duration_s UINTEGER,
+    rewards_eligible BOOLEAN,
+    player_match_outcome VARCHAR,
+    player_rank_initial_calibration_games UINTEGER,
+    "items.item_id" UINTEGER[],
+    "items.game_time_s" UINTEGER[],
+    "items.sold_time_s" UINTEGER[],
+    "items.imbued_ability_id" UINTEGER[],
+    "stats.time_stamp_s" UINTEGER[],
+    "stats.net_worth" UINTEGER[],
+    created_at TIMESTAMPTZ,
+    in_cohort BOOLEAN
 );
-
-CREATE TABLE IF NOT EXISTS remote_cache.players AS
-SELECT
-    ''::VARCHAR AS data_file,
-    match_id,
-    account_id,
-    player_slot,
-    team,
-    hero_id,
-    average_badge,
-    won,
-    start_time,
-    duration_s,
-    rewards_eligible,
-    player_match_outcome,
-    player_rank_initial_calibration_games,
-    "items.item_id",
-    "items.game_time_s",
-    "items.sold_time_s",
-    "items.imbued_ability_id",
-    "stats.time_stamp_s",
-    "stats.net_worth",
-    created_at,
-    TRUE AS in_cohort
-FROM remote."main".match_player
-WHERE FALSE;

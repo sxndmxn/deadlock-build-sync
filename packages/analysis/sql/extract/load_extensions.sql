@@ -3,7 +3,7 @@ INSTALL icu; -- noqa: PRS
 LOAD icu;
 -- GLOBAL also gives UTC to the connections of the concurrent remote copies.
 SET GLOBAL timezone = 'UTC';
-INSTALL ducklake;
-LOAD ducklake;
+INSTALL vortex;
+LOAD vortex;
 INSTALL httpfs;
 LOAD httpfs;

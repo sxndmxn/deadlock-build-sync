@@ -75,7 +75,7 @@ priv fn run_compare_effect_models(paths: deadlock.analysis.RunPaths, options: [s
 /// The output has one line for each sample, hero, phase, and item.
 /// Compare the samples to measure how reliable the effect estimates are.
 priv fn run_export_split_item_effects(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     refuse_options(options)?
     let rows = estimate_split_item_effects(paths, deadlock.analysis.ExtractionResources {})?
     let output = "sample\thero_id\tphase_s\titem_id\titem_name\ttier\tadoption\towner_win_rate\teffect\tobservations\n"

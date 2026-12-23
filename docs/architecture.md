@@ -37,7 +37,7 @@ graph TD
 | Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `api_sources`, `http_client`, `http_transport`, `uri` | Collect JSON through the synchronous API, validate responses, and handle transport retries. Define the transport service. |
 | Curl | `transport` | Send one HTTPS request through libcurl with time and size limits. |
 | Analysis | `refresh`, `run_configuration`, `run_manifest`, `sources`, `catalog_assets`, `ability_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
-| Analysis | `extraction`, `database`, `sql_resources`, `run_inputs`, `progression` | Copy match data from DuckLake, maintain the remote-file cache, and read typed local analysis inputs. |
+| Analysis | `extraction`, `database`, `sql_resources`, `run_inputs`, `progression` | Copy match data from the remote Vortex files, maintain the remote-file cache, and read typed local analysis inputs. |
 | Analysis | `item_effects`, `inventory_effects`, `ridge_logistic`, `item_imbues`, `item_statistics` | Estimate effects, select supported imbue targets, and count item purchases and wins. |
 | Analysis | `hero_build_production`, `hero_build_assembly`, `hero_assembly`, `build_assembly`, `purchase_order`, `build_variants`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
 | Analysis | `run_study` | Prepare default model inputs for production and research. |

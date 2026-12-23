@@ -22,7 +22,7 @@ pub struct ItemEffectRow {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn estimate_split_item_effects(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> Vec<ItemEffectRow>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let development = deadlock.analysis.development_states(inputs.states.rows)
     let samples = ResearchSample.open(paths, resources, inputs.states.rows, development)?
@@ -31,7 +31,7 @@ pub fn estimate_split_item_effects(paths: deadlock.analysis.RunPaths, resources:
 }
 
 priv fn fit_split_samples(states: [deadlock.analysis.LandmarkState], development: [u64], samples: ResearchSample, items: deadlock.analysis.ItemCatalog) -> Vec<ItemEffectRow>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let rows: Vec<ItemEffectRow> = []
     for parity in 0..2 {
         let sample = if parity == 0 { "even" } else { "odd" }

@@ -1,15 +1,32 @@
+-- Only base files record their start times. The run reads all other files.
+-- The visibility changes when the provider replaces the contents of a file.
 CREATE OR REPLACE TEMP TABLE remote_files AS
+WITH files AS (
+    SELECT
+        public_url,
+        generation,
+        unnest(files) AS remote_file
+    FROM remote_manifest
+),
+
+file_fields AS (
+    SELECT
+        public_url || '/' || struct_extract(remote_file, 'key') AS data_file,
+        struct_extract(remote_file, 'bytes') AS data_file_size_bytes,
+        struct_extract(remote_file, 'rows') AS data_file_rows,
+        struct_extract(remote_file, 'built_at') AS built_at,
+        struct_extract(remote_file, 'max_start_time') AS max_start_time
+    FROM files
+    WHERE struct_extract(remote_file, 'generation') = generation
+)
+
 SELECT
     data_file,
-    max(data_file_size_bytes) AS data_file_size_bytes,
-    sha256(to_json(list(
-        [
-            data_file_size_bytes::VARCHAR, data_file_footer_size::VARCHAR,
-            delete_file,
-            delete_file_size_bytes::VARCHAR,
-            delete_file_footer_size::VARCHAR
-        ]
-        ORDER BY delete_file
-    ))) AS visibility
-FROM ducklake_list_files('remote', 'match_player', snapshot_version => $version)
-GROUP BY data_file;
+    data_file_size_bytes,
+    sha256(to_json([
+        data_file_size_bytes::VARCHAR, data_file_rows::VARCHAR, built_at
+    ])) AS visibility
+FROM file_fields
+WHERE
+    max_start_time IS NULL
+    OR to_timestamp(max_start_time) >= $since::TIMESTAMPTZ;

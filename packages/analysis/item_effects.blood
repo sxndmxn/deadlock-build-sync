@@ -309,15 +309,12 @@ pub fn fit_landmark_models(owners: [u64], rows: [FeatureRow], width: u64, penalt
 /// Fails when a model cannot be fitted.
 pub fn estimate_item_effects(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, landmarks: [u64], penalties: EffectPenalties)
     -> std.BTreeMap<(u64, u64), HeroLandmarkEffects>
-    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
-    // The landmarks are independent, so each one uses its own task.
-    let estimates = std.tasks.par_map_dynamic(landmarks, 1) { landmark =>
-        try estimate_landmark_effects(states, selected, catalog, landmark, penalties)
-    }
+    fails { deadlock.data.Error } {
+    // The rows of each landmark need several gigabytes, so only one landmark is in memory at a time.
     let table: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
-    for estimate in move estimates {
-        let entries = (move estimate)?
-        for (key, effects) in move entries { table.insert(key, effects) }
+    for landmark in landmarks {
+        let estimates = estimate_landmark_effects(states, selected, catalog, landmark, penalties)?
+        for (key, effects) in move estimates { table.insert(key, effects) }
     }
     table
 }

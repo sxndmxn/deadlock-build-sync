@@ -45,7 +45,7 @@ priv fn extract_tables(paths: RunPaths, cohort: Cohort, resources: ExtractionRes
     fails { deadlock.data.Error } {
     let database = AnalysisDatabase.open(paths.database(), resources)?
     defer AnalysisDatabase.close(move database)
-    attach_source(database, paths)?
+    read_source_manifest(database, paths)?
     load_item_assets(database, paths)?
     extract_source_players(database, paths, cohort, resources)?
     std.sys.Stdio.eprintln("Preparing match tables")
@@ -61,25 +61,22 @@ priv fn extract_tables(paths: RunPaths, cohort: Cohort, resources: ExtractionRes
     collect_extraction_counts(database)?
 }
 
-/// Attaches one fixed snapshot of the remote lake.
-priv fn attach_source(database: AnalysisDatabase, paths: RunPaths)
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+/// Reads the manifest of the remote match files once, so the run uses one fixed file list.
+///
+/// Fails when the manifest is not ready or has a new format.
+priv fn read_source_manifest(database: AnalysisDatabase, paths: RunPaths)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     database.execute(SET_TEMP_DIRECTORY, bind_parameters([("directory", .Text(paths.raw_file("duckdb-tmp")))]))?
     database.run(LOAD_EXTENSIONS)?
-    database.run(CREATE_S3_SECRET)?
-    database.execute(CREATE_DUCKLAKE_SECRET, bind_parameters([("metadata_path", .Text(DUCKLAKE_URL))]))?
-    database.run(ATTACH_REMOTE)?
-    let version = bind_parameters([("version", .Unsigned(database.count(SELECT_CURRENT_SNAPSHOT, bind_parameters([]))?))])
-    database.run(DETACH_REMOTE)?
-    database.execute(ATTACH_REMOTE_SNAPSHOT, version)?
-    database.execute(CREATE_SOURCE_SNAPSHOT, version)?
+    database.execute_remote(CREATE_REMOTE_MANIFEST, bind_parameters([("manifest_url", .Text(MATCH_MANIFEST_URL))]))?
+    database.run(CREATE_SOURCE_SNAPSHOT)?
 }
 
 priv fn count_rows(database: AnalysisDatabase, table: str) -> u64 needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
     database.count(COUNT_TABLE_ROWS, bind_parameters([("table", .Text(table.clone()))]))?
 }
 
-/// Copies the cohort rows from the remote lake once, keeping the newest
+/// Copies the cohort rows from the remote files once, keeping the newest
 /// version of each player row. Later extraction steps read only this table.
 ///
 /// The cache keeps the rows of each remote file, so a run downloads only new files.
@@ -92,14 +89,8 @@ priv fn extract_source_players(database: AnalysisDatabase, paths: RunPaths, coho
     std.sys.Stdio.eprintln("Downloading ranked matches from $start to $end")
     set_threads(database, std.num.max(resources.threads, REMOTE_READ_THREADS))?
     attach_cache(database, paths.cache, cohort)?
-    let version = database.count(SELECT_SOURCE_SNAPSHOT, bind_parameters([]))?
-    let metadata = try database.execute(CREATE_REMOTE_FILES, bind_parameters([("version", .Unsigned(version))]))
-    let read_all = metadata.is_err()
-    if metadata is .Err(problem) {
-        std.sys.Stdio.eprintln("Cannot verify the file list. Read the complete snapshot. ${problem.message}")
-        database.run("CREATE OR REPLACE TEMP TABLE remote_files (data_file VARCHAR, data_file_size_bytes UBIGINT, visibility VARCHAR)")?
-    }
-    refresh_cache_visibility(database, version)?
+    database.execute(CREATE_REMOTE_FILES, bind_parameters([("since", .Timestamp(cohort.since))]))?
+    database.retry_transaction { => try database.run(DELETE_STALE_CACHE_ROWS) }?
     let missing = select_missing_files(database)?
     let files = count_rows(database, "remote_files")?
     let cached = if files > missing.len() { files - missing.len() } else { 0 }
@@ -112,8 +103,6 @@ priv fn extract_source_players(database: AnalysisDatabase, paths: RunPaths, coho
         ("maximum_badge", .Unsigned(cohort.ranks.maximum.badge())),
     ])
     download_files(database, missing, parameters)?
-    parameters.insert("read_all", .Boolean(read_all))
-    database.execute_remote(CREATE_CATALOG_PLAYERS, parameters)?
     database.execute(CREATE_SOURCE_PLAYERS, bind_parameters([("as_of", .Timestamp(cohort.as_of))]))?
     set_threads(database, resources.threads)?
 }
@@ -128,29 +117,6 @@ pub fn select_missing_files(database: AnalysisDatabase) -> Vec<RemoteFile>
         })
     }
     files
-}
-
-/// Removes cached rows that the source snapshot does not confirm.
-pub fn refresh_cache_visibility(database: AnalysisDatabase, version: u64)
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
-    let parameters = bind_parameters([("version", .Unsigned(version))])
-    let verified = (database.count(VERIFY_SNAPSHOT_HISTORY, parameters) ?? 0) == 1
-    database.retry_transaction { => try delete_stale_rows(database, verified) }?
-    // A missing checkpoint forces a full download on the next run.
-    let checkpoint = "INSERT INTO remote_cache.snapshot_identity SELECT snapshot_id, snapshot_time, schema_version FROM remote.snapshots() WHERE snapshot_id = $$version"
-    if (try database.execute(checkpoint, parameters)) is .Err(problem) {
-        std.sys.Stdio.eprintln("Cannot record the cache snapshot. ${problem.message}")
-    }
-}
-
-priv fn delete_stale_rows(database: AnalysisDatabase, verified: bool)
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
-    if !verified {
-        std.sys.Stdio.eprintln("The snapshot history does not confirm the cached rows. Download the cohort again.")
-        database.run("DELETE FROM remote_cache.files")?
-    }
-    database.run(DELETE_STALE_CACHE_ROWS)?
-    database.run("DELETE FROM remote_cache.snapshot_identity")?
 }
 
 /// Returns true for the cache file of another cohort, or for its write-ahead log.
@@ -174,7 +140,7 @@ priv fn is_other_cache(file: str, name: str) -> bool {
 priv fn attach_cache(database: AnalysisDatabase, directory: str, cohort: Cohort)
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Fs } fails { deadlock.data.Error } {
     let key = deadlock.data.fingerprint(deadlock.data.Json.object([
-        ("catalog", deadlock.data.Json.text(DUCKLAKE_URL)),
+        ("catalog", deadlock.data.Json.text(MATCH_MANIFEST_URL)),
         ("extraction", .Text(extraction_sql_sha256())),
         ("filters", cohort.cache_filters()?),
         ("sql", deadlock.data.Json.texts([CREATE_CACHE_TABLES, INSERT_CACHE_PLAYERS])),

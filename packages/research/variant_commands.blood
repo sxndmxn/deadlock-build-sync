@@ -18,7 +18,7 @@ priv fn parse_selection(items: str, separation: str, usage: str) -> deadlock.ana
 /// Options: `[DISTINCT_ITEMS SEPARATION]`. The options set the variant selection rule.
 /// The defaults are the installed rule. The output has one line for each agreement coefficient.
 priv fn run_compare_variant_agreement(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let usage = "Usage: compare_variant_agreement RUN_DIRECTORY [DISTINCT_ITEMS SEPARATION]"
     if options.len() != 0 && options.len() != 2 { fail deadlock.data.Error.new(usage) }
     let selection = if options.is_empty() { default_selection() } else { parse_selection(options[0], options[1], usage)? }
@@ -32,7 +32,7 @@ priv fn run_compare_variant_agreement(paths: deadlock.analysis.RunPaths, options
 /// start with `#` give the correlation of the halves, the variance between builds beyond the
 /// noise, and the placebo z values.
 priv fn run_compare_variant_contrasts(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let usage = "Usage: compare_variant_contrasts RUN_DIRECTORY DISTINCT_ITEMS SEPARATION REPETITIONS"
     if options.len() != 3 { fail deadlock.data.Error.new(usage) }
     let selection = parse_selection(options[0], options[1], usage)?
@@ -137,7 +137,7 @@ priv fn estimate_between_variance(estimates: [deadlock.analysis.CoefficientEstim
 /// Tier 4 item. The `gate` column names the first development gate that rejected the item, or
 /// `selected`. The `production_gate` column repeats the production check for selected items.
 priv fn run_explain_variant_candidates(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let rule = default_selection()
     if options.len() > 0 {
         let problem = "Separation must be a number from 0 to 1"

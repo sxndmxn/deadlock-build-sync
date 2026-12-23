@@ -206,7 +206,7 @@ The data is observational. It does not prove that an item causes a win.
 The two variant options control how different an additional build must be. Smaller values accept more similar additional builds.
 `hero-builds.json` records the values in `rules`. The defaults are the tested rules. See [Build method](docs/build-method.md#additional-builds).
 
-DuckDB downloads ICU, DuckLake, and HTTPFS extensions if they are missing.
+DuckDB downloads ICU, Vortex, and HTTPFS extensions if they are missing.
 Run manifest version 3 records the API origin, cohort, method, rules, snapshot, counts, and extraction SQL digest.
 The CLI checks the database digest and the fingerprints of all five source JSON files.
 For an older or unverifiable run, omit `--resume` and use a new run ID.
@@ -250,10 +250,10 @@ The error lists the affected paths. Keep these files intact.
 Use a separate empty directory with `--artifacts` to retain the previous files.
 
 The CLI keeps the downloaded match rows in `$XDG_STATE_HOME/deadlock-build-sync/offline/cache`, with one entry for each remote file.
-The CLI reuses files only when the snapshot history and file metadata confirm that the rows are unchanged.
-Changes to delete files invalidate the affected files.
-Deletions, gaps in the history, and unknown changes require a new cohort download.
-The CLI reads inline rows again on each run.
+The provider lists the current files in `https://data.deadlock-api.com/v2/manifest.json`.
+The CLI reuses a file only when its size, row count, and build time in the manifest are unchanged.
+It removes the rows of each file that left the manifest or changed.
+The run stops if the manifest is not ready or has a new format.
 This change to the extraction SQL requires a new run and a new cache on the first build after the update.
 A new patch or other rank options start a new cache and remove the old one.
 You can remove the directory at any time. The next run then downloads all files again.

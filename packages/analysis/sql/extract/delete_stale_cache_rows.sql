@@ -1,4 +1,4 @@
--- The cache drops the files that left the remote catalog,
+-- The cache drops the files that left the remote manifest,
 -- and the rows of an interrupted copy, which has no row in remote_cache.files.
 DELETE FROM remote_cache.files
 WHERE NOT EXISTS (

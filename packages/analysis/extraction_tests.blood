@@ -2,54 +2,71 @@ namespace deadlock.analysis
 
 /// An empty database in memory that cannot load extensions.
 priv fn open_fixture() -> AnalysisDatabase from {} needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
-    let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 128, threads: 1 })?
+    let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 512, threads: 1 })?
     errdefer AnalysisDatabase.close(move database)
     database.execute("SET autoinstall_known_extensions = false; SET autoload_known_extensions = false", bind_parameters([]))?
     database
 }
 
-test "verify insertions and inline deletions" {
+/// Writes a match manifest with one status and one file list, and reads it into the database.
+priv fn read_fixture_manifest(db: AnalysisDatabase, directory: str, status: str, files: str)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Fs } fails { deadlock.data.Error } {
+    let path = std.path.join(directory, "manifest.json")
+    let text = "{\"format_version\":1,\"version\":86,\"format\":\"vortex\",\"public_url\":\"https://host\",\"tables\":{\"other\":{},\"match_player\":{\"status\":\"$status\",\"generation\":3,\"files\":$files}}}"
+    try { std.sys.write_text(path, text)? } catch { problem => fail deadlock.data.io_error(problem) }
+    db.execute(CREATE_REMOTE_MANIFEST, bind_parameters([("manifest_url", .Text(path))]))?
+}
+
+priv fn delta_manifest_files(built_at: str, shared_files: str) -> str {
+    "[{\"key\":\"delta\",\"kind\":\"delta\",\"generation\":3,\"rows\":1,\"bytes\":7,\"built_at\":\"$built_at\"},$shared_files]"
+}
+
+test "the manifest gives the files of its generation that can have cohort rows" {
     provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
         let db = open_fixture()?
         defer AnalysisDatabase.close(move db)
+        let directory = std.test.TempDir.with_prefix("manifest")?
+        defer directory.close_quiet()
         let empty = bind_parameters([])
-        db.execute(r##"CREATE SCHEMA remote;
-        CREATE SCHEMA remote_cache;
-        CREATE TABLE history(snapshot_id BIGINT, snapshot_time TIMESTAMPTZ,schema_version BIGINT, changes MAP(VARCHAR,VARCHAR[]));
-        CREATE MACRO remote.snapshots() AS TABLE SELECT snapshot_id,snapshot_time,schema_version,changes FROM history;
-        INSERT INTO history VALUES (1,now(),1,MAP {'inlined_insert':['1']}),(2,now(),1,MAP {'tables_inserted_into':['1']}),(3,now(),1,MAP {'inlined_delete':['1']});
-        CREATE TABLE remote_cache.snapshot_identity AS SELECT snapshot_id,snapshot_time,schema_version FROM history WHERE snapshot_id=1;
-        CREATE TABLE remote_files AS SELECT 'a' AS data_file,'stable' AS visibility;
-        CREATE TABLE remote_cache.files AS SELECT data_file,visibility FROM remote_files;
-        CREATE TABLE remote_cache.players AS SELECT data_file FROM remote_files"##, empty)?
-        assert db.count(VERIFY_SNAPSHOT_HISTORY, bind_parameters([("version", .Unsigned(2))]))? == 1
-        refresh_cache_visibility(db, 2)?
+        let since = bind_parameters([("since", .Timestamp(1000))])
+        let shared_files = r##"{"key":"old","kind":"base","generation":3,"rows":1,"bytes":9,"built_at":"a","max_start_time":999},
+        {"key":"base","kind":"base","generation":3,"rows":1,"bytes":5,"built_at":"a","max_start_time":1000},
+        {"key":"retired","kind":"delta","generation":2,"rows":1,"bytes":5,"built_at":"a"}"##
+        read_fixture_manifest(db, directory.path(), "ready", delta_manifest_files("a", shared_files))?
+        db.run(CREATE_SOURCE_SNAPSHOT)?
+        assert db.count(SELECT_SOURCE_SNAPSHOT, empty)? == 86
+        db.run("ATTACH ':memory:' AS remote_cache")?
+        db.run(CREATE_CACHE_TABLES)?
+        db.execute(CREATE_REMOTE_FILES, since)?
+        let missing = select_missing_files(db)?
+        assert missing.len() == 2 && missing[0].data_file == "https://host/delta" && missing[1].data_file == "https://host/base"
+        // The cache keeps an unchanged file. It removes a changed file and a file that left the manifest.
+        for file in missing {
+            db.execute(INSERT_CACHE_FILE, bind_parameters([("data_file", .Text(file.data_file.clone())), ("visibility", .Text(file.visibility.clone()))]))?
+        }
+        db.run("INSERT INTO remote_cache.files VALUES ('https://host/left', 'a'); INSERT INTO remote_cache.players (data_file) SELECT data_file FROM remote_cache.files")?
+        db.run(DELETE_STALE_CACHE_ROWS)?
+        assert select_missing_files(db)?.is_empty()
+        assert db.count("SELECT count(*) FROM remote_cache.players", empty)? == 2
+        read_fixture_manifest(db, directory.path(), "ready", delta_manifest_files("b", shared_files))?
+        db.execute(CREATE_REMOTE_FILES, since)?
+        db.run(DELETE_STALE_CACHE_ROWS)?
+        let changed = select_missing_files(db)?
+        assert changed.len() == 1 && changed[0].data_file == "https://host/delta"
+        assert db.count("SELECT count(*) FROM remote_cache.players WHERE data_file='https://host/base'", empty)? == 1
         assert db.count("SELECT count(*) FROM remote_cache.players", empty)? == 1
-        refresh_cache_visibility(db, 3)?
-        assert db.count("SELECT count(*) FROM remote_cache.players", empty)? == 0
     }
 }
 
-test "a changed delete record invalidates its file" {
+test "a manifest that is not ready stops the run" {
     provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
         let db = open_fixture()?
         defer AnalysisDatabase.close(move db)
-        let empty = bind_parameters([])
-        db.execute(r##"CREATE SCHEMA remote_cache;
-        CREATE TABLE metadata(data_file VARCHAR, data_file_size_bytes BIGINT, data_file_footer_size BIGINT, delete_file VARCHAR,delete_file_size_bytes BIGINT,delete_file_footer_size BIGINT);
-        INSERT INTO metadata VALUES ('a', 1024, 1, NULL, NULL, NULL),('b', 2048, 1, NULL, NULL, NULL);
-        CREATE MACRO ducklake_list_files(c,t,snapshot_version:=NULL) AS TABLE
-        SELECT data_file,data_file_size_bytes,data_file_footer_size,delete_file,delete_file_size_bytes,delete_file_footer_size FROM metadata WHERE snapshot_version IS NOT NULL"##, empty)?
-        let version = bind_parameters([("version", .Unsigned(1))])
-        db.execute(CREATE_REMOTE_FILES, version)?
-        db.execute("CREATE TABLE remote_cache.files AS SELECT data_file,visibility FROM remote_files", empty)?
-        db.execute("CREATE TABLE remote_cache.players AS SELECT data_file FROM remote_files", empty)?
-        db.execute("UPDATE metadata SET delete_file='d' WHERE data_file='a'", empty)?
-        db.execute(CREATE_REMOTE_FILES, version)?
-        db.execute(DELETE_STALE_CACHE_ROWS, empty)?
-        let missing = select_missing_files(db)?
-        assert missing.len() == 1 && missing[0].data_file == "a"
-        assert db.count("SELECT count(*) FROM remote_cache.players WHERE data_file='b'", empty)? == 1
+        let directory = std.test.TempDir.with_prefix("manifest")?
+        defer directory.close_quiet()
+        read_fixture_manifest(db, directory.path(), "building", "[]")?
+        let result = try db.run(CREATE_SOURCE_SNAPSHOT)
+        assert result is .Err(problem) && problem.message.contains("not ready or has a new format")
     }
 }
 
@@ -100,9 +117,8 @@ test "every purchase uses one snapshot value" {
     }
 }
 
-priv fn count_eligible_matches(db: AnalysisDatabase, catalog: std.BTreeMap<str, deadlock.duckdb.Value>) -> u64
+priv fn count_eligible_matches(db: AnalysisDatabase) -> u64
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
-    db.execute(CREATE_CATALOG_PLAYERS, catalog)?
     db.execute(CREATE_SOURCE_PLAYERS, bind_parameters([("as_of", .Text("2026-01-02"))]))?
     db.execute(CREATE_ELIGIBLE_MATCHES, bind_parameters([("as_of_epoch_s", .Signed(1_800_000_000))]))?
     db.count("SELECT count(*) FROM eligible_matches", bind_parameters([]))?
@@ -113,23 +129,23 @@ test "rank and mode corrections apply before the cohort selection" {
         let db = open_fixture()?
         defer AnalysisDatabase.close(move db)
         let empty = bind_parameters([])
-        db.execute(r##"ATTACH ':memory:' AS remote;
-        ATTACH ':memory:' AS remote_cache;
-        CREATE TABLE remote.main.match_player AS
+        db.execute(r##"ATTACH ':memory:' AS remote_cache;
+        CREATE TABLE remote_players AS
         SELECT 1 AS match_id, i+1 AS account_id, i AS player_slot,
         CASE WHEN i < 6 THEN 'Team0' ELSE 'Team1' END AS team,
         i+1 AS hero_id, 80 AS average_badge, i < 6 AS won,
-        TIMESTAMP '2026-01-01 00:00:00' AS start_time,
+        TIMESTAMPTZ '2026-01-01 00:00:00+00' AS start_time,
         1200 AS duration_s, true AS rewards_eligible,
         CASE WHEN i < 6 THEN 'Win' ELSE 'Loss' END AS player_match_outcome,
         0 AS player_rank_initial_calibration_games,
         [42] AS "items.item_id", [605] AS "items.game_time_s",
         [0] AS "items.sold_time_s", [0] AS "items.imbued_ability_id",
         [600] AS "stats.time_stamp_s", [5000] AS "stats.net_worth",
-        revision AS created_at,
+        to_timestamp(revision) AS created_at,
         CASE WHEN revision=1 THEN 'original' ELSE 'correction' END AS filename,
         'Ranked' AS match_mode, 'Normal' AS game_mode
-        FROM range(12) AS players(i) CROSS JOIN range(1,3) AS versions(revision)"##, empty)?
+        FROM range(12) AS players(i) CROSS JOIN range(1,3) AS versions(revision);
+        CREATE MACRO read_vortex(path) AS TABLE SELECT * FROM remote_players WHERE filename = path"##, empty)?
         db.execute(CREATE_CACHE_TABLES, empty)?
         let filters = bind_parameters([
             ("match_mode", .Text(MATCH_MODE)), ("game_mode", .Text(GAME_MODE)),
@@ -138,27 +154,24 @@ test "rank and mode corrections apply before the cohort selection" {
         let file = filters.clone()
         file.insert("data_file", .Text("original"))
         db.execute(INSERT_CACHE_PLAYERS, file)?
-        let catalog = filters.clone()
-        catalog.insert("read_all", .Boolean(false))
-        assert count_eligible_matches(db, catalog)? == 1
+        assert count_eligible_matches(db)? == 1
         db.execute(CREATE_PLAYER_MATCHES, empty)?
         db.execute(CREATE_PLAYER_SNAPSHOTS, empty)?
         db.execute(CREATE_TEAM_SNAPSHOTS, empty)?
         assert db.count("SELECT count(*) FROM team_snapshots WHERE team_net_worth=30000", empty)? == 2
-        db.execute("UPDATE remote.main.match_player SET average_badge=90 WHERE created_at=2", empty)?
+        db.execute("UPDATE remote_players SET average_badge=90 WHERE filename='correction'", empty)?
         file.insert("data_file", .Text("correction"))
         db.execute(INSERT_CACHE_PLAYERS, file)?
         assert db.count("SELECT count(*) FROM remote_cache.players WHERE NOT in_cohort AND \"items.item_id\" IS NULL", empty)? == 12
-        assert count_eligible_matches(db, catalog)? == 0
-        db.execute("DELETE FROM remote_cache.players WHERE data_file='correction'", empty)?
-        db.execute("UPDATE remote.main.match_player SET filename='ducklake_inlined_data_1' WHERE created_at=2", empty)?
-        assert count_eligible_matches(db, catalog)? == 0
-        db.execute("DELETE FROM remote_cache.players", empty)?
-        catalog.insert("read_all", .Boolean(true))
-        assert count_eligible_matches(db, catalog)? == 0
-        db.execute("UPDATE remote.main.match_player SET average_badge=80, match_mode='Casual' WHERE created_at=2", empty)?
-        assert count_eligible_matches(db, catalog)? == 0
-        db.execute("UPDATE remote.main.match_player SET created_at=0 WHERE created_at=2", empty)?
-        assert count_eligible_matches(db, catalog)? == 1
+        assert count_eligible_matches(db)? == 0
+        // An unknown rank and another mode are also exclusions.
+        for change in ["average_badge=NULL", "average_badge=80, match_mode='Casual'"] {
+            db.execute("DELETE FROM remote_cache.players WHERE data_file='correction'", empty)?
+            db.execute("UPDATE remote_players SET $change WHERE filename='correction'", empty)?
+            db.execute(INSERT_CACHE_PLAYERS, file)?
+            assert count_eligible_matches(db)? == 0
+        }
+        db.execute("UPDATE remote_cache.players SET created_at=to_timestamp(0) WHERE data_file='correction'", empty)?
+        assert count_eligible_matches(db)? == 1
     }
 }

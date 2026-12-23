@@ -1,6 +1,6 @@
 namespace deadlock.analysis
 
-pub const DUCKLAKE_URL: str = "https://data.deadlock-api.com/v1/catalog.ducklake"
+pub const MATCH_MANIFEST_URL: str = "https://data.deadlock-api.com/v2/manifest.json"
 pub const RANK_RESET_AT: str = "2026-07-30T19:14:37Z"
 
 /// The settings of a run request.
