@@ -26,7 +26,15 @@ SELECT
     "stats.time_stamp_s",
     "stats.net_worth"
 FROM remote_cache.players
-WHERE start_time <= $as_of::TIMESTAMPTZ
+WHERE
+    start_time <= $as_of::TIMESTAMPTZ
+    -- Most excluded rows belong to matches without a cohort row. The window
+    -- must not sort them, because a full patch has 77 million of these rows.
+    AND match_id IN (
+        SELECT c.match_id
+        FROM remote_cache.players AS c
+        WHERE c.in_cohort
+    )
 WINDOW revision AS (PARTITION BY match_id, account_id, start_time, created_at)
 QUALIFY row_number() OVER (
     PARTITION BY match_id, account_id, start_time

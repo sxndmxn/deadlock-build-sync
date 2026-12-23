@@ -254,3 +254,20 @@ test "a file with another row count does not enter the cache" {
         assert db.count("SELECT count(*) FROM remote_cache.files", empty)? == 1
     }
 }
+
+test "unrelated excluded rows do not use the memory of the revision selection" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 100, threads: 1 })?
+        defer AnalysisDatabase.close(move db)
+        let directory = std.test.TempDir.with_prefix("revisions")?
+        defer directory.close_quiet()
+        // Without temporary files, a sort of all rows fails at the memory limit.
+        db.run("SET temp_directory = ''; ATTACH '${std.path.join(directory.path(), "cache.duckdb")}' AS remote_cache")?
+        db.run(CREATE_CACHE_TABLES)?
+        db.run(r##"INSERT INTO remote_cache.players (data_file, match_id, account_id, start_time, created_at, in_cohort)
+        SELECT 'file', i, i, TIMESTAMPTZ '2026-01-01 00:00:00+00', to_timestamp(1), i = 0 FROM range(1000000) AS t(i);
+        CHECKPOINT remote_cache"##)?
+        db.execute(CREATE_SOURCE_PLAYERS, bind_parameters([("as_of", .Text("2026-01-02"))]))?
+        assert db.count("SELECT count(*) FROM source_players", bind_parameters([]))? == 1
+    }
+}
