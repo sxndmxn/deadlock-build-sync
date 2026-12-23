@@ -46,7 +46,7 @@ priv fn create_split_inputs(sample: ResearchSample, odd_target: u64) -> deadlock
 }
 
 test "each sample uses its own ten imbue purchases" {
-    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
         let states: Vec<deadlock.analysis.LandmarkState> = []
         for id in 0..40 {
             let state = create_test_state(id)

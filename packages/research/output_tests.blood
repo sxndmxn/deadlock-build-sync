@@ -27,7 +27,7 @@ test "the placebo order uses the mixed keys" {
 }
 
 test "option errors precede the run" {
-    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
         let paths = deadlock.analysis.RunPaths { run: "", raw: "", cache: "" }
         let cases: Vec<(str, Vec<str>, str)> = [
             ("compare_scoring_pair", ["1"], "Usage: compare_scoring_pair RUN_DIRECTORY BASE_RULE ALTERNATIVE_RULE"),

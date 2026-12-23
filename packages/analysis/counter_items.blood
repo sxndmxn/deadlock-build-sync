@@ -95,7 +95,7 @@ pub fn spirit_conditions(states: [LandmarkState], selected: [u64], spirit_mean: 
 ///
 /// Fails when a condition has the wrong value count, or when the model fails.
 pub fn fit_group_interactions(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, groups: [ItemSet], conditions: [Vec<f64>], hero_terms: bool)
-    -> Vec<CoefficientEstimate> needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> Vec<CoefficientEstimate> fails { deadlock.data.Error } {
     for values in conditions {
         if values.len() != selected.len() { fail deadlock.data.Error.new("Each condition requires one value for each state") }
     }
@@ -170,7 +170,7 @@ pub fn mean_enemy_spirit_share(states: [LandmarkState], selected: [u64]) -> f64 
 ///
 /// Fails when a model cannot be fitted.
 pub fn estimate_counter_evidence(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups)
-    -> Vec<deadlock.guides.CounterEvidence> needs { deadlock.math.Libm, std.tasks.Tasks } fails { deadlock.data.Error } {
+    -> Vec<deadlock.guides.CounterEvidence> needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     let supported: Vec<deadlock.guides.CounterEvidence> = []
     for evidence in measure_counter_groups(table, selected, catalog, groups, true)? {
         if evidence.is_supported() { supported.push(evidence.clone()) }
@@ -191,7 +191,7 @@ priv struct CounterPhaseFit {
 ///
 /// Fails when a model cannot be fitted.
 pub fn measure_counter_groups(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups, hero_terms: bool)
-    -> Vec<deadlock.guides.CounterEvidence> needs { deadlock.math.Libm, std.tasks.Tasks } fails { deadlock.data.Error } {
+    -> Vec<deadlock.guides.CounterEvidence> needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     let spirit_mean = mean_enemy_spirit_share(table.rows, selected)
     // The phases are independent, so each one uses its own task.
     let fits = std.tasks.par_map_dynamic(LATE_PHASES, 1) { phase_s =>
@@ -224,7 +224,7 @@ pub fn measure_counter_groups(table: StateTable, selected: [u64], catalog: ItemC
 
 /// Fits the counter model of one phase. The result is missing when the phase has no states.
 priv fn measure_counter_phase(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups, phase_s: u64, spirit_mean: f64, hero_terms: bool)
-    -> Option<CounterPhaseFit> needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> Option<CounterPhaseFit> fails { deadlock.data.Error } {
     let positions = filter_states(table.rows, selected) { state => state.landmark_s == phase_s }
     if positions.is_empty() { return .None }
     let conditions: Vec<Vec<f64>> = [

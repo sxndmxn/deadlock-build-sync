@@ -111,7 +111,7 @@ It must not damage or discard user-owned Steam data.
   Errors in this package can damage user data.
 - `deadlock.cli` controls workflows through the library interfaces.
   Keep `sync` simple to use without arguments.
-- `deadlock.duckdb`, `deadlock.math`, and `deadlock.curl` own the C interfaces. Other packages contain no C code.
+- `deadlock.duckdb` and `deadlock.curl` own the C interfaces. Other packages contain no C code.
 - Reject cyclic package dependencies.
 - The manifests define package dependencies and capabilities. The compiler checks both.
   Guide code cannot use the network or start processes.

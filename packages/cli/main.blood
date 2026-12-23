@@ -2,7 +2,7 @@ namespace deadlock.cli
 
 priv fn run_command_stage(command: Command) -> u8
     needs {
-        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
         deadlock.steam.ProcessInspection, std.sys.Host, std.tasks.Tasks
     } fails { deadlock.data.Error } {
     deadlock.data.trace_operation("cli.run_command", .Some("command")) { => run_command(command)? }
@@ -11,7 +11,7 @@ priv fn run_command_stage(command: Command) -> u8
 /// Runs a command, with an execution trace when the command line requests it.
 priv fn run_traced(parsed: ParsedCommand, command: Command) -> u8
     needs {
-        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
         deadlock.steam.ProcessInspection, std.sys.Host, std.tasks.Tasks
     } fails { deadlock.data.Error } {
     let .Some(mode) = parsed.trace else { return run_command(command)? }
@@ -25,7 +25,7 @@ priv fn run_traced(parsed: ParsedCommand, command: Command) -> u8
 
 priv fn run_program(arguments: [str]) -> u8
     needs {
-        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
         deadlock.steam.ProcessInspection, std.sys.Host, std.tasks.Tasks
     } fails { deadlock.data.Error } {
     let parsed = match parse_arguments(arguments, std.sys.Env.var(TRACE_VARIABLE)) {
@@ -50,7 +50,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc } {
         // A closed output pipe gives an error, so the cleanup of the command runs.
         std.sys.Process.ignore_sigpipe()
-        provide { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.curl.Native, deadlock.data.Trace.File, deadlock.steam.NewName, std.tasks.PoolTasks } {
+        provide { deadlock.duckdb.Native, deadlock.curl.Native, deadlock.data.Trace.File, deadlock.steam.NewName, std.tasks.PoolTasks } {
             provide { deadlock.curl.CurlTransport, deadlock.steam.SystemFileMetadata } {
                 provide { deadlock.steam.LinuxProcesses } {
                     match (try run_program(std.os.args())) {

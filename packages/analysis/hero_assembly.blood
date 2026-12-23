@@ -26,7 +26,7 @@ pub struct HeroAssembly {
 ///
 /// Fails when the owner statistics are invalid.
 pub fn select_development_builds(hero_id: u64, states: [LandmarkState], selected: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, rule: VariantSelection)
-    -> DevelopmentBuilds needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> DevelopmentBuilds fails { deadlock.data.Error } {
     let main = assemble_build(hero_id, table, catalog, medians, ItemScoring {})
     let development = filter_states(states, selected) { state => !state.is_test() }
     let variants: Vec<ItemVariant> = []
@@ -44,7 +44,7 @@ pub fn select_development_builds(hero_id: u64, states: [LandmarkState], selected
 ///
 /// Fails when the run has no item effects at all, or when assembly fails.
 pub fn refit_builds(hero_id: u64, states: [LandmarkState], selected: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, rule: VariantSelection, chosen: [ItemVariant])
-    -> HeroAssembly needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> HeroAssembly fails { deadlock.data.Error } {
     let own = assemble_build(hero_id, table, catalog, medians, ItemScoring {})
     let generic = own.is_none()
     if generic { own = assemble_fallback_build(hero_id, table, catalog, medians) }

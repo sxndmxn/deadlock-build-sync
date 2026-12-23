@@ -8,7 +8,7 @@ priv fn create_test_sample(move heroes: deadlock.data.Json) -> ResearchSample ne
 }
 
 test "states include calibration inventory and samples use their own purchases" {
-    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace.Off } {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
         let sample = create_test_sample(.List([]))?
         defer ResearchSample.close(move sample)
         sample.database.run("CREATE TABLE player_matches AS SELECT 10 AS match_id, i AS player_slot,

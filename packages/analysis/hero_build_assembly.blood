@@ -19,7 +19,7 @@ priv struct TestedHero {
 ///
 /// Fails when a model fails or a hero cannot be assembled.
 pub fn assemble_hero_builds(inputs: AssemblyInputs, heroes: std.BTreeMap<u64, str>, rule: VariantSelection) -> AssembledHeroes
-    needs { deadlock.math.Libm, std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
     let states: [LandmarkState] = inputs.states.rows
     let development_effects = estimate_development_effects(inputs)?
     let positions: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
@@ -70,7 +70,7 @@ pub fn assemble_hero_builds(inputs: AssemblyInputs, heroes: std.BTreeMap<u64, st
 
 /// Selects the builds of one hero from the development fold and tests them on the test fold.
 priv fn test_hero(hero_id: u64, inputs: AssemblyInputs, own: [u64], effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, rule: VariantSelection) -> TestedHero
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let states: [LandmarkState] = inputs.states.rows
     let held_out = filter_states(states, own) { state => state.is_test() }
     let selected = select_development_builds(hero_id, states, own, effects, inputs.catalog, inputs.development_medians, rule)?
@@ -100,7 +100,7 @@ priv fn find_test(tests: [BuildTest], hero_id: u64, key_item: Option<u64>) -> u6
 
 /// Assembles the installed builds of one hero from all folds.
 priv fn refit_hero(hero: TestedHero, name: str, inputs: AssemblyInputs, own: [u64], effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, tests: [BuildTest], rule: VariantSelection)
-    -> Vec<deadlock.guides.HeroBuild> needs { deadlock.math.Libm, std.sys.Stdio } fails { deadlock.data.Error } {
+    -> Vec<deadlock.guides.HeroBuild> needs { std.sys.Stdio } fails { deadlock.data.Error } {
     let hero_id = hero.hero_id
     let assembly = refit_builds(hero_id, inputs.states.rows, own, effects, inputs.catalog, inputs.medians, rule, hero.variants)?
     for (item, gate) in assembly.dropped {

@@ -50,15 +50,13 @@ pub fn InventoryDesign.from_states(states: [LandmarkState], selected: [u64], cat
 
 pub fn InventoryDesign.width(design: InventoryDesign) -> u64 { design.items + design.pairs.len() + SLOTS.len() + 3 }
 
-pub fn InventoryDesign.add_features(design: InventoryDesign, state: LandmarkState, catalog: ItemCatalog, mut row: Vec<(u64, f64)>, offset: u64)
-    needs { deadlock.math.Libm } {
+pub fn InventoryDesign.add_features(design: InventoryDesign, state: LandmarkState, catalog: ItemCatalog, mut row: Vec<(u64, f64)>, offset: u64) {
     design.visit_features(state.hero_id, state.landmark_s, state.net_worth, state.item_ids, catalog) { index, value =>
         row.push((offset + index, value))
     }
 }
 
-priv fn InventoryDesign.visit_features(design: InventoryDesign, hero: u64, phase: u64, worth: u64, items: [u64], catalog: ItemCatalog, add: (u64, f64) -> ())
-    needs { deadlock.math.Libm } {
+priv fn InventoryDesign.visit_features(design: InventoryDesign, hero: u64, phase: u64, worth: u64, items: [u64], catalog: ItemCatalog, add: (u64, f64) -> ()) {
     let timing = relative_net_worth(worth, phase)
     let progression = catalog.progression.get_view(hero)
     let spend: [u64; 3] = [0, 0, 0]
@@ -110,8 +108,7 @@ pub struct InventoryEffects {
     pub net_worth: u64 = 0
 }
 
-pub fn InventoryEffects.score(effects: InventoryEffects, hero: u64, phase: u64, items: ItemSet, catalog: ItemCatalog) -> f64
-    needs { deadlock.math.Libm } {
+pub fn InventoryEffects.score(effects: InventoryEffects, hero: u64, phase: u64, items: ItemSet, catalog: ItemCatalog) -> f64 {
     if effects.coefficients.is_empty() { return 0.0 }
     let score = 0.0
     effects.design.visit_features(hero, phase, effects.net_worth, items.ids, catalog) { index, value =>

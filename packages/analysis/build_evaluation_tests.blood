@@ -26,70 +26,64 @@ priv fn is_worse(contrast: Option<deadlock.guides.BuildContrast>) -> bool {
 }
 
 test "a comparison that the team lead explains has no contrast at any scale" {
-    provide { deadlock.math.Libm } {
-        let items: Vec<ItemAsset> = []
-        for id in 1..=2 {
-            items.push(ItemAsset { item_id: id, item_name: "$id", class_name: "$id", tier: 3, cost: 3200, component_items_json: "[]", slot: "weapon", is_active: false })
+    let items: Vec<ItemAsset> = []
+    for id in 1..=2 {
+        items.push(ItemAsset { item_id: id, item_name: "$id", class_name: "$id", tier: 3, cost: 3200, component_items_json: "[]", slot: "weapon", is_active: false })
+    }
+    let catalog = ItemCatalog.new(move items)?
+    let main: Vec<PhaseSet> = [PhaseSet { phase_s: 1800, items: ItemSet.from_ids([1]) }]
+    let variant: Vec<PhaseSet> = [PhaseSet { phase_s: 1800, items: ItemSet.from_ids([2]) }]
+    let selected: Vec<u64> = [id for id in 0..200]
+    let cases: Vec<(f64, f64)> = [(0.0, 1.0 / 600_001.0), (0.0, 0.05), (0.1, 0.1 + 1e-12)]
+    for (baseline, lead) in cases {
+        let states = create_test_states(200)
+        for index in 0..200 {
+            let owns_variant = index >= 100
+            states[index].item_ids.push(if owns_variant { 2 } else { 1 })
+            states[index].team_lead = if owns_variant { lead } else { baseline }
         }
-        let catalog = ItemCatalog.new(move items)?
-        let main: Vec<PhaseSet> = [PhaseSet { phase_s: 1800, items: ItemSet.from_ids([1]) }]
-        let variant: Vec<PhaseSet> = [PhaseSet { phase_s: 1800, items: ItemSet.from_ids([2]) }]
-        let selected: Vec<u64> = [id for id in 0..200]
-        let cases: Vec<(f64, f64)> = [(0.0, 1.0 / 600_001.0), (0.0, 0.05), (0.1, 0.1 + 1e-12)]
-        for (baseline, lead) in cases {
-            let states = create_test_states(200)
-            for index in 0..200 {
-                let owns_variant = index >= 100
-                states[index].item_ids.push(if owns_variant { 2 } else { 1 })
-                states[index].team_lead = if owns_variant { lead } else { baseline }
-            }
-            assert evaluate_contrast(states, selected, main, variant, catalog)?.is_none()
-            for index in 0..200 { states[index].team_lead = if index % 2 == 0 { lead } else { baseline } }
-            assert is_worse(evaluate_contrast(states, selected, main, variant, catalog)?)
-        }
+        assert evaluate_contrast(states, selected, main, variant, catalog)?.is_none()
+        for index in 0..200 { states[index].team_lead = if index % 2 == 0 { lead } else { baseline } }
+        assert is_worse(evaluate_contrast(states, selected, main, variant, catalog)?)
     }
 }
 
 test "an uncertain control rank has no contrast and redundant controls have one" {
-    provide { deadlock.math.Libm } {
-        let lower = 199_999.0 / 599_999.0
-        let upper = 200_000.0 / 600_002.0
-        let leads: [f64; 4] = [-upper, -lower, lower, upper]
-        let states = create_test_states(200)
-        let samples: Vec<ContrastSample> = []
-        for index in 0..200 {
-            states[index].average_badge = if index < 100 { 81 } else { 82 }
-            states[index].team_lead = leads[index / 50]
-            states[index].won = index % 50 < (if index % 100 < 50 { 30 } else { 20 })
-            samples.push(ContrastSample { state: index, shared: 0.0, mean: 0.5, difference: if index % 100 < 50 { -0.5 } else { 0.5 } })
-        }
-        assert fit_contrast(states, samples)?.is_none()
-        for index in 0..200 { states[index].team_lead = if index < 100 { -lower } else { lower } }
-        assert is_worse(fit_contrast(states, samples)?)
+    let lower = 199_999.0 / 599_999.0
+    let upper = 200_000.0 / 600_002.0
+    let leads: [f64; 4] = [-upper, -lower, lower, upper]
+    let states = create_test_states(200)
+    let samples: Vec<ContrastSample> = []
+    for index in 0..200 {
+        states[index].average_badge = if index < 100 { 81 } else { 82 }
+        states[index].team_lead = leads[index / 50]
+        states[index].won = index % 50 < (if index % 100 < 50 { 30 } else { 20 })
+        samples.push(ContrastSample { state: index, shared: 0.0, mean: 0.5, difference: if index % 100 < 50 { -0.5 } else { 0.5 } })
     }
+    assert fit_contrast(states, samples)?.is_none()
+    for index in 0..200 { states[index].team_lead = if index < 100 { -lower } else { lower } }
+    assert is_worse(fit_contrast(states, samples)?)
 }
 
 test "a match has at most five states and ties count" {
-    provide { deadlock.math.Libm } {
-        let states: Vec<LandmarkState> = []
-        let samples: Vec<ContrastSample> = []
-        for id in 0..41 {
-            for landmark in EVALUATION_LANDMARKS {
-                let state = create_test_state(id)
-                state.landmark_s = landmark
-                state.won = id % 2 == 0
-                samples.push(ContrastSample { state: states.len(), shared: 0.0, mean: 0.5, difference: if id < 20 { -0.5 } else if id < 40 { 0.5 } else { 0.0 } })
-                states.push(state)
-            }
+    let states: Vec<LandmarkState> = []
+    let samples: Vec<ContrastSample> = []
+    for id in 0..41 {
+        for landmark in EVALUATION_LANDMARKS {
+            let state = create_test_state(id)
+            state.landmark_s = landmark
+            state.won = id % 2 == 0
+            samples.push(ContrastSample { state: states.len(), shared: 0.0, mean: 0.5, difference: if id < 20 { -0.5 } else if id < 40 { 0.5 } else { 0.0 } })
+            states.push(state)
         }
-        assert fit_contrast(states, samples)?.is_some()
-        samples.push(samples[0])
-        assert fit_contrast(states, samples)?.is_none()
     }
+    assert fit_contrast(states, samples)?.is_some()
+    samples.push(samples[0])
+    assert fit_contrast(states, samples)?.is_none()
 }
 
 test "an unavailable agreement differs from a fitted zero" {
-    provide { std.sys.Host, deadlock.math.Libm } {
+    provide { std.sys.Host } {
         let catalog = read_catalog_fixture()?
         let states = create_test_states(200)
         for index in 0..200 { states[index].won = index % 2 == 0 }
@@ -110,39 +104,35 @@ test "an unavailable agreement differs from a fitted zero" {
 }
 
 test "comparisons without support have no contrast" {
-    provide { deadlock.math.Libm } {
-        let states = create_test_states(200)
-        let signs: [f64; 2] = [-1.0, 1.0]
-        for sign in signs {
-            let one_side: Vec<ContrastSample> = []
-            for id in 0..200 {
-                let share = if id < 100 { 0.5 } else { 0.0 }
-                one_side.push(ContrastSample { state: id, shared: 1.0, mean: share, difference: sign * share })
-            }
-            assert fit_contrast(states, one_side)?.is_none()
-        }
-        let constant: Vec<(u64, f64)> = [(id, 1.0) for id in 0..200]
-        assert evaluate_agreements(states, constant)?.confidence == .Limited
-        let collinear: Vec<ContrastSample> = []
+    let states = create_test_states(200)
+    let signs: [f64; 2] = [-1.0, 1.0]
+    for sign in signs {
+        let one_side: Vec<ContrastSample> = []
         for id in 0..200 {
-            let difference = if id % 2 == 0 { 0.5 } else { -0.5 }
-            collinear.push(ContrastSample { state: id, shared: difference + 0.5, mean: 0.5, difference })
+            let share = if id < 100 { 0.5 } else { 0.0 }
+            one_side.push(ContrastSample { state: id, shared: 1.0, mean: share, difference: sign * share })
         }
-        assert fit_contrast(states, collinear)?.is_none()
+        assert fit_contrast(states, one_side)?.is_none()
     }
+    let constant: Vec<(u64, f64)> = [(id, 1.0) for id in 0..200]
+    assert evaluate_agreements(states, constant)?.confidence == .Limited
+    let collinear: Vec<ContrastSample> = []
+    for id in 0..200 {
+        let difference = if id % 2 == 0 { 0.5 } else { -0.5 }
+        collinear.push(ContrastSample { state: id, shared: difference + 0.5, mean: 0.5, difference })
+    }
+    assert fit_contrast(states, collinear)?.is_none()
 }
 
 test "a contrast needs 200 states and counts each match once" {
-    provide { deadlock.math.Libm } {
-        let states = create_test_states(200)
-        for support in 19..=20 {
-            let samples: Vec<ContrastSample> = [ContrastSample { state: id, shared: 1.0, mean: 0.5, difference: if id < support { -0.5 } else { 0.5 } } for id in 0..200]
-            assert fit_contrast(states, samples[..199])?.is_none()
-            assert fit_contrast(states, samples)?.is_some() == (support == 20)
-            let twice = samples.clone()
-            for sample in samples { twice.push(sample) }
-            let .Some(counts) = count_match_support(states, twice) else { fail deadlock.data.Error.new("The support is missing") }
-            assert counts.is_sufficient(400) == (support == 20)
-        }
+    let states = create_test_states(200)
+    for support in 19..=20 {
+        let samples: Vec<ContrastSample> = [ContrastSample { state: id, shared: 1.0, mean: 0.5, difference: if id < support { -0.5 } else { 0.5 } } for id in 0..200]
+        assert fit_contrast(states, samples[..199])?.is_none()
+        assert fit_contrast(states, samples)?.is_some() == (support == 20)
+        let twice = samples.clone()
+        for sample in samples { twice.push(sample) }
+        let .Some(counts) = count_match_support(states, twice) else { fail deadlock.data.Error.new("The support is missing") }
+        assert counts.is_sufficient(400) == (support == 20)
     }
 }

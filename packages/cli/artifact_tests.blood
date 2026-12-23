@@ -72,7 +72,7 @@ test "recovery completes an interrupted first installation" {
 
 /// Runs the build command with a home and a state directory below the root. Returns its error text.
 priv fn run_build_command(root: str, artifacts: str) -> str
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.Malformed } {
+    needs { deadlock.duckdb.Native, std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.Malformed } {
     provide { deadlock.data.Trace.Off, deadlock.steam.SystemFileMetadata } {
         provide { ReferenceApi([]), StoppedProcesses, std.sys.Env.Fixed(reference_environment(root)?) } {
             let text = error_text(try run_program(["build", "--api-base-url", "invalid", "--artifacts", artifacts.clone()]))
@@ -83,7 +83,7 @@ priv fn run_build_command(root: str, artifacts: str) -> str
 
 /// A directory with other files and no catalog is user data. Installation refuses it.
 test "a directory with user data is refused before extraction" {
-    provide { std.sys.Host, std.os.Libc, deadlock.duckdb.Native, deadlock.math.Libm, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, deadlock.duckdb.Native, std.tasks.PoolTasks } {
         let root = std.test.TempDir.with_prefix("artifacts")?
         defer root.close_quiet()
         let catalog = reference_catalog()?
@@ -246,7 +246,7 @@ test "recovery keeps both artifact sets when the destination reappears" {
 }
 
 test "a link to an existing or missing directory is refused before generation" {
-    provide { std.sys.Host, std.os.Libc, deadlock.duckdb.Native, deadlock.math.Libm, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, deadlock.duckdb.Native, std.tasks.PoolTasks } {
         let root = std.test.TempDir.with_prefix("artifacts")?
         defer root.close_quiet()
         let catalog = reference_catalog()?

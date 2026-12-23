@@ -6,8 +6,7 @@ Package {
         Dep { name: "deadlock.guides", caps: [.Fs, .Random] }
         Dep { name: "deadlock.input" }
         Dep { name: "deadlock.duckdb", allow_ffi: true }
-        Dep { name: "deadlock.math", allow_ffi: true }
     ]
-    // The tests provide the DuckDB and mathematics libraries.
+    // The tests provide the DuckDB library.
     ffi: Ffi {}
 }

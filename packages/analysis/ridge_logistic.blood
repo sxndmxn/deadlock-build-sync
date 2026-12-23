@@ -40,7 +40,7 @@ pub fn check_matrix_budget(width: u64) fails { deadlock.data.Error } {
 /// Fails when the cluster count differs from the row count,
 /// or when the Hessian is not positive definite.
 pub fn RidgeFit.clustered_standard_error(fit: RidgeFit, index: u64, rows: [FeatureRow], clusters: [u64]) -> f64
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     influence_error(fit.match_influences(index, rows, clusters)?)
 }
 
@@ -54,7 +54,7 @@ pub fn sum_squares(influences: std.BTreeMap<u64, f64>) -> f64 {
 }
 
 pub fn RidgeFit.match_influences(fit: RidgeFit, index: u64, rows: [FeatureRow], clusters: [u64]) -> std.BTreeMap<u64, f64>
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     if rows.len() != clusters.len() { fail deadlock.data.Error.new("Each row requires one cluster") }
     let width = fit.coefficients.len()
     let unit = std.Vec.filled<f64>(width, 0.0)
@@ -87,7 +87,7 @@ priv fn score_row(row: FeatureRow, coefficients: [f64]) -> f64 {
 /// Fails for inconsistent dimensions, a feature index outside the width,
 /// or a Hessian that is not positive definite.
 pub fn fit_ridge_logistic(rows: [FeatureRow], prior: [f64], penalty: [f64]) -> RidgeFit
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let selected: Vec<u64> = []
     for index in 0..rows.len() { selected.push(index) }
     fit_selected_rows(rows, selected, prior, penalty)?
@@ -95,7 +95,7 @@ pub fn fit_ridge_logistic(rows: [FeatureRow], prior: [f64], penalty: [f64]) -> R
 
 /// Fits the selected rows, as `fit_ridge_logistic` does.
 pub fn fit_selected_rows(rows: [FeatureRow], selected: [u64], prior: [f64], penalty: [f64]) -> RidgeFit
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let width = prior.len()
     let valid = penalty.len() == width && width != 0
     for value in prior { valid = valid && value.is_finite() }
@@ -150,13 +150,12 @@ priv fn KahanSum.add(mut sum: KahanSum, term: f64) {
     sum.total = next
 }
 
-priv fn penalized_loss(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64]) -> f64
-    needs { deadlock.math.Libm } {
+priv fn penalized_loss(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64]) -> f64 {
     let sum = KahanSum {}
     for row in selected {
         let score = score_row(rows[row], coefficients)
         let margin = if rows[row].label > 0.5 { -score } else { score }
-        sum.add(std.f64.max(margin, 0.0) + deadlock.math.Libm.ln_1p(deadlock.math.Libm.exp(-std.f64.abs(margin))))
+        sum.add(std.f64.max(margin, 0.0) + std.f64.log1p(std.f64.exp(-std.f64.abs(margin))))
     }
     for index in 0..coefficients.len() {
         let distance = coefficients[index] - prior[index]
@@ -166,10 +165,9 @@ priv fn penalized_loss(rows: [FeatureRow], selected: [u64], coefficients: [f64],
 }
 
 /// Returns the logistic probability for a linear score.
-pub fn logistic(score: f64) -> f64 needs { deadlock.math.Libm } { 1.0 / (1.0 + deadlock.math.Libm.exp(-score)) }
+pub fn logistic(score: f64) -> f64 { 1.0 / (1.0 + std.f64.exp(-score)) }
 
-priv fn accumulate_derivatives(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64], mut hessian: [f64]) -> Vec<f64>
-    needs { deadlock.math.Libm } {
+priv fn accumulate_derivatives(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64], mut hessian: [f64]) -> Vec<f64> {
     let width = coefficients.len()
     for value in mut hessian { value = 0.0 }
     let gradient = std.Vec.filled<f64>(width, 0.0)

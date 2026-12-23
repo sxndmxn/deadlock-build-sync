@@ -76,10 +76,9 @@ pub fn ItemScoring.parse(text: str) -> ItemScoring fails { deadlock.data.Error }
 ///
 /// The logarithm keeps the build close to items that players at this rank use.
 /// The effect term moves the choice toward items that win more in similar states.
-priv fn ItemScoring.score_item(scoring: ItemScoring, effects: HeroLandmarkEffects, column: u64) -> f64
-    needs { deadlock.math.Libm } {
+priv fn ItemScoring.score_item(scoring: ItemScoring, effects: HeroLandmarkEffects, column: u64) -> f64 {
     if effects.adoption[column] < scoring.adoption_floor { return -std.f64.from_bits(std.f64.INF) }
-    deadlock.math.Libm.ln(effects.adoption[column] / MINIMUM_ADOPTION) + effects.effects[column] / scoring.effect_scale
+    std.f64.ln(effects.adoption[column] / MINIMUM_ADOPTION) + effects.effects[column] / scoring.effect_scale
 }
 
 /// Assembles a generic build for a hero without its own item effects.
@@ -87,7 +86,7 @@ priv fn ItemScoring.score_item(scoring: ItemScoring, effects: HeroLandmarkEffect
 /// A hero with fewer than 100 rows at every phase has no hero model. The build then uses
 /// the effects and the adoption of all heroes, and its evidence label is `limited`.
 pub fn assemble_fallback_build(hero_id: u64, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>)
-    -> Option<AssembledBuild> needs { deadlock.math.Libm } {
+    -> Option<AssembledBuild> {
     let generic: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
     for phase in PHASES {
         if table.get_cloned((ALL_HEROES, phase)) is .Some(effects) { generic.insert((hero_id, phase), effects) }
@@ -97,7 +96,7 @@ pub fn assemble_fallback_build(hero_id: u64, table: std.BTreeMap<(u64, u64), Her
 
 /// Assembles a build phase by phase within the hero's median item spend.
 pub fn assemble_build(hero_id: u64, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, scoring: ItemScoring)
-    -> Option<AssembledBuild> needs { deadlock.math.Libm } {
+    -> Option<AssembledBuild> {
     let owned = ItemSet {}
     let added: Vec<(u64, u64)> = []
     for phase in PHASES {
@@ -136,7 +135,7 @@ pub fn has_owned_upgrade(owned: ItemSet, item_id: u64, catalog: ItemCatalog) -> 
 }
 
 priv fn advance_phase(previous: ItemSet, effects: HeroLandmarkEffects, catalog: ItemCatalog, scoring: ItemScoring, mut added: Vec<(u64, u64)>, hero: u64, phase: u64)
-    -> ItemSet needs { deadlock.math.Libm } {
+    -> ItemSet {
     let owned = previous.clone()
     let purchased = ItemSet {}
     for (_, item) in added { purchased.insert(item) }
@@ -201,7 +200,7 @@ pub fn describe_item(hero_id: u64, item: u64, phase: u64, table: std.BTreeMap<(u
 /// the adoption across all heroes. Lift prefers items that this hero uses more than
 /// other heroes over items that every hero buys.
 priv fn select_key_item(core: [deadlock.guides.BuildItem], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog)
-    -> Option<u64> needs { deadlock.math.Libm } {
+    -> Option<u64> {
     let has_late = false
     for item in core { has_late = has_late || item.tier >= EXPENSIVE_TIER }
     let best: Option<u64> = .None
@@ -213,7 +212,7 @@ priv fn select_key_item(core: [deadlock.guides.BuildItem], table: std.BTreeMap<(
             common = effects.adoption[column]
         }
         let value = item.effect / KEY_ITEM_EFFECT_SCALE
-            + deadlock.math.Libm.ln(item.adoption / std.f64.max(common, 1e-6))
+            + std.f64.ln(item.adoption / std.f64.max(common, 1e-6))
         // The last of equal values is the result.
         if best is .None || !(compare_floats(value, best_value) is .Less) {
             best = .Some(item.item_id)

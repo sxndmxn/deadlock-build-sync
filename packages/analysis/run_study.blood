@@ -23,7 +23,7 @@ pub fn state_heroes(states: [LandmarkState], selected: [u64]) -> ItemSet {
 ///
 /// Fails when a model cannot be fitted.
 pub fn estimate_all_effects(inputs: AssemblyInputs) -> std.BTreeMap<(u64, u64), HeroLandmarkEffects>
-    needs { deadlock.math.Libm, std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
     std.sys.Stdio.eprintln("Estimating item effects from all matches")
     estimate_item_effects(inputs.states.rows, all_states(inputs.states.rows), inputs.catalog, PHASES, EffectPenalties {})?
 }
@@ -32,7 +32,7 @@ pub fn estimate_all_effects(inputs: AssemblyInputs) -> std.BTreeMap<(u64, u64), 
 ///
 /// Fails when a model cannot be fitted.
 pub fn estimate_development_effects(inputs: AssemblyInputs) -> std.BTreeMap<(u64, u64), HeroLandmarkEffects>
-    needs { deadlock.math.Libm, std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
     std.sys.Stdio.eprintln("Estimating item effects from development matches")
     estimate_item_effects(inputs.states.rows, development_states(inputs.states.rows), inputs.catalog, PHASES, EffectPenalties {})?
 }

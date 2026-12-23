@@ -39,7 +39,7 @@ pub struct AgreementFit {
 ///
 /// Fails when the model cannot be fitted.
 pub fn evaluate_build(states: [LandmarkState], selected: [u64], phase_sets: [PhaseSet], catalog: ItemCatalog) -> AgreementFit
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let samples = EvaluationRows {}
     for position in selected {
         if measure_agreement(states[position], phase_sets, catalog) is .Some(agreement)
@@ -55,7 +55,7 @@ pub fn evaluate_build(states: [LandmarkState], selected: [u64], phase_sets: [Pha
 ///
 /// Fails when the model cannot be fitted.
 pub fn evaluate_agreements(states: [LandmarkState], samples: [(u64, f64)]) -> deadlock.guides.BuildEvaluation
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let rows = EvaluationRows {}
     for (position, agreement) in samples {
         if agreement_row(states[position], agreement) is .Some(row) {
@@ -79,7 +79,7 @@ pub struct PooledBuild {
 ///
 /// Fails when the model cannot be fitted.
 pub fn evaluate_pooled_builds(states: [LandmarkState], builds: [PooledBuild], catalog: ItemCatalog) -> deadlock.guides.BuildEvaluation
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let groups: std.BTreeMap<(u64, u64), u64> = std.BTreeMap.new()
     let samples = EvaluationRows {}
     for index in 0..builds.len() {
@@ -100,7 +100,7 @@ pub fn evaluate_pooled_builds(states: [LandmarkState], builds: [PooledBuild], ca
 }
 
 priv fn fit_agreement(samples: EvaluationRows, width: u64) -> AgreementFit
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let observations = samples.rows.len()
     if observations < MINIMUM_TEST_OBSERVATIONS || !has_independent_variation(samples.rows, width, AGREEMENT_COLUMN) {
         return AgreementFit {
@@ -144,7 +144,7 @@ priv fn owned_share(items: ItemSet, owned: ItemSet, catalog: ItemCatalog) -> Opt
     .Some(catalog.cost(items.intersection(owned)).to_f64() / cost.to_f64())
 }
 
-priv fn agreement_row(state: LandmarkState, agreement: f64) -> Option<FeatureRow> needs { deadlock.math.Libm } {
+priv fn agreement_row(state: LandmarkState, agreement: f64) -> Option<FeatureRow> {
     let .Some(position) = landmark_position(state.landmark_s) else { return .None }
     let features = covariate_features(state)
     features.push((AGREEMENT_COLUMN, agreement))
@@ -176,7 +176,7 @@ pub struct ContrastSample {
 ///
 /// Fails when the model cannot be fitted.
 pub fn evaluate_contrast(states: [LandmarkState], selected: [u64], main: [PhaseSet], variant: [PhaseSet], catalog: ItemCatalog)
-    -> Option<deadlock.guides.BuildContrast> needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> Option<deadlock.guides.BuildContrast> fails { deadlock.data.Error } {
     fit_contrast(states, measure_contrast_samples(states, selected, main, variant, catalog))?
 }
 
@@ -333,7 +333,7 @@ pub fn has_independent_variation(rows: [FeatureRow], width: u64, target: u64) ->
 ///
 /// Fails when the model cannot be fitted.
 pub fn fit_contrast(states: [LandmarkState], samples: [ContrastSample]) -> Option<deadlock.guides.BuildContrast>
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let observations = samples.len()
     let .Some(support) = count_match_support(states, samples) else { return .None }
     if !support.is_sufficient(observations) { return .None }

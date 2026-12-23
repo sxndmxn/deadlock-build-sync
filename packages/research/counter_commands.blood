@@ -11,7 +11,7 @@ const WEAPON_DEFENSE: str = "Weapon Shielding,Battle Vest,Bullet Resilience,Meta
 /// A positive spirit defense coefficient and a negative weapon defense coefficient
 /// agree with the hypothesis.
 priv fn run_estimate_counter_interactions(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     if options.len() != 0 && options.len() != 2 {
         fail deadlock.data.Error.new("Usage: estimate_counter_interactions RUN_DIRECTORY [SPIRIT_ITEMS WEAPON_ITEMS]")
     }
@@ -32,7 +32,7 @@ priv fn run_estimate_counter_interactions(paths: deadlock.analysis.RunPaths, opt
 /// landmark, standardized within the phase. The model also adjusts for the enemy spirit share.
 /// The output has one line for each phase and group.
 priv fn run_estimate_enemy_item_counters(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let hero_terms = options.len() > 1 && options[options.len() - 1] == "hero-terms"
     let end = if hero_terms { options.len() - 1 } else { options.len() }
     if end < 2 { fail deadlock.data.Error.new("Usage: estimate_enemy_item_counters RUN_DIRECTORY CONDITION_CLASSES GROUP_CLASSES... [hero-terms]") }
@@ -57,7 +57,7 @@ priv fn interaction_columns(value: deadlock.analysis.CoefficientEstimate, z_deci
 /// Options: `REPETITIONS`. The output has one line for each z value. With correct standard
 /// errors, about 5% of the z values are beyond ±2.
 priv fn run_measure_counter_placebo(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let usage = "Usage: measure_counter_placebo RUN_DIRECTORY REPETITIONS"
     if options.len() != 1 { fail deadlock.data.Error.new(usage) }
     let seeds = list_seeds(parse_count(options[0], usage)?)
@@ -72,7 +72,7 @@ priv fn run_measure_counter_placebo(paths: deadlock.analysis.RunPaths, options: 
 /// Options: `WINDOWS [hero-terms]`. The output has one line for each window, group, and phase.
 /// A positive coefficient means that the group wins more against its damage type.
 priv fn run_measure_counter_windows(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let usage = "Usage: measure_counter_windows RUN_DIRECTORY WINDOWS [hero-terms]"
     let hero_terms = options.len() == 2 && options[1] == "hero-terms"
     if options.len() != 1 && !hero_terms { fail deadlock.data.Error.new(usage) }
@@ -99,7 +99,7 @@ priv fn run_measure_counter_windows(paths: deadlock.analysis.RunPaths, options: 
 /// `screen` ignores `HERO_IDS` and tests each enemy hero alone, on all matches and on the even
 /// and odd match halves.
 priv fn run_estimate_enemy_hero_counters(paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let usage = "Usage: estimate_enemy_hero_counters RUN_DIRECTORY HERO_IDS GROUP_CLASSES... [hero=ID] [parity=0|1] [placebo=REPETITIONS] [screen]"
     if options.is_empty() { fail deadlock.data.Error.new(usage) }
     let request = EnemyHeroTest { standardize: true, groups: [] }
@@ -138,7 +138,7 @@ priv fn run_estimate_enemy_hero_counters(paths: deadlock.analysis.RunPaths, opti
 
 /// Tests each enemy hero alone, on all matches and on each match half.
 priv fn run_screen(study: EnemyHeroStudy, base: EnemyHeroTest)
-    needs { deadlock.math.Libm, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { std.sys.Stdio } fails { deadlock.data.Error } {
     let enemies = study.hero_ids().ids
     let request = base.clone()
     request.conditions = [deadlock.analysis.ItemSet { ids: [hero] } for hero in enemies]

@@ -27,7 +27,7 @@ const EXPERIMENTS: [str; 20] = [
 priv fn usage_text() -> str { "Usage: research EXPERIMENT RUN_DIRECTORY [OPTIONS]\n${std.text.join(EXPERIMENTS.to_vec(), "\n")}" }
 
 priv fn run_experiment(name: str, paths: deadlock.analysis.RunPaths, options: [str])
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     match name {
         "compare_effect_models" => run_compare_effect_models(paths, options)?,
         "compare_item_scoring" => run_compare_item_scoring(paths, options)?,
@@ -68,7 +68,7 @@ priv fn lock_run(directory: str) -> std.os.Fd from {} needs { std.sys.Fs } fails
 }
 
 priv fn run_program(arguments: [str])
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     if arguments.len() == 1 && arguments[0] == "--help" {
         write_line(usage_text())?
         return
@@ -82,7 +82,7 @@ priv fn run_program(arguments: [str])
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
         match (try run_program(std.os.args())) {
             .Ok(_) => 0,
             .Err(problem) => {

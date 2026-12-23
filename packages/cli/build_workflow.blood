@@ -21,7 +21,7 @@ pub struct GeneratedBuilds {
 ///
 /// Fails when extraction, production, validation, or the artifact write fails.
 pub fn generate_builds(request: BuildRequest) -> GeneratedBuilds
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
     fails { deadlock.data.Error } {
     prepare_artifacts(request.artifacts)?
     let run = extract_traced_run(request.refresh)?

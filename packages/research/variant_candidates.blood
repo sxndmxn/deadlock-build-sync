@@ -18,7 +18,7 @@ pub struct VariantCandidateReport {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn explain_variant_candidates(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, rule: deadlock.analysis.VariantSelection) -> Vec<VariantCandidateReport>
-    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let effects = deadlock.analysis.estimate_all_effects(inputs)?

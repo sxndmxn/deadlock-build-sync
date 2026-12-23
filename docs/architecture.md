@@ -17,7 +17,6 @@ graph TD
   Research[deadlock.research] --> Analysis
   Curl --> Input
   Analysis --> DuckDB[deadlock.duckdb]
-  Analysis --> Math[deadlock.math]
   Analysis --> Input
   Analysis --> Guides
   Analysis --> Data
@@ -44,7 +43,6 @@ graph TD
 | Analysis | `run_study` | Prepare default model inputs for production and research. |
 | Research | `main` and one module for each experiment group | Compare models and build choices on extracted runs. |
 | DuckDB | `session`, `native/duckdb_session.c` | Own the DuckDB C interface, bound parameters, and result rows. |
-| Math | `libm` | Call the C mathematics library. |
 | Guides | `hero_build`, `hero_build_json`, `hero_build_validation`, `ability_focus`, `ability_order`, `build_tags`, `build_tag_catalog` | Own the catalog contract and select the build's ability focus, ability order, and tags. |
 | Guides | `build_title`, `build_text`, `build_markdown`, `hero_presentation`, `presentation`, `mechanics_text`, `html_entities` | Format validated evidence for Markdown and Steam. Define the panel layout and managed trailer. |
 | Steam | `cache_discovery`, `cache_location`, `steam_identity`, `process_check` | Resolve the local Steam account and files. Check that Deadlock has stopped before a write. |

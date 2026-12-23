@@ -56,7 +56,7 @@ pub fn EnemyHeroStudy.hero_ids(study: EnemyHeroStudy) -> deadlock.analysis.ItemS
 ///
 /// Fails when an item class name is unknown, or when a model fails.
 pub fn EnemyHeroStudy.measure(study: EnemyHeroStudy, request: EnemyHeroTest) -> Vec<EnemyHeroResult>
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let states: [deadlock.analysis.LandmarkState] = study.inputs.states.rows
     let groups: Vec<deadlock.analysis.ItemSet> = []
     for names in request.groups { groups.push(find_item_classes(study.inputs.catalog, names)?) }

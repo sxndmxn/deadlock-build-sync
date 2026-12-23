@@ -257,7 +257,7 @@ test "ability requests use the cohort and the development cutoff" {
         order_reply("", 1_791_650_000),
         order_reply("&include_item_ids=42", 1_791_676_800),
     ]
-    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace.Off, std.tasks.PoolTasks, ReferenceApi(replies) } {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off, std.tasks.PoolTasks, ReferenceApi(replies) } {
         let root = std.test.TempDir.with_prefix("resume")?
         defer root.close_quiet()
         let resources = deadlock.analysis.ExtractionResources { memory_limit_mb: 64, threads: 1 }

@@ -221,7 +221,7 @@ pub const ALL_HEROES: u64 = 0
 /// The covariate features of a state: intercept, relative net worth, team lead, rank, and relative owned item cost.
 ///
 /// Every model of the package starts its feature row with these columns.
-pub fn covariate_features(state: LandmarkState) -> Vec<(u64, f64)> needs { deadlock.math.Libm } {
+pub fn covariate_features(state: LandmarkState) -> Vec<(u64, f64)> {
     [
         (0, 1.0),
         (1, relative_net_worth(state.net_worth, state.landmark_s)),
@@ -234,7 +234,7 @@ pub fn covariate_features(state: LandmarkState) -> Vec<(u64, f64)> needs { deadl
 /// Converts a landmark state to model features.
 ///
 /// Relative net worth is the logarithm of net worth divided by 20 souls per second.
-pub fn build_feature_row(state: LandmarkState, catalog: ItemCatalog) -> FeatureRow needs { deadlock.math.Libm } {
+pub fn build_feature_row(state: LandmarkState, catalog: ItemCatalog) -> FeatureRow {
     let features = covariate_features(state)
     for item in state.item_ids {
         if catalog.column(item) is .Some(column) { features.push((COVARIATES + column, 1.0)) }
@@ -242,9 +242,9 @@ pub fn build_feature_row(state: LandmarkState, catalog: ItemCatalog) -> FeatureR
     FeatureRow { features: move features, label: state.label() }
 }
 
-pub fn relative_net_worth(net_worth: u64, landmark_s: u64) -> f64 needs { deadlock.math.Libm } {
-    deadlock.math.Libm.ln(std.num.max(net_worth, 1).to_f64())
-        - deadlock.math.Libm.ln(std.num.max(landmark_s, 1).to_f64() * 20.0)
+pub fn relative_net_worth(net_worth: u64, landmark_s: u64) -> f64 {
+    std.f64.ln(std.num.max(net_worth, 1).to_f64())
+        - std.f64.ln(std.num.max(landmark_s, 1).to_f64() * 20.0)
 }
 
 /// Converts an average match badge to a rank covariate: 0 at badge 80, and 1 for each 20 badges.
@@ -270,7 +270,7 @@ pub struct LandmarkModels {
 ///
 /// Each row has its hero at the same position of `owners`. Fails when a model cannot be fitted.
 pub fn fit_landmark_models(owners: [u64], rows: [FeatureRow], width: u64, penalties: EffectPenalties) -> LandmarkModels
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let hero_ids = ItemSet.from_ids(owners)
     // The first hero has no indicator column, because the intercept describes it.
     let hero_column: std.BTreeMap<u64, u64> = std.BTreeMap.new()
@@ -309,7 +309,7 @@ pub fn fit_landmark_models(owners: [u64], rows: [FeatureRow], width: u64, penalt
 /// Fails when a model cannot be fitted.
 pub fn estimate_item_effects(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, landmarks: [u64], penalties: EffectPenalties)
     -> std.BTreeMap<(u64, u64), HeroLandmarkEffects>
-    needs { deadlock.math.Libm, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     // The landmarks are independent, so each one uses its own task.
     let estimates = std.tasks.par_map_dynamic(landmarks, 1) { landmark =>
         try estimate_landmark_effects(states, selected, catalog, landmark, penalties)
@@ -324,7 +324,7 @@ pub fn estimate_item_effects(states: [LandmarkState], selected: [u64], catalog: 
 
 priv fn estimate_landmark_effects(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, landmark: u64, penalties: EffectPenalties)
     -> Vec<((u64, u64), HeroLandmarkEffects)>
-    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     let item_end = COVARIATES + catalog.items.len()
     let positions = filter_states(states, selected) { state => state.landmark_s == landmark }
     if positions.is_empty() { return [] }

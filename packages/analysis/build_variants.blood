@@ -111,7 +111,7 @@ pub struct VariantResult {
 ///
 /// Fails when the owner statistics are invalid.
 pub fn select_item_variants(hero_id: u64, states: [LandmarkState], development: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, main: AssembledBuild, rule: VariantSelection)
-    -> VariantResult needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> VariantResult fails { deadlock.data.Error } {
     let candidates: Vec<VariantCandidate> = []
     let builds: std.BTreeMap<u64, ItemVariant> = std.BTreeMap.new()
     for item in catalog.items {
@@ -171,7 +171,7 @@ priv fn select_distinct_variants(mut candidates: Vec<VariantCandidate>, mut buil
 ///
 /// Fails when the owner statistics are invalid.
 pub fn describe_item_variant(hero_id: u64, item_id: u64, states: [LandmarkState], selected: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>)
-    -> (VariantCandidate, Option<ItemVariant>) needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> (VariantCandidate, Option<ItemVariant>) fails { deadlock.data.Error } {
     let candidate = VariantCandidate { item_id, adoption: [0.0, 0.0], effect: [0.0, 0.0] }
     let supported = false
     for index in 0..LATE_PHASES.len() {
@@ -217,7 +217,7 @@ pub fn describe_item_variant(hero_id: u64, item_id: u64, states: [LandmarkState]
 
 /// Summarizes the owner states with the hero item effects, as the hero models are summarized.
 priv fn condition_item_adoption(hero_id: u64, states: [LandmarkState], owned: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog)
-    -> std.BTreeMap<(u64, u64), HeroLandmarkEffects> needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    -> std.BTreeMap<(u64, u64), HeroLandmarkEffects> fails { deadlock.data.Error } {
     let conditioned: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
     for phase in PHASES {
         let .Some(effects) = table.get_view((hero_id, phase)) else { continue }
