@@ -3,7 +3,7 @@ Package {
     version: "0.2.0"
     deps: [
         Dep { name: "deadlock.data" }
-        Dep { name: "deadlock.guides" }
+        Dep { name: "deadlock.guides", caps: [.Fs, .Random] }
     ]
     ffi: Ffi {}
 }

@@ -36,7 +36,7 @@ priv fn attached_target(build: deadlock.guides.HeroBuild, targets: std.BTreeMap<
     selected.for_each_item { item =>
         if item.item_id == item_id {
             found = true
-            target = item.imbue_target.clone()
+            target = item.imbue_target
         }
     }
     if !found { fail deadlock.data.Error.new("The fixture item is missing") }

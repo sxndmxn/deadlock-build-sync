@@ -1,6 +1,6 @@
 # Third-party notices
 
-The Rust KV3 codec uses format algorithms from these MIT-licensed projects:
+The KV3 codec uses format algorithms from these MIT-licensed projects:
 
 - [ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat).
 - [SourceIO](https://github.com/REDxEYE/SourceIO).

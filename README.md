@@ -8,17 +8,19 @@ The CLI installs the builds in Steam's **My Builds** on Linux.
 
 ## Install
 
-Install Rustup.
-Install a C++ compiler for bundled DuckDB.
-The checkout selects the pinned Rust toolchain.
+The command is written in [Blood](https://github.com/anomalyco/blood). `workspace.blood` pins the compiler version.
+Install Blood, Clang 16 or later, `jaq`, and the libcurl development files.
+The first command after the checkout downloads the pinned DuckDB source and compiles it. This step takes about 3 minutes on 10 processor cores.
 
 ```bash
 git clone https://github.com/sxndmxn/deadlock-build-sync.git
 cd deadlock-build-sync
-cargo install --path crates/deadlock-build-sync --locked
+bash scripts/build_duckdb.sh
+blood build deadlock.cli.main -o ~/.local/bin/deadlock-build-sync
 ```
 
-The Linux AMD64 release contains the same executable. Install the extracted executable:
+The Linux AMD64 release contains the same executable. It needs an x86-64-v3 processor and the `libcurl.so.4` system library.
+Install the extracted executable:
 
 ```bash
 mkdir -p ~/.local/bin

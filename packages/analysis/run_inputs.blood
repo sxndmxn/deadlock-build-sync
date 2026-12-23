@@ -30,13 +30,7 @@ pub fn load_assembly_inputs(database: AnalysisDatabase, parameters: std.BTreeMap
     snapshot.insert("landmark_seconds", .Text("[$landmark_text]"))
     let states = load_landmark_states(database, snapshot)?
     for landmark in EVALUATION_LANDMARKS {
-        let present = false
-        for state in states.rows {
-            if state.landmark_s == landmark {
-                present = true
-                break
-            }
-        }
+        let present = for state in states.rows { if state.landmark_s == landmark { break true } } else { false }
         if !present {
             fail deadlock.data.Error.new("The extracted landmark states have no rows at $landmark s. The run has too few matches, or select_landmark_states.sql dropped a landmark")
         }
@@ -48,7 +42,7 @@ pub fn load_assembly_inputs(database: AnalysisDatabase, parameters: std.BTreeMap
     for item in deadlock.data.array(shop)? {
         if is_active_row(item) { active.insert(deadlock.data.integer(item, "id")?) }
     }
-    for index in 0..assets.len() { assets[index].is_active = active.contains(assets[index].item_id) }
+    for asset in mut assets { asset.is_active = active.contains(asset.item_id) }
     let catalog = ItemCatalog.new(move assets)?
     let inputs = ApiInputs.read(paths.raw_file(DEVELOPMENT_INPUTS_FILE))?
     let all_assets = deadlock.data.read_json(paths.raw_file(ITEM_ASSETS_FILE))?

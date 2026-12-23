@@ -296,13 +296,9 @@ priv fn is_affine_copy(rows: [FeatureRow], column: u64) -> bool {
     for previous in 1..column {
         let other_scale = rows[second].features[previous].1 - origin[previous].1
         if other_scale == 0.0 { continue }
-        let equal = true
-        for row in rows {
-            if !is_equal_product(row.features[column].1 - origin[column].1, other_scale, row.features[previous].1 - origin[previous].1, scale) {
-                equal = false
-                break
-            }
-        }
+        let equal = for row in rows {
+            if !is_equal_product(row.features[column].1 - origin[column].1, other_scale, row.features[previous].1 - origin[previous].1, scale) { break false }
+        } else { true }
         if equal { return true }
     }
     false
@@ -318,7 +314,7 @@ pub fn has_independent_variation(rows: [FeatureRow], width: u64, target: u64) ->
         let norm = column_norm(column)
         if !norm.is_finite() { return false }
         if norm == 0.0 { continue }
-        for row in 0..column.len() { column[row] = column[row] / norm }
+        for value in mut column { value = value / norm }
         remove_controls(mut column, basis)
         let residual = column_norm(column)
         if index == target { return residual > tolerance }
@@ -327,7 +323,7 @@ pub fn has_independent_variation(rows: [FeatureRow], width: u64, target: u64) ->
             if !is_affine_copy(rows, index) { return false }
             continue
         }
-        for row in 0..column.len() { column[row] = column[row] / residual }
+        for value in mut column { value = value / residual }
         basis.push(move column)
     }
     false

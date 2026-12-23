@@ -384,7 +384,7 @@ priv fn decimal_of(value: f64) -> Decimal {
             exponent = std.num.parse_i64(encoded[index + 1..]) ?? 0
             break
         } else {
-            digits.push_byte(byte)
+            digits.push(encoded[index..index + 1])
         }
         index += 1
     }

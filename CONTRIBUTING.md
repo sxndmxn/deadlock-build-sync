@@ -1,16 +1,20 @@
 # Contributing
 
 Follow the language, naming, safety, and verification requirements in [AGENTS.md](AGENTS.md).
-See [Architecture](docs/architecture.md) for crate and state ownership.
+See [Architecture](docs/architecture.md) for package and state ownership.
 
 ## Development setup
 
-Use Linux and the pinned Rust toolchain.
-Install a C++ compiler for bundled DuckDB.
+Use Linux and the Blood version that `workspace.blood` pins.
+Install Clang 16 or later, `jaq`, and the libcurl development files.
+Build the pinned DuckDB once, then build the command:
 
 ```bash
-cargo build --package deadlock-build-sync --locked
+bash scripts/build_duckdb.sh
+blood build deadlock.cli.main -o target/deadlock-build-sync
 ```
+
+`DUCKDB_JOBS` limits the parallel compilers. `DUCKDB_ARCHIVE` selects a local copy of the source archive.
 
 Run the shared local and CI checks before opening a pull request:
 
@@ -26,7 +30,7 @@ bash scripts/check_repository.sh --install-tools
 ```
 
 SQLFluff runs through `uvx` at version 4.3.0.
-The shared checks validate formatting, Cargo tests, Clippy, architecture, SQL, documentation, dependencies, and the default CLI.
+The shared checks run the Blood checker, the linter, the tests, the SQL checks, and the default CLI.
 The safety tests check temporary caches, backup validation, preservation, repeated installation, process guards, and artifact recovery.
 The tests check source fingerprints and the extraction SQL fingerprint through the resume workflow. They also check stale installations and status codes with a local reference API.
 The tests check that run removal keeps the current run, named runs, locked runs, and new runs without a lock.
@@ -53,19 +57,8 @@ bash scripts/check_repository.sh --release
 This option also builds the release and checks its archive outside the checkout.
 CI installs the verification tools and runs this same command.
 
-Run `cargo test --workspace --no-fail-fast --locked` to check the 0.2.0 workspace with isolated fixtures.
-
-## Review the chrono dependency
-
-Review [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) by 31 January 2027.
-The exception in `deny.toml` covers the maintenance status of `chrono` only.
-Track these two changes separately.
-
-- Replace direct uses in `deadlock-data`, `deadlock-input`, `deadlock-analysis`, `deadlock-steam` and `deadlock-build-sync`.
-  Test UTC offsets, patch dates, HTTP retry dates, run identifiers and backup order before migration.
-- Check the DuckDB and Arrow dependency graph after each update.
-  Use `cargo tree --locked --target all -i chrono` to identify remaining users.
-  Remove the exception when the graph no longer contains this dependency.
+Run `blood test` to check the workspace with isolated fixtures.
+Run `blood test packages/steam` to check one package.
 
 ## Experiments
 
@@ -102,7 +95,7 @@ Run a placebo for each new test model. A placebo removes the real relation, so i
 A placebo found the flaw of entry E30 in the pooled models.
 
 ```bash
-cargo run --release -p deadlock-analysis --bin research -- compare_effect_models \
+blood run --release deadlock.research.main -- compare_effect_models \
   ~/.local/state/deadlock-build-sync/offline/results/RUN_ID 200:300 200:300:spirit=2
 ```
 
@@ -142,7 +135,7 @@ Name each function for its action and the data it processes.
 For example, use `select_core_owners` and `build_purchase_guidance`.
 Use `read_` and `write_` for functions that consume or produce binary data.
 Use predicate names such as `is_active_hero` and `can_plan_substitution`.
-Use precise module names, such as `inventory_history.rs`.
+Use precise module names, such as `inventory_effects.blood`.
 
 Update imports, callers, test references, and configuration when you change a name.
 Keep CLI commands, external API identifiers, and serialized field names compatible.

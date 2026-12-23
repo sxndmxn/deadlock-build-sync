@@ -134,7 +134,7 @@ priv fn render_totals(summary: Summary) -> str fails { Error } {
         })
     }
     let totals: Vec<LabelTotal> = []
-    by_label.for_each { label, total => totals.push(total.clone()) }
+    by_label.for_each { _, total => totals.push(total.clone()) }
     totals.sort_by { first, second => second.total.cmp(first.total) }
     let output = "Per-function inclusive time:\n"
     for total in totals {

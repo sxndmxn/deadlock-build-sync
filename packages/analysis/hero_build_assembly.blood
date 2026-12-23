@@ -61,9 +61,9 @@ pub fn assemble_hero_builds(inputs: AssemblyInputs, heroes: std.BTreeMap<u64, st
     std.sys.Stdio.eprintln("Testing counter item groups")
     let groups = CounterGroups.from_catalog(inputs.catalog)
     let evidence = estimate_counter_evidence(inputs.states, all_states(states), inputs.catalog, groups)?
-    for index in 0..builds.len() {
-        let panels = select_counter_panels(builds[index], effects, inputs.catalog, inputs.medians, groups, evidence)
-        builds[index].counters = move panels
+    for build in mut builds {
+        let panels = select_counter_panels(build, effects, inputs.catalog, inputs.medians, groups, evidence)
+        build.counters = move panels
     }
     AssembledHeroes { builds: move builds, counter_evidence: move evidence }
 }
@@ -77,13 +77,13 @@ priv fn test_hero(hero_id: u64, inputs: AssemblyInputs, own: [u64], effects: std
     let main_sets: Vec<PhaseSet> = if selected.main is .Some(build) { build.phase_sets.clone() } else { [] }
     let main_test = evaluate_build(states, held_out, main_sets, inputs.catalog)?
     let tests: Vec<BuildTest> = [
-        BuildTest { hero_id, key_item: .None, evaluation: main_test.evaluation.clone(), influences: main_test.influences.clone() },
+        BuildTest { hero_id, key_item: .None, evaluation: main_test.evaluation, influences: main_test.influences.clone() },
     ]
     for variant in selected.variants {
         let result = evaluate_build(states, held_out, variant.build.phase_sets, inputs.catalog)?
         let contrast = evaluate_contrast(states, held_out, main_sets, variant.build.phase_sets, inputs.catalog)?
         tests.push(BuildTest {
-            hero_id, key_item: .Some(variant.build.key_item_id), evaluation: result.evaluation.clone(), contrast, influences: result.influences.clone(),
+            hero_id, key_item: .Some(variant.build.key_item_id), evaluation: result.evaluation, contrast, influences: result.influences.clone(),
         })
     }
     // The order of the tests sets the order of the pooled sums.
@@ -118,7 +118,7 @@ priv fn refit_hero(hero: TestedHero, name: str, inputs: AssemblyInputs, own: [u6
         let item = variant.build.key_item_id
         let position = find_test(tests, hero_id, .Some(item))?
         let build = create_hero_build(hero_id, name, variant.build, tests[position].evaluation, variant.owners, .Some("item-$item"))
-        build.main_contrast = tests[position].contrast.clone()
+        build.main_contrast = tests[position].contrast
         builds.push(move build)
     }
     std.sys.Stdio.eprintln("Selected ${builds.len()} builds for $name")
@@ -149,7 +149,7 @@ priv fn create_hero_build(hero_id: u64, hero_name: str, build: AssembledBuild, e
         key_item_id: build.key_item_id,
         ability_ids: [],
         ability_matches: 0,
-        evaluation: evaluation.clone(),
+        evaluation: evaluation,
         observations,
         counters: [],
         main_contrast: .None,

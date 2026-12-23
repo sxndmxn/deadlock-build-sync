@@ -8,6 +8,10 @@ The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+Rewrite the command, the analysis, the Steam cache code, and the research program in Blood 0.0.19. The options, the file formats, the exit codes, and the build method stay the same.
+Use the libcurl system library and its certificate store for HTTPS requests. The texts of connection errors differ from version 0.2.0.
+Build DuckDB 2.0.0 from a pinned source archive with `scripts/build_duckdb.sh`.
+
 Test each additional build against the main build of its hero on held-out matches. Remove an additional build that tests worse, with a contrast z of −2 or less (E39, E41).
 Mark the BEST build of a hero with several builds. Its Steam title starts with `BEST`.
 Show only stat lines in the Steam description: `WIN RATE VS NO CORE`, `WIN RATE VS MAIN BUILD` for an additional build, `POWER SPIKE`, `CONFIDENCE`, and `DATA`. The usage instructions, the item rate note, the ability order sentence, and the focus sentence are removed. The title states the focus, and the ability panel states the order. The Markdown file keeps the full sentences.

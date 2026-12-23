@@ -176,7 +176,7 @@ priv fn create_trace_directory(root: str) -> str needs { std.sys.Fs, std.sys.Clo
     let process = std.sys.Process.pid()
     let prefix = "${current_basic_timestamp()}-$process"
     for collision in 0..1000 {
-        let directory = std.path.join(root, if collision == 0 { prefix.clone() } else { "$prefix-$collision" })
+        let directory = std.path.join(root, "$prefix${if collision == 0 { "" } else { "-$collision" }}")
         let created = try {
             std.sys.Fs.create_dir(directory)?
             true

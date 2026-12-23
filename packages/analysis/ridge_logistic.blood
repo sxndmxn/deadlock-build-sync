@@ -171,7 +171,7 @@ pub fn logistic(score: f64) -> f64 needs { deadlock.math.Libm } { 1.0 / (1.0 + d
 priv fn accumulate_derivatives(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64], mut hessian: [f64]) -> Vec<f64>
     needs { deadlock.math.Libm } {
     let width = coefficients.len()
-    for index in 0..hessian.len() { hessian[index] = 0.0 }
+    for value in mut hessian { value = 0.0 }
     let gradient = std.Vec.filled<f64>(width, 0.0)
     for row in selected {
         let features: [(u64, f64)] = rows[row].features

@@ -1,6 +1,6 @@
 namespace deadlock.analysis
 
-priv fn open_statistics_fixture() -> AnalysisDatabase from {} needs { deadlock.duckdb.Native, std.sys.Fs, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+priv fn open_statistics_fixture() -> AnalysisDatabase from {} needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
     let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 64, threads: 1 })?
     errdefer AnalysisDatabase.close(move database)
     database.execute(r##"CREATE TABLE player_matches AS

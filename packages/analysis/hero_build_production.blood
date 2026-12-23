@@ -138,7 +138,7 @@ priv fn record_orders(paths: RunPaths, mut manifest: RunManifest, mut api: deadl
 /// The build keeps its items. When every request fails, the API is unavailable and the
 /// run stops.
 priv fn request_ability_orders(api: deadlock.input.DeadlockApi, requests: [AbilityRequest], since: i64) -> Vec<(AbilityRequest, AbilityOutcome)>
-    needs { deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.input.HttpTransport, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     if requests.is_empty() { return [] }
     std.sys.Stdio.eprintln("Requesting ability orders for ${requests.len()} builds")
     let responses = std.tasks.for_n_bounded(requests.len(), ABILITY_REQUEST_TASKS) { index =>
@@ -158,10 +158,10 @@ priv fn request_ability_orders(api: deadlock.input.DeadlockApi, requests: [Abili
 
 /// Records the ability orders that end before the held-out test. The result has the heroes with failed requests.
 priv fn record_development_orders(paths: RunPaths, resources: ExtractionResources, mut manifest: RunManifest, requests: [AbilityRequest], since: i64) -> ItemSet
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
     fails { deadlock.data.Error } {
     let cutoff = read_development_end(paths, resources)?
-    if manifest.development_end is .Some(saved) && saved != cutoff {
+    if (manifest.development_end ?? cutoff) != cutoff {
         fail deadlock.data.Error.new("The development cutoff changed. Use a new --run-id")
     }
     manifest.development_end = .Some(cutoff)
@@ -216,7 +216,7 @@ priv fn require_main_builds(heroes: std.BTreeMap<u64, str>, builds: [deadlock.gu
 }
 
 priv fn build_api(api_base_url: str, ranks: deadlock.data.RankRange, client_version: u64, as_of: i64) -> deadlock.input.DeadlockApi
-    needs { std.sys.Clock } fails { deadlock.data.Error } {
+    fails { deadlock.data.Error } {
     deadlock.input.DeadlockApi.new(deadlock.input.ApiOptions {
         base_url: api_base_url.clone(), rank_range: ranks, client_version: .Some(client_version), as_of_timestamp: as_of,
     })?

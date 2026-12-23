@@ -1,7 +1,7 @@
 namespace deadlock.analysis
 
 /// An empty database in memory that cannot load extensions.
-priv fn open_fixture() -> AnalysisDatabase from {} needs { deadlock.duckdb.Native, std.sys.Fs, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+priv fn open_fixture() -> AnalysisDatabase from {} needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
     let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 128, threads: 1 })?
     errdefer AnalysisDatabase.close(move database)
     database.execute("SET autoinstall_known_extensions = false; SET autoload_known_extensions = false", bind_parameters([]))?

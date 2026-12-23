@@ -261,7 +261,7 @@ pub fn enemy_item_conditions(table: StateTable, selected: [u64], catalog: ItemCa
     let spread = -0.0
     for share in shares { spread += (share - mean) * (share - mean) }
     let deviation = std.f64.max(std.f64.sqrt(spread / count), 1e-9)
-    for index in 0..shares.len() { shares[index] = (shares[index] - mean) / deviation }
+    for share in mut shares { share = (share - mean) / deviation }
     shares
 }
 

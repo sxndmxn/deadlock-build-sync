@@ -2,17 +2,22 @@
 
 Deadlock Build Sync produces ranked-match builds for all active heroes. It installs managed builds in Steam after validation and backup. [VISION.md](../VISION.md) states the product goal. [Build method](build-method.md) defines the analysis and build rules.
 
-## Crate dependencies
+## Package dependencies
 
-The arrow points from a caller to its dependency. Cargo manifests define the edges. Arch-lint checks imports against the rules in [AGENTS.md](../AGENTS.md).
+The arrow points from a caller to its dependency. The `package.blood` manifests define the edges and the capabilities. The compiler rejects other references. [AGENTS.md](../AGENTS.md) states the ownership rules.
 
 ```mermaid
 graph TD
-  CLI[deadlock-build-sync] --> Analysis[deadlock-analysis]
-  CLI --> Steam[deadlock-steam]
-  CLI --> Input[deadlock-input]
-  CLI --> Guides[deadlock-guides]
-  CLI --> Data[deadlock-data]
+  CLI[deadlock.cli] --> Analysis[deadlock.analysis]
+  CLI --> Steam[deadlock.steam]
+  CLI --> Input[deadlock.input]
+  CLI --> Guides[deadlock.guides]
+  CLI --> Data[deadlock.data]
+  CLI --> Curl[deadlock.curl]
+  Research[deadlock.research] --> Analysis
+  Curl --> Input
+  Analysis --> DuckDB[deadlock.duckdb]
+  Analysis --> Math[deadlock.math]
   Analysis --> Input
   Analysis --> Guides
   Analysis --> Data
@@ -24,27 +29,31 @@ graph TD
 
 ## Module responsibilities
 
-| Crate | Modules | Responsibility and entry points |
+| Package | Modules | Responsibility and entry points |
 | --- | --- | --- |
-| CLI | `main`, `cli`, `cli_arguments`, `cli_commands`, `cli_paths`, `cli_output` | Parse options, resolve paths, dispatch commands, and report exit status. |
+| CLI | `main`, `arguments`, `commands`, `paths` | Parse options, resolve paths, dispatch commands, and report exit status. |
 | CLI | `build_workflow`, `artifact_transaction`, `freshness` | Generate catalogs, export artifacts, request installs, and compare installed builds. |
-| Data | `artifact`, `json`, `error`, `execution_trace`, `trace_summary` | Resolve home and state paths, validate JSON, and write files atomically. Own errors, trace records, and trace summaries. |
+| Data | `artifact`, `json`, `text`, `error`, `execution_trace`, `trace_summary` | Resolve home and state paths, validate JSON, and write files atomically. Own errors, trace records, and trace summaries. |
 | Data | `rank`, `patch`, `statistics`, `time` | Define shared rank ranges, patch identity, observation counts, and time conversion. |
-| Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `api_sources`, `http_client` | Collect JSON through the synchronous API, validate responses, and handle transport retries. |
-| Analysis | `refresh`, `refresh_configuration`, `run_manifest`, `sources`, `api_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
-| Analysis | `extraction`, `database`, `sql_resources`, `run_inputs` | Copy match data from DuckLake, maintain the remote-file cache, and read typed local analysis inputs. |
-| Analysis | `item_effects`, `ridge_logistic`, `item_imbues`, `item_statistics` | Estimate effects, select supported imbue targets, and count item purchases and wins. |
-| Analysis | `hero_build_production`, `hero_assembly`, `build_assembly`, `build_variants`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
-| Analysis | `run_study`, `experiments` | Prepare default model inputs for production and research. Compare models and build choices in experiments. |
-| Guides | `hero_build`, `ability_focus`, `ability_order`, `build_tags`, `build_tag_catalog` | Own the catalog contract and select the build's ability focus, ability order, and tags. |
-| Guides | `build_title`, `build_text`, `build_markdown`, `hero_presentation`, `presentation`, `mechanics_text` | Format validated evidence for Markdown and Steam. Define the panel layout and managed trailer. |
+| Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `api_sources`, `http_client`, `http_transport`, `uri`, `source_time` | Collect JSON through the synchronous API, validate responses, and handle transport retries. Define the transport service. |
+| Curl | `transport` | Send one HTTPS request through libcurl with time and size limits. |
+| Analysis | `refresh`, `run_configuration`, `run_manifest`, `sources`, `catalog_assets`, `ability_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
+| Analysis | `extraction`, `database`, `sql_resources`, `run_inputs`, `progression` | Copy match data from DuckLake, maintain the remote-file cache, and read typed local analysis inputs. |
+| Analysis | `item_effects`, `inventory_effects`, `ridge_logistic`, `item_imbues`, `item_statistics` | Estimate effects, select supported imbue targets, and count item purchases and wins. |
+| Analysis | `hero_build_production`, `hero_build_assembly`, `hero_assembly`, `build_assembly`, `purchase_order`, `build_variants`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
+| Analysis | `run_study` | Prepare default model inputs for production and research. |
+| Research | `main` and one module for each experiment group | Compare models and build choices on extracted runs. |
+| DuckDB | `session`, `native/duckdb_session.c` | Own the DuckDB C interface, bound parameters, and result rows. |
+| Math | `libm` | Call the C mathematics library. |
+| Guides | `hero_build`, `hero_build_json`, `hero_build_validation`, `ability_focus`, `ability_order`, `build_tags`, `build_tag_catalog` | Own the catalog contract and select the build's ability focus, ability order, and tags. |
+| Guides | `build_title`, `build_text`, `build_markdown`, `hero_presentation`, `presentation`, `mechanics_text`, `html_entities` | Format validated evidence for Markdown and Steam. Define the panel layout and managed trailer. |
 | Steam | `cache_discovery`, `cache_location`, `steam_identity`, `process_check` | Resolve the local Steam account and files. Check that Deadlock has stopped before a write. |
 | Steam | `cache_read`, `cache_scan`, `cache_request`, `cache_plan`, `cache_status`, `build_metadata` | Read cache sections, classify managed builds, plan changes, and compare expected content with the cache. |
 | Steam | `cache_transaction`, `cache_backup`, `cache_restore`, `cache_files` | Lock, validate, back up, install, and recover the cache. |
 | Steam | `binary_reader`, `kv3_read`, `kv3_header`, `kv3_streams`, `kv3_decode`, `kv3_legacy`, `kv3_compression`, `kv3_value`, `kv3_encode` | Read and write Steam key-value binary formats. |
-| Steam | `protobuf_encode`, `protobuf_fields`, `protobuf_schema` | Serialize Steam build messages and read the fields needed to identify installed builds. |
+| Steam | `protobuf_encode`, `protobuf_decode`, `protobuf_fields`, `protobuf_schema` | Serialize Steam build messages and read the fields needed to identify installed builds. |
 
-Catalog validation uses the shared ability order rule. Asset selection and presentation use the catalog. The architecture check rejects dependencies from the catalog to those callers.
+Catalog validation uses the shared ability order rule. Asset selection and presentation use the catalog.
 
 ## Command flows
 
@@ -73,8 +82,8 @@ The state root uses `XDG_STATE_HOME` or the home directory. CLI options select e
 
 ## Tools and enforcement
 
-The workspace uses synchronous Rust and DuckDB SQL. Clap defines CLI inputs. Serde handles JSON contracts. Prost defines Steam messages. The existing native codecs handle Steam cache data.
+The workspace uses Blood and DuckDB SQL. The CLI, JSON, KV3, and protobuf code has no external package. DuckDB is a static library that `scripts/build_duckdb.sh` builds from a pinned source archive. HTTPS requests use the libcurl system library and its certificate store. `packages/analysis/sql` holds the SQL files. `scripts/generate_sql_resources.sh` writes them into `sql_resources.blood`.
 
-The shared gate runs rustfmt, Clippy, Arch-lint, SQLFluff, Rust documentation, Cargo tests, builds, and cargo-deny. CI runs the same gate with release archive verification. Cargo enforces an acyclic crate graph. [Contributor instructions](../CONTRIBUTING.md) list the commands.
+The shared gate runs the Blood checker, linter, and tests, SQLFluff, and the build. CI runs the same gate with release archive verification. [Contributor instructions](../CONTRIBUTING.md) list the commands.
 
-Integration tests use public crate interfaces and reference fixtures. A Cargo test checks Rust source for asynchronous code. Keep held-out research comparisons separate from tests of serialization, recovery, and data preservation. [Architecture progress](architecture-progress.md) records the known gaps and their verification.
+Tests use reference fixtures and temporary files. Keep held-out research comparisons separate from tests of serialization, recovery, and data preservation. [Architecture progress](architecture-progress.md) records the known gaps and their verification.

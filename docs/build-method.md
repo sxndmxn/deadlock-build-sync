@@ -386,7 +386,7 @@ This comparison does not establish that the score gives every hero a better buil
 The research runner repeats the comparison for an extracted run.
 
 ```bash
-cargo run --release -p deadlock-analysis --bin research -- compare_item_scoring RUN_DIRECTORY [EFFECT_SCALE ...]
+blood run --release deadlock.research.main -- compare_item_scoring RUN_DIRECTORY [EFFECT_SCALE ...]
 ```
 
 It estimates item effects once from development matches.
