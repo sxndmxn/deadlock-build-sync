@@ -48,6 +48,8 @@ priv fn run_program(arguments: [str]) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc } {
+        // A closed output pipe gives an error, so the cleanup of the command runs.
+        std.sys.Process.ignore_sigpipe()
         provide { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.curl.Native, deadlock.data.Trace.File, deadlock.steam.NewName, std.tasks.PoolTasks } {
             provide { deadlock.curl.CurlTransport, deadlock.steam.SystemFileMetadata } {
                 provide { deadlock.steam.LinuxProcesses } {

@@ -34,8 +34,8 @@ graph TD
 | CLI | `main`, `arguments`, `commands`, `paths` | Parse options, resolve paths, dispatch commands, and report exit status. |
 | CLI | `build_workflow`, `artifact_transaction`, `freshness` | Generate catalogs, export artifacts, request installs, and compare installed builds. |
 | Data | `artifact`, `json`, `text`, `error`, `execution_trace`, `trace_summary` | Resolve home and state paths, validate JSON, and write files atomically. Own errors, trace records, and trace summaries. |
-| Data | `rank`, `patch`, `statistics`, `time` | Define shared rank ranges, patch identity, observation counts, and time conversion. |
-| Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `api_sources`, `http_client`, `http_transport`, `uri`, `source_time` | Collect JSON through the synchronous API, validate responses, and handle transport retries. Define the transport service. |
+| Data | `rank`, `patch`, `statistics`, `time`, `source_time` | Define shared rank ranges, patch identity, observation counts, and time conversion. |
+| Input | `api`, `api_options`, `api_session`, `api_analytics`, `api_assets`, `api_patch`, `api_sources`, `http_client`, `http_transport`, `uri` | Collect JSON through the synchronous API, validate responses, and handle transport retries. Define the transport service. |
 | Curl | `transport` | Send one HTTPS request through libcurl with time and size limits. |
 | Analysis | `refresh`, `run_configuration`, `run_manifest`, `sources`, `catalog_assets`, `ability_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
 | Analysis | `extraction`, `database`, `sql_resources`, `run_inputs`, `progression` | Copy match data from DuckLake, maintain the remote-file cache, and read typed local analysis inputs. |

@@ -3,7 +3,7 @@ namespace deadlock.input
 pub const PATCH_FEED_PATH: str = "/v2/patches"
 
 priv struct DatedRow {
-    time: SourceTime
+    time: deadlock.data.SourceTime
     row: deadlock.data.Json
 }
 
@@ -82,9 +82,9 @@ priv fn patch_rows(response: deadlock.data.Json) -> Vec<deadlock.data.Json> fail
     fail deadlock.data.Error.new("Patch response has no patch list")
 }
 
-priv fn parse_datetime(value: str) -> SourceTime fails { deadlock.data.Error } {
-    if parse_rfc3339(value) is .Some(time) { return time }
-    let .Some(time) = parse_utc_text(value) else { fail deadlock.data.Error.new("Patch timestamp is invalid: $value") }
+priv fn parse_datetime(value: str) -> deadlock.data.SourceTime fails { deadlock.data.Error } {
+    if deadlock.data.parse_rfc3339(value) is .Some(time) { return time }
+    let .Some(time) = deadlock.data.parse_utc_text(value) else { fail deadlock.data.Error.new("Patch timestamp is invalid: $value") }
     time
 }
 

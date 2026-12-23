@@ -5,12 +5,22 @@ priv fn expand_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { 
     if path == "~" {
         expanded = deadlock.data.home_directory()?
     } else if path.starts_with("~/") {
-        expanded = std.path.join(deadlock.data.home_directory()?, path[2..path.len()].clone())
+        expanded = "${deadlock.data.home_directory()?}${path[1..]}"
     }
     if expanded.is_empty() { fail deadlock.data.Error.new("cannot make an empty path absolute") }
-    if expanded.starts_with("/") { return expanded }
+    if expanded.starts_with("/") { return remove_empty_components(expanded) }
     let current = try { std.sys.Fs.resolve(".")? } catch { problem => fail deadlock.data.io_error(problem) }
-    std.path.join(current, expanded)
+    remove_empty_components("$current/$expanded")
+}
+
+/// Removes repeated slashes and `.` components from an absolute path. A final slash and `..` components stay.
+priv fn remove_empty_components(path: str) -> str {
+    let result = ""
+    for component in path.split("/") {
+        if !component.is_empty() && component != "." { result.push("/$component") }
+    }
+    if path.ends_with("/") || result.is_empty() { result.push("/") }
+    result
 }
 
 /// Returns the absolute path. An existing path has no symbolic links.

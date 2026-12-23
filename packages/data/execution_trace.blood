@@ -145,7 +145,7 @@ priv fn close_writer(mut writer: TraceWriter, elapsed_ns: u64, exit_code: u8) ne
 pub fn trace_operation<T>(function: str, stage: Option<str>, operation: () -> T fails E) -> T needs { Trace, std.sys.Clock } fails E {
     let identifier = Trace.begin(function, stage)
     let started = std.sys.Clock.now()
-    errdefer Trace.end(identifier, std.sys.Clock.now() - started, true)
+    errdefer if identifier != 0 { Trace.end(identifier, std.sys.Clock.now() - started, true) }
     let result = operation()?
     if identifier != 0 { Trace.end(identifier, std.sys.Clock.now() - started, false) }
     result

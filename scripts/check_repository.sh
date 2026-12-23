@@ -31,7 +31,8 @@ if [[ "$installed" != "$blood_version" ]]; then
     printf 'Required Blood version: %s. Installed version: %s\n' "$blood_version" "$installed" >&2
     exit 1
 fi
-command -v jaq uvx >/dev/null
+command -v jaq >/dev/null
+command -v uvx >/dev/null
 
 readonly sqlfluff_package=sqlfluff==4.3.0
 readonly sql_directory=packages/analysis/sql

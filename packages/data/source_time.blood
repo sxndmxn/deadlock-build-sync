@@ -1,8 +1,6 @@
-// The time formats of the patch feed and of the `Retry-After` header.
-namespace deadlock.input
+// The time formats of the command options, the patch feed, and the `Retry-After` header.
+namespace deadlock.data
 
-const SECONDS_PER_DAY: i64 = 86_400
-const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000
 const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
 const WEEKDAYS: str = "montuewedthufrisatsun"
 /// The years that the Rust time library can hold.
@@ -11,9 +9,9 @@ const MAXIMUM_YEAR: i64 = 262_142
 
 /// A UTC time. A leap second has the previous second and at least 1,000,000,000 nanoseconds.
 @derive(Copy, Eq, Ord)
-priv struct SourceTime {
-    seconds: i64
-    nanoseconds: i64
+pub struct SourceTime {
+    pub seconds: i64
+    pub nanoseconds: i64
 }
 
 /// A text with a read position.
@@ -122,7 +120,7 @@ priv fn combine(days: i64, hour: i64, minute: i64, second: i64, nanoseconds: i64
 }
 
 /// Parses an RFC 3339 timestamp with a time zone.
-priv fn parse_rfc3339(text: str) -> Option<SourceTime> {
+pub fn parse_rfc3339(text: str) -> Option<SourceTime> {
     let scanner = Scanner.new(text)
     let year = scanner.number(4, 4)?
     if !scanner.take('-') { return .None }
@@ -162,7 +160,7 @@ priv fn Scanner.date(mut scanner: Scanner) -> Option<i64> {
 }
 
 /// Parses `YYYY-MM-DD`, alone or with `HH:MM:SS` after a `T` or white space, in UTC.
-priv fn parse_utc_text(text: str) -> Option<SourceTime> {
+pub fn parse_utc_text(text: str) -> Option<SourceTime> {
     let scanner = Scanner.new(text)
     let days = scanner.date()?
     if scanner.is_finished() { return .Some(SourceTime { seconds: days * SECONDS_PER_DAY, nanoseconds: 0 }) }
@@ -178,7 +176,7 @@ priv fn parse_utc_text(text: str) -> Option<SourceTime> {
 }
 
 /// Parses an RFC 2822 date with the rules of the Rust time library.
-priv fn parse_rfc2822(text: str) -> Option<SourceTime> {
+pub fn parse_rfc2822(text: str) -> Option<SourceTime> {
     let scanner = Scanner.new(text)
     let _ = scanner.skip_space()
     let weekday = scanner.short_name(WEEKDAYS)

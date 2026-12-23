@@ -261,6 +261,9 @@ pub fn parse_arguments(arguments: [str], environment_trace: Option<str>) -> Pars
             value = arguments[index].clone()
             index += 1
         }
+        if value.is_empty() && (option.name == "artifacts" || option.name == "cache-path") {
+            return refuse("a value is required for '$label' but none was supplied", .None)
+        }
         if option.name == "trace" {
             if check_trace(value) is .Some(problem) { return problem }
             if parsed.trace.is_some() { return refuse("the argument '$label' cannot be used multiple times", .Some(usage)) }

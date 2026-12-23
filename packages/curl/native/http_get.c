@@ -69,12 +69,14 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
 }
 
 /* The client repeats a request after FAILURE_TIMEOUT and FAILURE_CONNECTION only. */
-static int32_t classify_failure(CURLcode code, long status, bool exceeded) {
+static int32_t classify_failure(CURLcode code, long status, bool exceeded, bool interrupted) {
     if (exceeded) return FAILURE_SIZE;
     switch (code) {
     case CURLE_OK: return FAILURE_NONE;
     /* A time limit during the body is final. */
     case CURLE_OPERATION_TIMEDOUT: return status == 0 ? FAILURE_TIMEOUT : FAILURE_OTHER;
+    /* Other handshake errors, such as an unsupported protocol, are permanent. */
+    case CURLE_SSL_CONNECT_ERROR: return interrupted ? FAILURE_CONNECTION : FAILURE_OTHER;
     case CURLE_GOT_NOTHING:
     case CURLE_PARTIAL_FILE:
     case CURLE_RECV_ERROR:
@@ -124,7 +126,10 @@ uint64_t deadlock_http_get(const uint8_t *url, size_t url_length, const uint8_t 
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     response->status = (int32_t)status;
-    response->failure = classify_failure(code, status, response->exceeded);
+    /* OpenSSL names a connection that closes during the handshake only in the error text. */
+    bool interrupted = strstr(response->error, "SSL_ERROR_SYSCALL") != NULL || strstr(response->error, "unexpected eof") != NULL ||
+                       strstr(response->error, "reset by peer") != NULL;
+    response->failure = classify_failure(code, status, response->exceeded, interrupted);
     if (code != CURLE_OK && response->error[0] == 0) {
         strncpy(response->error, curl_easy_strerror(code), CURL_ERROR_SIZE - 1);
     }

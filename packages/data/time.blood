@@ -12,26 +12,12 @@ priv fn floor_divide(value: i64, divisor: i64) -> i64 {
 
 /// Parses an ISO 8601 timestamp or date in UTC to Unix seconds.
 pub fn parse_timestamp(value: str) -> i64 fails { Error } {
-    let parsed: Option<i64> = match (try std.time.parse_rfc3339(value)) {
-        .Ok(instant) => .Some(floor_divide(instant.ns, NANOSECONDS_PER_SECOND)),
-        .Err(_) => parse_without_zone(value),
-    }
-    let .Some(timestamp) = parsed else { fail Error.new("Invalid ISO 8601 timestamp") }
-    if timestamp < 0 { fail Error.new("Timestamp precedes the Unix epoch") }
-    timestamp
-}
-
-priv fn parse_without_zone(value: str) -> Option<i64> {
-    if value.contains("T") {
-        return match (try std.time.parse_rfc3339("${value}Z")) {
-            .Ok(instant) => .Some(floor_divide(instant.ns, NANOSECONDS_PER_SECOND)),
-            .Err(_) => .None,
-        }
-    }
-    match (try std.time.parse_date(value)) {
-        .Ok(date) => .Some(std.time.days_from_civil(date) * SECONDS_PER_DAY),
-        .Err(_) => .None,
-    }
+    let parsed = parse_rfc3339(value)
+    // Without a time zone, only the letter `T` can separate the time from the date.
+    if parsed.is_none() && (value.contains("T") || !value.contains(":")) { parsed = parse_utc_text(value) }
+    let .Some(time) = parsed else { fail Error.new("Invalid ISO 8601 timestamp") }
+    if time.seconds < 0 { fail Error.new("Timestamp precedes the Unix epoch") }
+    time.seconds
 }
 
 priv fn pad(value: i64, width: u64) -> str {

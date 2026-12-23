@@ -208,7 +208,8 @@ priv fn download_files(database: AnalysisDatabase, files: [RemoteFile], paramete
     let stopped = std.sync.Atomic.new<u64>(0)
     let outcomes = std.tasks.for_n_bounded(files.len(), REMOTE_DOWNLOAD_CONNECTIONS) { index =>
         if stopped.load(.SeqCst) != 0 { return DownloadOutcome.Complete }
-        let outcome = download_on_connection(database, files[index], parameters)
+        // The tasks run at the same time, so they do not write to the trace.
+        let outcome = provide { deadlock.data.Trace.Off } { download_on_connection(database, files[index], parameters) }
         if outcome is .Failed(_) { stopped.store(1, .SeqCst) }
         outcome
     }

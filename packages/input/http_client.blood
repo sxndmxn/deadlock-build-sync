@@ -1,5 +1,6 @@
 namespace deadlock.input
 
+const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000
 const MAXIMUM_RESPONSE_BYTES: u64 = 536_870_912
 const USER_AGENT: str = "deadlock-build-sync/0.2.0"
 const MAXIMUM_RETRY_DELAY_SECONDS: u64 = 30
@@ -223,7 +224,7 @@ priv fn parse_retry_after(value: str) -> Option<u64> needs { std.sys.Clock } {
         if byte != '\t' && (byte < ' ' || byte > '~') { return .None }
     }
     if (try std.num.parse_f64(value.trim())) is .Ok(seconds) { return duration_from_seconds(seconds) }
-    let deadline = parse_rfc2822(value)?
+    let deadline = deadlock.data.parse_rfc2822(value)?
     let now = std.sys.Clock.wall().ns
     let now_seconds = std.num.max(now, 0) / NANOSECONDS_PER_SECOND
     let seconds = deadline.seconds - now_seconds
