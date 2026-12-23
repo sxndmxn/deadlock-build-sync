@@ -37,7 +37,7 @@ priv fn select_ability_focus(build: HeroBuild, assets: [deadlock.data.Json]) -> 
     }
     let .Some(ability) = find_asset(assets, ability_id) else { return .None }
     let .Some(text) = member_text(ability, "name") else { return .None }
-    let name = trim_text(text)
+    let name = deadlock.data.trim_text(text)
     if !member_is(ability, "type", "ability") || !belongs_to_hero(ability, build.hero_id) || name.is_empty()
         || !build.ability_ids.contains(ability_id) {
         return .None

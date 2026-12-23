@@ -122,8 +122,8 @@ priv fn select_build_tags(
 
 /// Returns the asset name, after a check that the asset has a class and a name.
 priv fn select_asset_name(asset: deadlock.data.Json) -> str fails { deadlock.data.Error } {
-    let class_name = trim_text(deadlock.data.text(asset, "class_name")?)
-    let name = trim_text(deadlock.data.text(asset, "name")?)
+    let class_name = deadlock.data.trim_text(deadlock.data.text(asset, "class_name")?)
+    let name = deadlock.data.trim_text(deadlock.data.text(asset, "name")?)
     if class_name.is_empty() || name.is_empty() {
         fail deadlock.data.Error.new("Selected icon has no asset identity")
     }

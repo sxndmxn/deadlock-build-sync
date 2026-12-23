@@ -67,7 +67,7 @@ test "read retry delays" {
     provide { std.sys.Clock.Test } {
         std.sys.Clock.Test.advance(std.time.seconds(100))
         for (value, expected) in [
-            ("1.5", 1_500_000_000u64), (" 2 ", 2_000_000_000), ("-0", 0),
+            ("1.5", 1_500_000_000u64), (" 2 ", 2_000_000_000), ("-0", 0), ("0.0000000015", 1), ("0.0000000025", 3),
             ("Thu, 01 Jan 1970 00:01:45 GMT", 5_000_000_000), ("1 jan 70 00:01:45 +0000 (a (b))", 5_000_000_000),
             ("Thu, 01 Jan 1970 00:01 GMT", 0), ("Wed, 31 Dec 1969 19:01:41 EST", 1_000_000_000),
         ] {
@@ -81,7 +81,7 @@ test "read retry delays" {
 
 test "temporary faults repeat after a growing delay" {
     let faults: Vec<TestReply> = [
-        TestReply.Response(503, .Some("50"), ""), TestReply.Failure(.TimeLimit, "timeout: global"), TestReply.Failure(.Connection, "connection failed"),
+        TestReply.Response(503, .Some("50"), ""), TestReply.Failure(.TimeLimit, "timeout: global"), TestReply.Failure(.Connection, "io: Peer disconnected"),
         TestReply.Response(408, .None, ""), ok_reply("[1]"),
     ]
     provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport(faults) } {
@@ -96,8 +96,8 @@ test "temporary faults repeat after a growing delay" {
 }
 
 test "the last attempt reports its fault without a delay" {
-    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Failure(.Connection, "host not found")]) } {
-        assert get_error(test_client(60, 2)?) == "JSON GET failed after retries: host not found"
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Failure(.Connection, "io: Peer disconnected")]) } {
+        assert get_error(test_client(60, 2)?) == "JSON GET failed after retries: io: Peer disconnected"
         assert TestServer.requests().len() == 2
         assert std.sys.Clock.Test.reading() == TestServer.requests()[1].time
     }

@@ -1,0 +1,56 @@
+namespace deadlock.curl
+
+priv struct Reply {
+    status: str
+    body: Vec<u8> = []
+}
+
+/// Sends the reply to the first request of a loopback server.
+priv fn serve_reply(listener: std.os.Fd, reply: Reply) needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let request = std.bytes.Bytes.new()
+    while !(request.to_str() ?? "").ends_with("\r\n\r\n") {
+        if std.sys.Net.recv(connection, mut request)? == 0 { return }
+    }
+    std.sys.Net.send(connection, "HTTP/1.1 ${reply.status}\r\nContent-Length: ${reply.body.len()}\r\nConnection: close\r\n\r\n")?
+    std.sys.Net.send(connection, reply.body)?
+}
+
+/// Sends one request to a loopback server that gives the reply.
+priv fn exchange(reply: Reply, limit: u64) -> std.Result<deadlock.input.HttpResponse, deadlock.input.TransportError>
+    needs { deadlock.input.HttpTransport, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 2_130_706_433 }, port: 0 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let request = deadlock.input.HttpRequest {
+        url: "http://127.0.0.1:$port/", headers: [("Accept", "application/json")],
+        connect_timeout: std.time.seconds(5), total_timeout: std.time.seconds(5), maximum_body_bytes: limit,
+    }
+    scope {
+        let server = fork { serve_reply(listener, reply) ?? () }
+        let response = try deadlock.input.HttpTransport.get(request)
+        std.tasks.Task.join_ok(move server)
+        response
+    }
+}
+
+test "the size limit applies after gzip decoding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } { provide { CurlTransport } {
+        // A gzip stream with a JSON string of 1024 letters.
+        let compressed: Vec<u8> = [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 83, 74, 28, 5, 163, 96, 20, 140, 88, 160, 4, 0, 101, 202, 47, 253, 2, 4, 0, 0]
+        let limited = exchange(Reply { status: "200 OK\r\nContent-Encoding: gzip", body: compressed.clone() }, 64)?
+        assert limited is .Err(problem) && problem.failure == .Size
+        let complete = exchange(Reply { status: "200 OK\r\nContent-Encoding: gzip", body: compressed.clone() }, 1026)?
+        assert complete is .Ok(response) && response.status == 200 && response.body.len() == 1026
+    } }
+}
+
+test "redirects and rate limits are responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } { provide { CurlTransport } {
+        let redirect = exchange(Reply { status: "302 Found\r\nLocation: http://127.0.0.1:1/other" }, 64)?
+        assert redirect is .Ok(response) && response.status == 302 && response.retry_after.is_none()
+        let limited = exchange(Reply { status: "429 Too Many Requests\r\nRetry-After: 86400", body: std.Vec.filled<u8>(100, 'x') }, 64)?
+        assert limited is .Ok(response) && response.status == 429 && response.retry_after == .Some("86400")
+    } }
+}

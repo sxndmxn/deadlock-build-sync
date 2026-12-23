@@ -1,7 +1,6 @@
 /* One HTTPS GET with libcurl for Blood. Each thread keeps its connections in one curl handle. */
 #define _GNU_SOURCE
 #include <curl/curl.h>
-#include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -69,14 +68,13 @@ static size_t receive_header(char *data, size_t size, size_t count, void *contex
     return length;
 }
 
-static int32_t classify_failure(CURLcode code, long system_error, bool exceeded) {
+/* The client repeats a request after FAILURE_TIMEOUT and FAILURE_CONNECTION only. */
+static int32_t classify_failure(CURLcode code, long status, bool exceeded) {
     if (exceeded) return FAILURE_SIZE;
     switch (code) {
     case CURLE_OK: return FAILURE_NONE;
-    case CURLE_OPERATION_TIMEDOUT: return FAILURE_TIMEOUT;
-    case CURLE_COULDNT_CONNECT: return system_error == ECONNREFUSED ? FAILURE_OTHER : FAILURE_CONNECTION;
-    case CURLE_COULDNT_RESOLVE_HOST:
-    case CURLE_COULDNT_RESOLVE_PROXY:
+    /* A time limit during the body is final. */
+    case CURLE_OPERATION_TIMEDOUT: return status == 0 ? FAILURE_TIMEOUT : FAILURE_OTHER;
     case CURLE_GOT_NOTHING:
     case CURLE_PARTIAL_FILE:
     case CURLE_RECV_ERROR:
@@ -124,11 +122,9 @@ uint64_t deadlock_http_get(const uint8_t *url, size_t url_length, const uint8_t 
                  curl_easy_setopt(curl, CURLOPT_HEADERDATA, response) == CURLE_OK;
     CURLcode code = valid ? curl_easy_perform(curl) : CURLE_BAD_FUNCTION_ARGUMENT;
     long status = 0;
-    long system_error = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_easy_getinfo(curl, CURLINFO_OS_ERRNO, &system_error);
     response->status = (int32_t)status;
-    response->failure = classify_failure(code, system_error, response->exceeded);
+    response->failure = classify_failure(code, status, response->exceeded);
     if (code != CURLE_OK && response->error[0] == 0) {
         strncpy(response->error, curl_easy_strerror(code), CURL_ERROR_SIZE - 1);
     }

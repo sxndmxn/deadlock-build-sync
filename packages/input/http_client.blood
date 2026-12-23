@@ -240,8 +240,15 @@ priv fn duration_from_seconds(seconds: f64) -> Option<u64> {
     // A delay of centuries always exceeds the request deadline.
     if seconds >= 18_000_000_000.0 { return .Some(std.u64.MAX) }
     let whole = seconds.to_u64()
-    let fraction = std.f64.round_ties_even((seconds - whole.to_f64()) * 1_000_000_000.0)
-    .Some(whole * 1_000_000_000 + fraction.to_u64())
+    let fraction = seconds - whole.to_f64()
+    let product = fraction * 1_000_000_000.0
+    let nanoseconds = std.f64.round_ties_even(product)
+    if product - std.f64.floor(product) == 0.5 {
+        // The product is rounded. Its rounding error tells on which side of the half the value is.
+        let error = std.f64.fma(fraction, 1_000_000_000.0, -product)
+        if error != 0.0 { nanoseconds = std.f64.floor(product) + (if error > 0.0 { 1.0 } else { 0.0 }) }
+    }
+    .Some(whole * 1_000_000_000 + nanoseconds.to_u64())
 }
 
 /// Doubles the delay for each attempt and adds a part of a second that differs between clients.

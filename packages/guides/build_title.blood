@@ -17,7 +17,7 @@ pub fn format_build_title(ability: Option<str>, item: str) -> str {
 pub fn format_build_name(persona: str, build_name: str) -> str fails { deadlock.data.Error } {
     let visible = join_words(persona) { character => std.text.is_whitespace(character) }
     if visible.is_empty() { fail deadlock.data.Error.new("Persona must contain visible text") }
-    let build = trim_text(build_name)
+    let build = deadlock.data.trim_text(build_name)
     if build.is_empty() || build.char_count() > MAX_BUILD_NAME_CHARACTERS {
         fail deadlock.data.Error.new("Build name is empty or exceeds the title limit")
     }

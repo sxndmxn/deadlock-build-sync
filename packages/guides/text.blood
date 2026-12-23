@@ -1,22 +1,6 @@
 namespace deadlock.guides
 
-/// Returns the text without Unicode white space at its start and its end.
-priv fn trim_text(text: str) -> str {
-    let start = text.len()
-    let end: u64 = 0
-    let at: u64 = 0
-    for character in text.chars() {
-        let next = at + std.text.from_scalar(character).len()
-        if !std.text.is_whitespace(character) {
-            if start > at { start = at }
-            end = next
-        }
-        at = next
-    }
-    if end == 0 { "" } else { text[start..end].clone() }
-}
-
-priv fn is_blank(text: str) -> bool { trim_text(text).is_empty() }
+priv fn is_blank(text: str) -> bool { deadlock.data.trim_text(text).is_empty() }
 
 /// Splits the text at each white space character that the test accepts, and joins the parts with one space.
 priv fn join_words(text: str, is_space: std.text.Char -> bool) -> str {

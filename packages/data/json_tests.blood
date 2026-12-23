@@ -3,7 +3,7 @@ namespace deadlock.data
 test "canonical json sorts keys and keeps the last duplicate" {
     let value = parse_json(" {\"b\":[1,-2,1.50,1e20,1e-5,-0,18446744073709551615,18446744073709551616],\"a\":\"x\\u0001\\n\\u00e9\x7f/\\\"\",\"b2\":null,\"a\":{\"z\":true}} \n")?
     assert canonical_json(value).to_str()? == "{\"a\":{\"z\":true},\"b\":[1,-2,1.5,1e+20,1e-05,-0.0,18446744073709551615,1.8446744073709552e+19],\"b2\":null}"
-    assert compact_json(parse_json("[1e-5,1e-6,1e15,1e16,1e20]")?).to_str()? == "[0.00001,1e-6,1000000000000000.0,1e16,1e20]"
+    assert compact_json(parse_json("[1e-5,1e-6,1e15,1e16,1e20]")?).to_str()? == "[0.00001,1e-6,1000000000000000.0,1e+16,1e+20]"
 }
 
 test "text escapes" {

@@ -29,7 +29,7 @@ priv fn has_valid_selection_fields(row: deadlock.data.Json) -> bool {
         if row.get(name).is_some() && read_flag(row, name).is_none() { return false }
     }
     let .Some(value) = row.get("game_mode") else { return true }
-    if value.as_text() is .Some(mode) { !trim_text(mode).is_empty() } else { false }
+    if value.as_text() is .Some(mode) { !deadlock.data.trim_text(mode).is_empty() } else { false }
 }
 
 priv fn read_flag(row: deadlock.data.Json, name: str) -> Option<bool> {
@@ -45,20 +45,4 @@ pub fn is_active_hero(row: deadlock.data.Json) -> bool {
     }
     has_id && is_normal && read_flag(row, "player_selectable") == .Some(true)
         && read_flag(row, "disabled") != .Some(true) && read_flag(row, "in_development") != .Some(true)
-}
-
-/// Returns the text without Unicode white space at its start and its end.
-priv fn trim_text(text: str) -> str {
-    let start = text.len()
-    let end: u64 = 0
-    let at: u64 = 0
-    for character in text.chars() {
-        let next = at + std.text.from_scalar(character).len()
-        if !std.text.is_whitespace(character) {
-            start = std.num.min(start, at)
-            end = next
-        }
-        at = next
-    }
-    if end == 0 { "" } else { text[start..end].clone() }
 }

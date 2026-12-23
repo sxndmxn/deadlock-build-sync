@@ -446,6 +446,7 @@ pub fn float_text(value: f64) -> str {
     if number.digits.is_empty() { return if number.negative { "-0.0" } else { "0.0" } }
     if number.exponent >= -5 && number.exponent < 16 { return positional_text(number) }
     let output = scientific_text(number)
+    if number.exponent > 0 { output.push("+") }
     output.push_i64(number.exponent)
     output
 }

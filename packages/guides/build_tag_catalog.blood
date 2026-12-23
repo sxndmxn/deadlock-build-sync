@@ -28,8 +28,8 @@ pub fn BuildTagCatalog.from_assets(assets: [deadlock.data.Json]) -> BuildTagCata
     let tags: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let ids: std.BTreeSet<u64> = std.BTreeSet.new()
     for asset in assets {
-        let class_name = trim_text(deadlock.data.text(asset, "class_name")?)
-        let label = trim_text(deadlock.data.text(asset, "label")?)
+        let class_name = deadlock.data.trim_text(deadlock.data.text(asset, "class_name")?)
+        let label = deadlock.data.trim_text(deadlock.data.text(asset, "label")?)
         let tag_id = deadlock.data.integer(asset, "id")?
         if class_name.is_empty() || label.is_empty() || tag_id == 0 {
             fail deadlock.data.Error.new("Build tag catalog contains a malformed tag")

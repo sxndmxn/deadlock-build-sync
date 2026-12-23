@@ -1,0 +1,62 @@
+namespace deadlock.analysis
+
+/// An item with its price, selection phase, observed window, and component names.
+priv struct Purchase {
+    name: str
+    cost: u64
+    phase: u64
+    window: [u64; 2]
+    components: str = "[]"
+}
+
+/// Assembles the build and returns the names of the CORE items in purchase order.
+priv fn assemble_purchases(purchases: [Purchase]) -> Vec<str> needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let items: Vec<ItemAsset> = []
+    let medians: std.BTreeMap<(u64, u64), PurchaseMedian> = std.BTreeMap.new()
+    for index in 0..purchases.len() {
+        let purchase: Purchase = purchases[index]
+        items.push(ItemAsset {
+            item_id: index + 1, item_name: purchase.name.clone(), class_name: purchase.name.clone(), tier: if purchase.cost >= 3200 { 3 } else { 1 },
+            cost: purchase.cost, slot: "weapon", is_active: false, component_items_json: purchase.components.clone(),
+        })
+        medians.insert((1, index + 1), PurchaseMedian {
+            buy_time_s: purchase.phase.to_f64(), net_worth: (purchase.window[0] + purchase.window[1]) / 2, soul_window: purchase.window,
+        })
+    }
+    let catalog = ItemCatalog.new(move items)?
+    let table: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
+    for phase in PHASES {
+        table.insert((1, phase), HeroLandmarkEffects {
+            effects: std.Vec.filled<f64>(purchases.len(), 0.1),
+            adoption: [if purchase.phase == phase { 0.8 } else { 0.0 } for purchase in purchases],
+            owner_win_rates: std.Vec.filled<f64>(purchases.len(), 0.5),
+            median_spend: 32_000, inventory: InventoryEffects {}, observations: 100,
+        })
+    }
+    let .Some(build) = assemble_build(1, table, catalog, medians, ItemScoring {}) else { fail deadlock.data.Error.new("Missing purchase order") }
+    [item.name.clone() for item in build.core]
+}
+
+test "McGinnis purchases have an order across phases" {
+    provide { deadlock.math.Libm } {
+        let names = assemble_purchases([
+            Purchase { name: "Enchanter's Emblem", cost: 1600, phase: 540, window: [5072, 10_790] },
+            Purchase { name: "Escalating Exposure", cost: 6400, phase: 1200, window: [16_000, 24_000] },
+            Purchase { name: "Monster Rounds", cost: 800, phase: 1200, window: [1748, 2320] },
+            Purchase { name: "Mystic Slow", cost: 1600, phase: 1800, window: [5767, 12_940] },
+            Purchase { name: "Enduring Speed", cost: 1600, phase: 1800, window: [7929, 13_003] },
+        ])?
+        assert names.len() == 5 && names[0] == "Monster Rounds" && names[4] == "Escalating Exposure"
+    }
+}
+
+test "CORE costs fit in the purchase windows" {
+    provide { deadlock.math.Libm } {
+        let names = assemble_purchases([
+            Purchase { name: "Component", cost: 800, phase: 540, window: [800, 1200] },
+            Purchase { name: "Upgrade", cost: 3200, phase: 1200, window: [3000, 3400], components: "[\"Component\"]" },
+            Purchase { name: "Other item", cost: 3200, phase: 1800, window: [3200, 4200] },
+        ])?
+        assert names == ["Component", "Upgrade"]
+    }
+}

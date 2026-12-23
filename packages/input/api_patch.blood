@@ -59,7 +59,7 @@ pub fn parse_patch_feed(response: deadlock.data.Json, as_of: Option<i64>) -> dea
     let content = if row.get("content") is .Some(value) { normalize_content(value) } else { deadlock.data.Json.Null }
     deadlock.data.Patch.from_post(deadlock.data.PatchPost {
         // The patch type removes only ASCII white space.
-        title: trim_text(deadlock.data.text(row, "title")?),
+        title: deadlock.data.trim_text(deadlock.data.text(row, "title")?),
         start_timestamp: dated[selected].time.seconds,
         published_at: deadlock.data.text(row, "pub_date")?.to_owned(),
         source: deadlock.data.text(row, "source")?.to_owned(),
@@ -91,7 +91,7 @@ priv fn parse_datetime(value: str) -> SourceTime fails { deadlock.data.Error } {
 /// Returns the GUID text, or the canonical JSON of a structured GUID.
 priv fn normalize_guid(row: deadlock.data.Json) -> str fails { deadlock.data.Error } {
     if row.get("guid") is .Some(value) {
-        if value.as_text() is .Some(text) && !trim_text(text).is_empty() { return trim_text(text) }
+        if value.as_text() is .Some(text) && !deadlock.data.trim_text(text).is_empty() { return deadlock.data.trim_text(text) }
         if value.is_object() || value is .List(_) {
             return deadlock.data.canonical_json(value).to_str() ?? ""
         }

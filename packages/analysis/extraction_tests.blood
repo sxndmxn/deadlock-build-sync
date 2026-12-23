@@ -1,0 +1,164 @@
+namespace deadlock.analysis
+
+/// An empty database in memory that cannot load extensions.
+priv fn open_fixture() -> AnalysisDatabase from {} needs { deadlock.duckdb.Native, std.sys.Fs, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 128, threads: 1 })?
+    errdefer AnalysisDatabase.close(move database)
+    database.execute("SET autoinstall_known_extensions = false; SET autoload_known_extensions = false", bind_parameters([]))?
+    database
+}
+
+test "verify insertions and inline deletions" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = open_fixture()?
+        defer AnalysisDatabase.close(move db)
+        let empty = bind_parameters([])
+        db.execute(r##"CREATE SCHEMA remote;
+        CREATE SCHEMA remote_cache;
+        CREATE TABLE history(snapshot_id BIGINT, snapshot_time TIMESTAMPTZ,schema_version BIGINT, changes MAP(VARCHAR,VARCHAR[]));
+        CREATE MACRO remote.snapshots() AS TABLE SELECT snapshot_id,snapshot_time,schema_version,changes FROM history;
+        INSERT INTO history VALUES (1,now(),1,MAP {'inlined_insert':['1']}),(2,now(),1,MAP {'tables_inserted_into':['1']}),(3,now(),1,MAP {'inlined_delete':['1']});
+        CREATE TABLE remote_cache.snapshot_identity AS SELECT snapshot_id,snapshot_time,schema_version FROM history WHERE snapshot_id=1;
+        CREATE TABLE remote_files AS SELECT 'a' AS data_file,'stable' AS visibility;
+        CREATE TABLE remote_cache.files AS SELECT data_file,visibility FROM remote_files;
+        CREATE TABLE remote_cache.players AS SELECT data_file FROM remote_files"##, empty)?
+        assert db.count(VERIFY_SNAPSHOT_HISTORY, bind_parameters([("version", .Unsigned(2))]))? == 1
+        refresh_cache_visibility(db, 2)?
+        assert db.count("SELECT count(*) FROM remote_cache.players", empty)? == 1
+        refresh_cache_visibility(db, 3)?
+        assert db.count("SELECT count(*) FROM remote_cache.players", empty)? == 0
+    }
+}
+
+test "a changed delete record invalidates its file" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = open_fixture()?
+        defer AnalysisDatabase.close(move db)
+        let empty = bind_parameters([])
+        db.execute(r##"CREATE SCHEMA remote_cache;
+        CREATE TABLE metadata(data_file VARCHAR, data_file_size_bytes BIGINT, data_file_footer_size BIGINT, delete_file VARCHAR,delete_file_size_bytes BIGINT,delete_file_footer_size BIGINT);
+        INSERT INTO metadata VALUES ('a', 1024, 1, NULL, NULL, NULL),('b', 2048, 1, NULL, NULL, NULL);
+        CREATE MACRO ducklake_list_files(c,t,snapshot_version:=NULL) AS TABLE
+        SELECT data_file,data_file_size_bytes,data_file_footer_size,delete_file,delete_file_size_bytes,delete_file_footer_size FROM metadata WHERE snapshot_version IS NOT NULL"##, empty)?
+        let version = bind_parameters([("version", .Unsigned(1))])
+        db.execute(CREATE_REMOTE_FILES, version)?
+        db.execute("CREATE TABLE remote_cache.files AS SELECT data_file,visibility FROM remote_files", empty)?
+        db.execute("CREATE TABLE remote_cache.players AS SELECT data_file FROM remote_files", empty)?
+        db.execute("UPDATE metadata SET delete_file='d' WHERE data_file='a'", empty)?
+        db.execute(CREATE_REMOTE_FILES, version)?
+        db.execute(DELETE_STALE_CACHE_ROWS, empty)?
+        let missing = select_missing_files(db)?
+        assert missing.len() == 1 && missing[0].data_file == "a"
+        assert db.count("SELECT count(*) FROM remote_cache.players WHERE data_file='b'", empty)? == 1
+    }
+}
+
+test "conflicting results are not eligible" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = open_fixture()?
+        defer AnalysisDatabase.close(move db)
+        let empty = bind_parameters([])
+        db.execute(r##"CREATE TABLE source_players AS SELECT 1 AS match_id,i AS player_slot,i AS hero_id,
+        CASE WHEN i<6 THEN 'Team0' ELSE 'Team1' END AS team, i<6 AS won, true AS rewards_eligible,
+        CASE WHEN i<6 THEN 'Win' ELSE 'Loss' END AS player_match_outcome,
+        TIMESTAMP '2026-01-01 00:00:00' AS start_time,1200 AS duration_s FROM range(12) AS t(i)"##, empty)?
+        let cases: Vec<(str, u64)> = [
+            ("SELECT 1", 1),
+            ("UPDATE source_players SET won=NOT won", 0),
+            ("UPDATE source_players SET won=player_slot<6,team=CASE WHEN player_slot%2=0 THEN 'Team0' ELSE 'Team1' END", 0),
+        ]
+        for (change, expected) in cases {
+            db.execute(change, empty)?
+            db.execute(CREATE_ELIGIBLE_MATCHES, bind_parameters([("as_of_epoch_s", .Signed(1_800_000_000))]))?
+            assert db.count("SELECT count(*) FROM eligible_matches", empty)? == expected
+        }
+    }
+}
+
+test "every purchase uses one snapshot value" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = open_fixture()?
+        defer AnalysisDatabase.close(move db)
+        let empty = bind_parameters([])
+        db.execute(r##"CREATE TABLE eligible_matches AS SELECT 1 AS match_id;
+        CREATE TABLE item_assets AS SELECT 42 AS item_id;
+        CREATE TABLE source_players AS SELECT
+        1 AS match_id, 0 AS player_slot, 1 AS hero_id, 80 AS average_badge,
+        900 AS duration_s, 0 AS player_rank_initial_calibration_games,
+        [42] AS "items.item_id", [605] AS "items.game_time_s",
+        [0] AS "items.sold_time_s", [0] AS "items.imbued_ability_id",
+        [600,600] AS "stats.time_stamp_s", [5000,5000] AS "stats.net_worth""##, empty)?
+        db.execute(CREATE_PLAYER_SNAPSHOTS, empty)?
+        assert db.count("SELECT count(*) FROM player_snapshots", empty)? == 1
+        db.execute(CREATE_PURCHASES, empty)?
+        assert db.count("SELECT own_net_worth_at_buy FROM purchases", empty)? == 5000
+        for values in ["[5000,9000]", "[9000,5000]"] {
+            db.execute("UPDATE source_players SET \"stats.net_worth\" = $values", empty)?
+            let result = try db.execute(CREATE_PLAYER_SNAPSHOTS, empty)
+            assert result is .Err(problem) && problem.message.contains("Conflicting net worth")
+        }
+    }
+}
+
+priv fn count_eligible_matches(db: AnalysisDatabase, catalog: std.BTreeMap<str, deadlock.duckdb.Value>) -> u64
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    db.execute(CREATE_CATALOG_PLAYERS, catalog)?
+    db.execute(CREATE_SOURCE_PLAYERS, bind_parameters([("as_of", .Text("2026-01-02"))]))?
+    db.execute(CREATE_ELIGIBLE_MATCHES, bind_parameters([("as_of_epoch_s", .Signed(1_800_000_000))]))?
+    db.count("SELECT count(*) FROM eligible_matches", bind_parameters([]))?
+}
+
+test "rank and mode corrections apply before the cohort selection" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = open_fixture()?
+        defer AnalysisDatabase.close(move db)
+        let empty = bind_parameters([])
+        db.execute(r##"ATTACH ':memory:' AS remote;
+        ATTACH ':memory:' AS remote_cache;
+        CREATE TABLE remote.main.match_player AS
+        SELECT 1 AS match_id, i+1 AS account_id, i AS player_slot,
+        CASE WHEN i < 6 THEN 'Team0' ELSE 'Team1' END AS team,
+        i+1 AS hero_id, 80 AS average_badge, i < 6 AS won,
+        TIMESTAMP '2026-01-01 00:00:00' AS start_time,
+        1200 AS duration_s, true AS rewards_eligible,
+        CASE WHEN i < 6 THEN 'Win' ELSE 'Loss' END AS player_match_outcome,
+        0 AS player_rank_initial_calibration_games,
+        [42] AS "items.item_id", [605] AS "items.game_time_s",
+        [0] AS "items.sold_time_s", [0] AS "items.imbued_ability_id",
+        [600] AS "stats.time_stamp_s", [5000] AS "stats.net_worth",
+        revision AS created_at,
+        CASE WHEN revision=1 THEN 'original' ELSE 'correction' END AS filename,
+        'Ranked' AS match_mode, 'Normal' AS game_mode
+        FROM range(12) AS players(i) CROSS JOIN range(1,3) AS versions(revision)"##, empty)?
+        db.execute(CREATE_CACHE_TABLES, empty)?
+        let filters = bind_parameters([
+            ("match_mode", .Text(MATCH_MODE)), ("game_mode", .Text(GAME_MODE)),
+            ("minimum_badge", .Signed(60)), ("maximum_badge", .Signed(85)), ("since", .Text("2025-12-31")),
+        ])
+        let file = filters.clone()
+        file.insert("data_file", .Text("original"))
+        db.execute(INSERT_CACHE_PLAYERS, file)?
+        let catalog = filters.clone()
+        catalog.insert("read_all", .Boolean(false))
+        assert count_eligible_matches(db, catalog)? == 1
+        db.execute(CREATE_PLAYER_MATCHES, empty)?
+        db.execute(CREATE_PLAYER_SNAPSHOTS, empty)?
+        db.execute(CREATE_TEAM_SNAPSHOTS, empty)?
+        assert db.count("SELECT count(*) FROM team_snapshots WHERE team_net_worth=30000", empty)? == 2
+        db.execute("UPDATE remote.main.match_player SET average_badge=90 WHERE created_at=2", empty)?
+        file.insert("data_file", .Text("correction"))
+        db.execute(INSERT_CACHE_PLAYERS, file)?
+        assert db.count("SELECT count(*) FROM remote_cache.players WHERE NOT in_cohort AND \"items.item_id\" IS NULL", empty)? == 12
+        assert count_eligible_matches(db, catalog)? == 0
+        db.execute("DELETE FROM remote_cache.players WHERE data_file='correction'", empty)?
+        db.execute("UPDATE remote.main.match_player SET filename='ducklake_inlined_data_1' WHERE created_at=2", empty)?
+        assert count_eligible_matches(db, catalog)? == 0
+        db.execute("DELETE FROM remote_cache.players", empty)?
+        catalog.insert("read_all", .Boolean(true))
+        assert count_eligible_matches(db, catalog)? == 0
+        db.execute("UPDATE remote.main.match_player SET average_badge=80, match_mode='Casual' WHERE created_at=2", empty)?
+        assert count_eligible_matches(db, catalog)? == 0
+        db.execute("UPDATE remote.main.match_player SET created_at=0 WHERE created_at=2", empty)?
+        assert count_eligible_matches(db, catalog)? == 1
+    }
+}

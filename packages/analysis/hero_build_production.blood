@@ -142,7 +142,10 @@ priv fn request_ability_orders(api: deadlock.input.DeadlockApi, requests: [Abili
     if requests.is_empty() { return [] }
     std.sys.Stdio.eprintln("Requesting ability orders for ${requests.len()} builds")
     let responses = std.tasks.for_n_bounded(requests.len(), ABILITY_REQUEST_TASKS) { index =>
-        try api.ability_order_stats(requests[index].hero_id, since, ABILITY_MINIMUM_MATCHES, requests[index].item_ids)
+        // The tasks run at the same time, so they do not write to the stage trace.
+        provide { deadlock.data.Trace.Off } {
+            try api.ability_order_stats(requests[index].hero_id, since, ABILITY_MINIMUM_MATCHES, requests[index].item_ids)
+        }
     }
     let results: Vec<(AbilityRequest, std.Result<Vec<deadlock.data.Json>, deadlock.data.Error>)> = []
     let index: u64 = 0

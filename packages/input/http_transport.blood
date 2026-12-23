@@ -25,14 +25,17 @@ pub struct HttpResponse {
 
 @derive(Copy, Eq, Show)
 pub enum TransportFailure {
-    /// The time limit passed. The client tries again.
+    /// The time limit passed before the complete response header arrived. The client tries again.
     TimeLimit
-    /// The host name did not resolve, the connection failed, or the connection closed too early.
+    /// The peer reset or closed an open connection before the complete response arrived.
     /// The client tries again.
     Connection
     /// The body of a response with a status from 200 to 299 exceeds the maximum. The client stops.
     Size
-    /// Another fault, for example an invalid certificate or a malformed response. The client stops.
+    /// Another fault. The client stops. The Rust client also stops for these faults: a host name
+    /// that does not resolve, a refused connection, an unreachable host, a time limit that passes
+    /// while the body arrives, a content encoding that is invalid or incomplete, an invalid
+    /// certificate, and a malformed response.
     Other
 }
 
@@ -40,8 +43,9 @@ pub enum TransportFailure {
 @derive(Eq)
 pub struct TransportError {
     pub failure: TransportFailure
-    /// The error text for the user. The Rust version writes `timeout: global`, `host not found`,
-    /// `connection failed` or `io: ...`. The client writes its own text for `Size`.
+    /// The error text for the user. The Rust version writes `timeout: global` for `TimeLimit`,
+    /// `io: timeout: global` for a time limit in the body, `io: gzip decompression failed: ...`,
+    /// and `io: ...` with the system text for most other faults. The client writes the text for `Size`.
     pub message: str
 }
 
