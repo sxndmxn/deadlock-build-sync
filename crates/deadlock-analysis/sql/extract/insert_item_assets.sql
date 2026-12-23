@@ -1,1 +1,0 @@
-INSERT INTO item_assets VALUES (?, ?, ?, ?, ?, ?, ?);

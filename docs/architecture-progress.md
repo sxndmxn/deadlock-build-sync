@@ -1,5 +1,7 @@
 # Architecture progress
 
+This record describes the earlier Rust version. [Architecture](architecture.md) describes the Blood packages.
+
 The refactoring baseline is `857b277`. Work takes place on `refactor/architecture-governance` in a separate worktree. The original checkout retains the owner's uncommitted changes.
 
 [Architecture](architecture.md) describes the ownership and contracts. [Original decision log](https://github.com/sxndmxn/deadlock-build-sync/blob/bd4968192105de71dce781f5bd16216b976c03b8/docs/decision-log.md) records implementation decisions.
