@@ -16,7 +16,7 @@ Write each decision to `raw/community-comparison.json`. The run keeps the genera
 The match cache stores the selected build of each player, so the next run downloads the cache again.
 Use catalog schema 14 with method `purchase-windows-v3`. Schema 13 and earlier catalogs remain readable. Installed builds need a new `sync`.
 
-Rewrite the command, the analysis, the Steam cache code, and the research program in Blood 0.0.19. The options, the file formats, the exit codes, and the build method stay the same.
+Rewrite the command, the analysis, the Steam cache code, and the research program in Blood 0.0.20. The options, the file formats, the exit codes, and the build method stay the same.
 Use the libcurl system library and its certificate store for HTTPS requests. The texts of connection errors differ from version 0.2.0.
 Build DuckDB 2.0.0 from a pinned source archive with `scripts/build_duckdb.sh`.
 
