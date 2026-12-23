@@ -5,5 +5,5 @@ Package {
         Dep { name: "deadlock.data" }
         Dep { name: "deadlock.guides", caps: [.Fs, .Random] }
     ]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["renameat2"] }
 }

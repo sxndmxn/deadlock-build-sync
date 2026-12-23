@@ -48,13 +48,15 @@ priv fn run_program(arguments: [str]) -> u8
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc } {
-        provide { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.curl.Native, deadlock.data.Trace.File, deadlock.steam.SystemFileMetadata, std.tasks.PoolTasks } {
-            provide { deadlock.curl.CurlTransport, deadlock.steam.LinuxProcesses } {
-                match (try run_program(std.os.args())) {
-                    .Ok(code) => code,
-                    .Err(problem) => {
-                        std.sys.Stdio.eprintln("Error: ${problem.message}")
-                        1
+        provide { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.curl.Native, deadlock.data.Trace.File, deadlock.steam.NewName, std.tasks.PoolTasks } {
+            provide { deadlock.curl.CurlTransport, deadlock.steam.SystemFileMetadata } {
+                provide { deadlock.steam.LinuxProcesses } {
+                    match (try run_program(std.os.args())) {
+                        .Ok(code) => code,
+                        .Err(problem) => {
+                            std.sys.Stdio.eprintln("Error: ${problem.message}")
+                            1
+                        }
                     }
                 }
             }

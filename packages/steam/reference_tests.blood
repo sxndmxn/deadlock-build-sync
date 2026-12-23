@@ -41,7 +41,7 @@ priv layer ConcurrentWriter(move cache: str, move version: Option<Vec<u8>>, move
             } else {
                 std.sys.Fs.remove(cache)?
             }
-        } catch { problem => fail system_error(problem) }
+        } catch { problem => fail deadlock.data.io_error(problem) }
     }
 }
 

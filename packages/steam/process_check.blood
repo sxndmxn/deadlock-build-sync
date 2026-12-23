@@ -24,7 +24,7 @@ priv fn is_process_name(name: str) -> bool {
 
 priv fn check_process_directory(root: str) needs { std.sys.Fs, FileMetadata } fails { deadlock.data.Error } {
     let entries = try { std.sys.Fs.list(root)? } catch {
-        problem => fail system_error(problem).context("Cannot check running processes")
+        problem => fail deadlock.data.io_error(problem).context("Cannot check running processes")
     }
     for entry in entries {
         if is_process_name(entry.name) { check_command(root, entry.name)? }
@@ -50,7 +50,7 @@ priv fn check_command(root: str, process: str) needs { std.sys.Fs, FileMetadata 
         let bytes = try { read_process_field(path)? } catch {
             problem => {
                 if can_ignore_process_error(root, process, problem.kind)? { return }
-                fail deadlock.data.Error.new("Cannot read $path. ${system_error(problem).message}")
+                fail deadlock.data.Error.new("Cannot read $path. ${deadlock.data.io_error(problem).message}")
             }
         }
         let end: u64 = 0
@@ -67,7 +67,7 @@ priv fn can_ignore_process_error(root: str, process: str, kind: std.sys.IoKind) 
     if !(kind is .Denied) { return false }
     let (uid, bytes) = try {
         (FileMetadata.owner(std.path.join(root, "self"))?, std.sys.Fs.read(std.path.join(directory, "status"))?)
-    } catch { problem => fail system_error(problem) }
+    } catch { problem => fail deadlock.data.io_error(problem) }
     // A process can have different real, effective, saved, and file system user IDs.
     for line in std.text.from_utf8_lossy(bytes).split("\n") {
         if !line.starts_with("Uid:") { continue }

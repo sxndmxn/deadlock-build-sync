@@ -127,7 +127,7 @@ pub fn create_backup(location: CacheLocation, original: [u8], state_directory: s
     let now = std.sys.Clock.wall().ns
     let created_at = creation_text(now)?
     let parent = backup_directory(state_directory, location)
-    try { create_private_directories(parent)? } catch { problem => fail system_error(problem) }
+    try { create_private_directories(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
     let directory = unique_directory(parent, "${deadlock.data.basic_timestamp(now / NANOSECONDS_PER_SECOND)}Z")?
     write_backup_file(std.path.join(directory, CACHE_FILENAME), original)?
     // Steam Cloud keeps the cache fingerprint in remotecache.vdf. The copy records that state.
@@ -146,8 +146,8 @@ pub fn create_backup(location: CacheLocation, original: [u8], state_directory: s
     manifest.details.set("cache_path_encoding", .Text("utf-8"))
     manifest.details.set("state", .Text("prepared"))
     write_manifest(directory, manifest.to_json())?
-    sync_directory(directory)?
-    sync_directory(parent)?
+    deadlock.data.synchronize_directory(directory)?
+    deadlock.data.synchronize_directory(parent)?
     directory
 }
 
@@ -166,7 +166,7 @@ priv fn unique_directory(parent: str, timestamp: str) -> str needs { std.sys.Fs 
         let candidate = std.path.join(parent, "$timestamp$ending")
         match (try std.sys.Fs.create_dir_mode(candidate, 0o700)) {
             .Ok(_) => return candidate,
-            .Err(problem) => { if !(problem.kind is .Exists) { fail system_error(problem) } }
+            .Err(problem) => { if !(problem.kind is .Exists) { fail deadlock.data.io_error(problem) } }
         }
     }
     fail deadlock.data.Error.new("Cannot allocate a unique backup directory")
@@ -179,7 +179,7 @@ priv fn write_backup_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { d
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, bytes)?
         std.sys.Fs.sync(fd, .Stable)?
-    } catch { problem => fail system_error(problem) }
+    } catch { problem => fail deadlock.data.io_error(problem) }
     if read_limited(path, MAX_BINARY_BYTES)?.view_of() != bytes {
         fail deadlock.data.Error.new("Backup bytes do not match the source")
     }
@@ -189,11 +189,11 @@ priv fn write_backup_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { d
 pub fn resolve_cache_path(path: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
     match (try canonicalize(path)) {
         .Ok(resolved) => return resolved,
-        .Err(problem) => { if !(problem.kind is .NotFound) { fail system_error(problem) } }
+        .Err(problem) => { if !(problem.kind is .NotFound) { fail deadlock.data.io_error(problem) } }
     }
     let name = try { std.path.file_name(path)? } catch { _ => fail deadlock.data.Error.new("Cache path requires a file name") }
     let parent = try { std.path.parent(path)? } catch { _ => fail deadlock.data.Error.new("Cache path requires a parent directory") }
-    let directory = try { canonicalize(parent)? } catch { problem => fail system_error(problem) }
+    let directory = try { canonicalize(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
     std.path.join(directory, name)
 }
 
@@ -213,7 +213,7 @@ priv fn save_outcome(directory: str, outcome: str, displaced: Option<str>) needs
 /// Puts the working directory before a relative path. It does not resolve links.
 priv fn absolute_path(path: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
     if path.starts_with("/") { return path.clone() }
-    let directory = try { std.sys.Fs.resolve(".")? } catch { problem => fail system_error(problem) }
+    let directory = try { std.sys.Fs.resolve(".")? } catch { problem => fail deadlock.data.io_error(problem) }
     std.path.join(directory, path)
 }
 
@@ -237,7 +237,7 @@ pub fn reconcile_backups(location: CacheLocation, state: str)
     needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
     let root = backup_directory(state, location)
     if !path_exists(root)? { return }
-    let entries = try { std.sys.Fs.list(root)? } catch { problem => fail system_error(problem) }
+    let entries = try { std.sys.Fs.list(root)? } catch { problem => fail deadlock.data.io_error(problem) }
     for entry in entries {
         let path = std.path.join(root, entry.name)
         if !is_complete_backup(path) { continue }
@@ -300,7 +300,7 @@ priv fn reconcile_exchange(location: CacheLocation, directory: str, manifest: Ba
     if current != manifest.cache_sha256 && current != expected {
         fail deadlock.data.Error.new("Cannot verify the interrupted cache exchange")
     }
-    sync_directory(cache_directory(exchange)?)?
+    deadlock.data.synchronize_directory(cache_directory(exchange)?)?
     if current == manifest.cache_sha256 {
         complete_exchange(directory, manifest.cache_sha256, exchange, expected, "aborted")?
     } else {
@@ -313,31 +313,31 @@ priv fn reconcile_exchange(location: CacheLocation, directory: str, manifest: Ba
 priv fn retain_displaced_file(directory: str, exchange: str) -> str
     needs { std.sys.Fs, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
     let retained = std.path.join(directory, DISPLACED_FILENAME)
-    let original = try { std.sys.Fs.open(exchange, .Read)? } catch { problem => fail system_error(problem) }
+    let original = try { std.sys.Fs.open(exchange, .Read)? } catch { problem => fail deadlock.data.io_error(problem) }
     defer std.sys.Fs.close_quiet(move original)
     match (try std.sys.Fs.link_os(std.path.OsPath.from_str(exchange), std.path.OsPath.from_str(retained))) {
         .Ok(_) => {}
         .Err(problem) => {
             // Recovery can start after the link succeeds and before the manifest changes.
             if !(problem.kind is .Exists) {
-                std.sys.Stdio.eprintln("Warning: Cannot link the displaced cache. ${system_error(problem).message}. Keep the file at $exchange")
+                std.sys.Stdio.eprintln("Warning: Cannot link the displaced cache. ${deadlock.data.io_error(problem).message}. Keep the file at $exchange")
                 return exchange.clone()
             }
         }
     }
-    let source = try { std.sys.Fs.stat_fd(original)? } catch { problem => fail system_error(problem) }
+    let source = try { std.sys.Fs.stat_fd(original)? } catch { problem => fail deadlock.data.io_error(problem) }
     verify_link(source, retained)?
     try {
         // Keep permissions unchanged if the original cache has other hard links.
         if FileMetadata.link_count(original)? == 2 { FileMetadata.set_mode(original, 0o600)? }
         std.sys.Fs.sync(original, .Stable)?
-    } catch { problem => fail system_error(problem) }
-    sync_directory(directory)?
+    } catch { problem => fail deadlock.data.io_error(problem) }
+    deadlock.data.synchronize_directory(directory)?
     retained
 }
 
 priv fn verify_link(source: std.sys.Stat, path: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
-    let link = try { std.sys.Fs.stat(path)? } catch { problem => fail system_error(problem) }
+    let link = try { std.sys.Fs.stat(path)? } catch { problem => fail deadlock.data.io_error(problem) }
     if !(link.kind is .File) || source.dev != link.dev || source.inode != link.inode || source.inode_hi != link.inode_hi {
         fail deadlock.data.Error.new("A different file occupies the cache recovery path $path")
     }
@@ -353,11 +353,11 @@ pub fn complete_exchange(directory: str, original_digest: str, exchange: str, ex
         let retained = retain_displaced_file(directory, exchange)?
         save_outcome(directory, outcome, .Some(retained.clone()))?
         if retained == exchange { return }
-        let metadata = try { std.sys.Fs.stat(retained)? } catch { problem => fail system_error(problem) }
+        let metadata = try { std.sys.Fs.stat(retained)? } catch { problem => fail deadlock.data.io_error(problem) }
         verify_link(metadata, exchange)?
     } else {
         record_outcome(directory, outcome)?
     }
-    try { std.sys.Fs.remove(exchange)? } catch { problem => fail system_error(problem) }
-    sync_directory(parent)?
+    try { std.sys.Fs.remove(exchange)? } catch { problem => fail deadlock.data.io_error(problem) }
+    deadlock.data.synchronize_directory(parent)?
 }

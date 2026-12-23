@@ -2,7 +2,7 @@ namespace deadlock.steam
 
 /// File data that `std.sys.Fs` does not give.
 ///
-/// The program provides `SystemFileMetadata` inside `provide { std.os.Libc }`. A test can replace the layer.
+/// The program provides `SystemFileMetadata` inside `provide { std.os.Libc, NewName }`. A test can replace the layer.
 pub service FileMetadata {
     /// Returns the number of hard links of the open file.
     fn link_count(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
@@ -10,9 +10,28 @@ pub service FileMetadata {
     fn set_mode(fd: std.os.Fd, mode: u32) fails { std.sys.IoError };
     /// Returns the user ID of the owner of the path. It follows symbolic links.
     fn owner(path: str) -> u32 fails { std.sys.IoError };
+    /// Renames a file to a path that has no file, in one step. It never replaces a file.
+    fn rename_new(from: str, to: str) fails { std.sys.IoError };
 }
 
-pub layer SystemFileMetadata: FileMetadata needs { std.os.Libc } {
+/// The current directory for relative paths.
+const CURRENT_DIRECTORY: i32 = -100
+const RENAME_NOREPLACE: u32 = 1
+
+/// The system call of `rename_new`. A program can provide it only in `main` or in a test.
+pub extern service NewName {
+    fn renameat2(old_directory: i32, old_path: std.ffi.CStr, new_directory: i32, new_path: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+priv fn rename_without_replacement(from: str, to: str) needs { NewName } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let _ = NewName.renameat2(
+            CURRENT_DIRECTORY, std.ffi.CStr.from_str(from)?, CURRENT_DIRECTORY, std.ffi.CStr.from_str(to)?, RENAME_NOREPLACE,
+        )?
+    }
+}
+
+pub layer SystemFileMetadata: FileMetadata needs { std.os.Libc, NewName } {
     fn link_count(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
         match (try fd.fstat()) {
             .Ok(metadata) => std.sys.stat_nlink(metadata),
@@ -29,11 +48,12 @@ pub layer SystemFileMetadata: FileMetadata needs { std.os.Libc } {
             .Err(problem) => fail std.sys.io_of(problem.code, path),
         }
     }
-}
-
-/// Describes a failed file operation without its path, as the Rust program does.
-priv fn system_error(problem: std.sys.IoError) -> deadlock.data.Error {
-    deadlock.data.io_error(std.sys.IoError { kind: problem.kind, path: "" })
+    fn rename_new(from: str, to: str) fails { std.sys.IoError } {
+        try { rename_without_replacement(from, to)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, to),
+            std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, to),
+        }
+    }
 }
 
 pub fn read_limited(path: str, maximum: u64) -> Vec<u8> needs { std.sys.Fs } fails { deadlock.data.Error } {
@@ -44,13 +64,9 @@ pub fn read_limited(path: str, maximum: u64) -> Vec<u8> needs { std.sys.Fs } fai
         while bytes.len() <= maximum {
             if std.sys.Fs.read_some(fd, mut bytes)? == 0 { break }
         }
-    } catch { problem => fail system_error(problem) }
+    } catch { problem => fail deadlock.data.io_error(problem) }
     if bytes.len() > maximum { fail deadlock.data.Error.new("File $path exceeds the $maximum byte limit") }
     std.bytes.Bytes.into_vec(move bytes)
-}
-
-pub fn sync_directory(path: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
-    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? } catch { problem => fail system_error(problem) }
 }
 
 /// Returns the metadata of the path. It follows symbolic links.
@@ -79,13 +95,13 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { deadlock.dat
     match (try follow_metadata(path)) {
         .Ok(_) => true,
         .Err(problem) if problem.kind is .NotFound => false,
-        .Err(problem) => fail system_error(problem),
+        .Err(problem) => fail deadlock.data.io_error(problem),
     }
 }
 
 /// Returns true for a regular file. It does not follow a symbolic link.
 priv fn is_plain_file(path: str) -> bool needs { std.sys.Fs } fails { deadlock.data.Error } {
-    let metadata = try { std.sys.Fs.stat(path)? } catch { problem => fail system_error(problem) }
+    let metadata = try { std.sys.Fs.stat(path)? } catch { problem => fail deadlock.data.io_error(problem) }
     metadata.kind is .File
 }
 

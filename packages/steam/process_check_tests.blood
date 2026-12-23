@@ -5,6 +5,7 @@ priv layer FixedOwner(move uid: u32): FileMetadata {
     fn link_count(_fd: std.os.Fd) -> u64 { 1 }
     fn set_mode(_fd: std.os.Fd, _mode: u32) {}
     fn owner(_path: str) -> u32 { uid }
+    fn rename_new(_from: str, _to: str) {}
 }
 
 test "a missing process is not an error, but missing fields are" {
@@ -19,7 +20,7 @@ test "a missing process is not an error, but missing fields are" {
 }
 
 test "a permission error is ignored only for a process of another user" {
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { SystemFileMetadata } {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
         let root = std.test.TempDir.with_prefix("process")?
         defer root.close_quiet()
         std.sys.Fs.create_dir_mode(root.join("44")?, 0o755)?
@@ -45,7 +46,7 @@ test "a permission error is ignored only for a process of another user" {
 }
 
 test "a process with an unreadable field stops the write" {
-    provide { std.sys.Host } { provide { std.os.Libc } { provide { SystemFileMetadata } {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
         let root = std.test.TempDir.with_prefix("process")?
         defer root.close_quiet()
         std.sys.Fs.create_dir_mode(root.join("44")?, 0o755)?

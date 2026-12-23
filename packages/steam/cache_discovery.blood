@@ -16,7 +16,7 @@ pub fn steam_roots(home: str) -> Vec<str> needs { std.sys.Fs } fails { deadlock.
     for relative in STEAM_ROOTS {
         let candidate = std.path.join(home, relative)
         if !path_exists(candidate)? { continue }
-        let canonical = try { canonicalize(candidate)? } catch { problem => fail system_error(problem) }
+        let canonical = try { canonicalize(candidate)? } catch { problem => fail deadlock.data.io_error(problem) }
         if is_directory(canonical) && !roots.contains(canonical) { roots.push(move canonical) }
     }
     roots
@@ -51,7 +51,7 @@ priv fn discover_location(search: CacheSearch, home: str, allow_missing: bool) -
             if !is_candidate { continue }
             let resolved = resolve_cache_path(cache_path)?
             if candidates.any({ location => location.cache_path == resolved }) { continue }
-            let directory = try { canonicalize(app_directory)? } catch { problem => fail system_error(problem) }
+            let directory = try { canonicalize(app_directory)? } catch { problem => fail deadlock.data.io_error(problem) }
             candidates.push(CacheLocation {
                 account_id: account.account_id, cache_path: move resolved, app_directory: move directory,
             })
@@ -86,7 +86,7 @@ priv fn find_account_directories(userdata: str, selected: Option<u32>) -> Vec<Ac
     }
     if !path_exists(userdata)? { return [] }
     let accounts: Vec<AccountDirectory> = []
-    let entries = try { std.sys.Fs.list(userdata)? } catch { problem => fail system_error(problem) }
+    let entries = try { std.sys.Fs.list(userdata)? } catch { problem => fail deadlock.data.io_error(problem) }
     for entry in entries {
         let .Some(account_id) = parse_account(entry.name) else { continue }
         let path = std.path.join(userdata, entry.name)

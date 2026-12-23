@@ -60,8 +60,13 @@ pub fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error
     } catch { problem => fail io_error(problem) }
 }
 
+/// Synchronizes a directory. `sync_dir_os` hides the error of a file system that cannot do this.
 pub fn synchronize_directory(path: str) needs { std.sys.Fs } fails { Error } {
-    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? } catch { problem => fail io_error(problem) }
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { problem => fail io_error(problem) }
 }
 
 pub fn parent_directory(path: str) -> str {

@@ -48,7 +48,7 @@ pub fn lock_cache(location: CacheLocation, state_directory: str) -> std.os.Fd fr
     let file = try {
         std.sys.Fs.make_dir_all(parent)?
         std.sys.Fs.open_mode_os(path, .ReadWriteCreate, 0o666)?
-    } catch { problem => fail system_error(problem) }
+    } catch { problem => fail deadlock.data.io_error(problem) }
     errdefer std.sys.Fs.close_quiet(move file)
     try { std.sys.Fs.lock(file, .ExclusiveNonBlocking)? } catch {
         problem => {
@@ -96,17 +96,28 @@ priv fn create_cache(cache: str, bytes: [u8])
     let temporary = stage_cache(cache, bytes, false)?
     try {
         ProcessInspection.require_stopped()?
-        try { std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(cache))? } catch {
-            problem => fail system_error(problem)
-        }
+        try { publish_new_file(temporary, cache)? } catch { problem => fail deadlock.data.io_error(problem) }
     } catch {
         problem => {
             std.sys.Fs.remove(temporary) ?? ()
             fail problem
         }
     }
-    std.sys.Fs.remove(temporary) ?? ()
     verify_installation(cache, bytes)?
+}
+
+/// Gives a file its final name. A hard link is the alternative when the system refuses the rename type.
+priv fn publish_new_file(temporary: str, path: str) needs { std.sys.Fs, FileMetadata } fails { std.sys.IoError } {
+    let .Some(problem) = (try FileMetadata.rename_new(temporary, path)).err() else { return }
+    if !is_unsupported(problem) { fail problem }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(temporary), std.path.OsPath.from_str(path))?
+    std.sys.Fs.remove(temporary) ?? ()
+}
+
+priv fn is_unsupported(problem: std.sys.IoError) -> bool {
+    let unsupported = std.sys.io_of(std.os.EINVAL, "")
+    let missing = std.sys.io_of(std.os.ENOSYS, "")
+    problem.kind == unsupported.kind || problem.kind == missing.kind
 }
 
 /// Writes and validates the replacement beside the cache. A failure removes the temporary file.
@@ -115,7 +126,7 @@ priv fn stage_cache(cache: str, bytes: [u8], existing: bool) -> str
     let name = "$EXCHANGE_PREFIX${deadlock.data.random_suffix()?}.tmp"
     let temporary = std.path.join(cache_parent(cache)?, name)
     let file = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .ReadWriteCreateNew, 0o600)? } catch {
-        problem => fail system_error(problem)
+        problem => fail deadlock.data.io_error(problem)
     }
     defer std.sys.Fs.close_quiet(move file)
     try {
@@ -123,7 +134,7 @@ priv fn stage_cache(cache: str, bytes: [u8], existing: bool) -> str
             if existing { FileMetadata.set_mode(file, follow_metadata(cache)?.mode.to_u32() & 0o7777)? }
             std.sys.Fs.write_all(file, bytes)?
             std.sys.Fs.sync(file, .Stable)?
-        } catch { problem => fail system_error(problem) }
+        } catch { problem => fail deadlock.data.io_error(problem) }
         if read_cache(temporary)?.bytes.view_of() != bytes {
             fail deadlock.data.Error.new("Temporary Steam cache differs from the prepared replacement")
         }
@@ -141,7 +152,7 @@ priv fn exchange_cache(cache: str, expected: str, backup: str, bytes: [u8]) -> s
     needs { std.sys.Fs, std.sys.Random, FileMetadata, ProcessInspection } fails { deadlock.data.Error } {
     let temporary = stage_cache(cache, bytes, true)?
     try {
-        sync_directory(cache_parent(cache)?)?
+        deadlock.data.synchronize_directory(cache_parent(cache)?)?
         ProcessInspection.require_stopped()?
         verify_cache_digest(cache, expected)?
         // The cache can be large. Check the game again after the file read.
@@ -159,14 +170,14 @@ priv fn exchange_cache(cache: str, expected: str, backup: str, bytes: [u8]) -> s
             if (try read_limited(temporary, MAX_BINARY_BYTES)).ok() is .Some(staged) {
                 if staged.view_of() == bytes { std.sys.Fs.remove(temporary) ?? () }
             }
-            fail deadlock.data.Error.new("Cannot exchange Steam cache files atomically. ${system_error(problem).message}")
+            fail deadlock.data.Error.new("Cannot exchange Steam cache files atomically. ${deadlock.data.io_error(problem).message}")
         }
     }
     temporary
 }
 
 priv fn verify_installation(cache: str, bytes: [u8]) needs { std.sys.Fs } fails { deadlock.data.Error } {
-    sync_directory(cache_parent(cache)?)?
+    deadlock.data.synchronize_directory(cache_parent(cache)?)?
     if read_cache(cache)?.bytes.view_of() != bytes {
         fail deadlock.data.Error.new("Installed Steam cache differs from the validated replacement")
     }

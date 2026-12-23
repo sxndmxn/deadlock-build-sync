@@ -88,7 +88,7 @@ priv fn latest_backup(location: CacheLocation, state_directory: str, backup_id: 
         }
     }
     let parent = backup_directory(state_directory, location)
-    let entries = try { std.sys.Fs.list(parent)? } catch { problem => fail system_error(problem) }
+    let entries = try { std.sys.Fs.list(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
     let candidates: Vec<BackupCandidate> = []
     for entry in entries {
         if backup_id is .Some(identifier) { if identifier != entry.name { continue } }
