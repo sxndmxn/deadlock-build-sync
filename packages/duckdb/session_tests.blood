@@ -1,0 +1,92 @@
+namespace deadlock.duckdb
+
+priv fn failure_text(session: Session, sql: str) -> str needs { Native } {
+    try {
+        session.run(sql)?
+        ""
+    } catch { problem => problem.message }
+}
+
+test "a session binds named values and reads typed rows" {
+    provide { Native } {
+        let session = Session.open(":memory:", Options { threads: 2, memory_limit_mb: 256 })?
+        defer Session.close(move session)
+        session.run("CREATE TABLE a (i UBIGINT); INSERT INTO a VALUES (1), (2);")?
+        let parameters: std.BTreeMap<str, Value> = std.BTreeMap.new()
+        parameters.insert("text", .Text("é'; DROP TABLE a"))
+        parameters.insert("large", .Unsigned(std.u64.MAX))
+        parameters.insert("small", .Signed(-5))
+        parameters.insert("flag", .Boolean(true))
+        parameters.insert("time", .Timestamp(1797986083))
+        session.query("SELECT $$large::UBIGINT, $$small::BIGINT, $$flag, $$text, epoch($$time::TIMESTAMP)::DOUBLE, [3::UBIGINT, 4], NULL::INTEGER, 5::HUGEINT, [NULL::UBIGINT] FROM a ORDER BY i", parameters)?
+        assert session.next()?
+        assert session.unsigned(0)? == std.u64.MAX
+        assert (try session.signed(0)).is_err()
+        assert session.signed(1)? == -5
+        assert (try session.unsigned(1)).is_err()
+        assert session.unsigned(2)? == 1
+        assert session.text(3)?.to_str()? == "é'; DROP TABLE a"
+        assert session.float(4)? == 1797986083.0
+        assert session.unsigned_list(5)? == [3, 4]
+        assert (try session.signed(6)).is_err()
+        assert session.unsigned(7)? == 5
+        assert (try session.unsigned_list(8)).is_err()
+        assert (try session.unsigned(9)).is_err()
+        assert session.next()?
+        assert !session.next()?
+        assert !session.next()?
+        assert (try session.query("SELECT 1", parameters)).is_err()
+    }
+}
+
+test "a session gives the DuckDB message" {
+    provide { Native } {
+        let session = Session.open(":memory:", Options { threads: 1, memory_limit_mb: 64 })?
+        defer Session.close(move session)
+        assert failure_text(session, "SELECT * FROM absent").starts_with("Catalog Error: Table with name absent does not exist")
+        assert failure_text(session, "CREATE TABLE a AS SELECT random() AS v FROM range(100000000); SELECT list(v) FROM a").starts_with("Out of Memory Error")
+        let refused = try {
+            Session.close(Session.open("/absent/a.duckdb", Options { threads: 1, memory_limit_mb: 64 })?)
+            ""
+        } catch { problem => problem.message }
+        assert refused.starts_with("IO Error: Cannot open file")
+    }
+}
+
+test "json, parquet, and inserts operate" {
+    provide { Native } {
+        let session = Session.open(":memory:", Options { threads: 1, memory_limit_mb: 256 })?
+        defer Session.close(move session)
+        session.run("CREATE TABLE a (i UBIGINT, s VARCHAR)")?
+        session.insert("INSERT INTO a VALUES (?, ?)", [[.Unsigned(1), .Text("x")], [.Unsigned(2), .Text("")]])?
+        assert (try session.insert("INSERT INTO a VALUES (?, ?)", [[.Unsigned(1)]])).is_err()
+        let parameters: std.BTreeMap<str, Value> = std.BTreeMap.new()
+        session.query("SELECT to_json(r) FROM (SELECT i, s, 0.5::DOUBLE AS f FROM a) AS r", parameters)?
+        assert session.next()?
+        assert session.text(0)?.to_str()? == r#"{"i":1,"s":"x","f":0.5}"#
+        session.query("SELECT count(*) FROM duckdb_extensions() WHERE loaded AND extension_name IN ('json', 'parquet', 'core_functions')", parameters)?
+        assert session.next()?
+        assert session.unsigned(0)? == 3
+    }
+}
+
+priv fn count_on_clone(session: Session, limit: u64) -> u64 needs { Native } fails { Error } {
+    let clone = Session.try_clone(session)?
+    defer Session.close(move clone)
+    let parameters: std.BTreeMap<str, Value> = std.BTreeMap.new()
+    parameters.insert("limit", .Unsigned(limit))
+    clone.query("SELECT count(*) FROM range($$limit::BIGINT)", parameters)?
+    clone.next()?
+    clone.unsigned(0)?
+}
+
+test "sixteen sessions operate at the same time" {
+    provide { Native, std.tasks.PoolTasks } {
+        let session = Session.open(":memory:", Options { threads: 4, memory_limit_mb: 512 })?
+        defer Session.close(move session)
+        let limits: Vec<u64> = []
+        for index in 0..16 { limits.push(1_000_000 + index) }
+        let counts = std.tasks.par_map_dynamic(limits, 1) { limit => try count_on_clone(session, limit) }
+        for index in 0..16 { assert counts[index] == .Ok(limits[index]) }
+    }
+}

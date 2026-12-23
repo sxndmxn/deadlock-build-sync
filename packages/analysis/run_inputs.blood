@@ -1,0 +1,155 @@
+namespace deadlock.analysis
+
+/// Landmark states, shop items, and purchase medians for build assembly.
+pub struct AssemblyInputs {
+    pub states: StateTable
+    pub catalog: ItemCatalog
+    pub medians: std.BTreeMap<(u64, u64), PurchaseMedian>
+    pub development_medians: std.BTreeMap<(u64, u64), PurchaseMedian>
+}
+
+/// Opens the run database for reads.
+pub fn open_run_database(paths: RunPaths, resources: ExtractionResources) -> AnalysisDatabase
+    needs { deadlock.duckdb.Native, std.sys.Fs } fails { deadlock.data.Error } {
+    AnalysisDatabase.open_read_only(paths.database(), paths.raw_file("duckdb-read-tmp"), resources)?
+}
+
+/// Returns the rank parameters of the run cohort.
+pub fn rank_parameters(ranks: deadlock.data.RankRange) -> std.BTreeMap<str, deadlock.duckdb.Value> {
+    bind_parameters([("minimum_badge", .Unsigned(ranks.minimum.badge())), ("maximum_badge", .Unsigned(ranks.maximum.badge()))])
+}
+
+/// Loads the assembly inputs from the open run database.
+///
+/// Fails when a landmark has no rows, or when a source file or a query is invalid.
+pub fn load_assembly_inputs(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, paths: RunPaths) -> AssemblyInputs
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    std.sys.Stdio.eprintln("Loading landmark states")
+    let snapshot = parameters.clone()
+    let landmark_text = std.text.join([std.text.show(landmark) for landmark in EVALUATION_LANDMARKS], ",")
+    snapshot.insert("landmark_seconds", .Text("[$landmark_text]"))
+    let states = load_landmark_states(database, snapshot)?
+    for landmark in EVALUATION_LANDMARKS {
+        let present = false
+        for state in states.rows {
+            if state.landmark_s == landmark {
+                present = true
+                break
+            }
+        }
+        if !present {
+            fail deadlock.data.Error.new("The extracted landmark states have no rows at $landmark s. The run has too few matches, or select_landmark_states.sql dropped a landmark")
+        }
+    }
+    let assets: Vec<ItemAsset> = []
+    for row in database.query_rows(SELECT_ITEM_ASSETS, bind_parameters([]))? { assets.push(ItemAsset.from_json(row)?) }
+    let shop = deadlock.data.read_json(paths.raw_file(SHOP_ITEMS_FILE))?
+    let active = ItemSet {}
+    for item in deadlock.data.array(shop)? {
+        if is_active_row(item) { active.insert(deadlock.data.integer(item, "id")?) }
+    }
+    for index in 0..assets.len() { assets[index].is_active = active.contains(assets[index].item_id) }
+    let catalog = ItemCatalog.new(move assets)?
+    let inputs = ApiInputs.read(paths.raw_file(DEVELOPMENT_INPUTS_FILE))?
+    let all_assets = deadlock.data.read_json(paths.raw_file(ITEM_ASSETS_FILE))?
+    inputs.validate_orders(deadlock.data.array(all_assets)?)
+    let imbues = read_imbues(database, parameters, true)?
+    let heroes = deadlock.data.read_json(paths.raw_file(HEROES_FILE))?
+    catalog.progression = read_progressions(heroes, inputs, imbues)?
+    let medians = load_purchase_medians(database, parameters, false)?
+    let development_medians = load_purchase_medians(database, parameters, true)?
+    AssemblyInputs { states: move states, catalog: move catalog, medians: move medians, development_medians: move development_medians }
+}
+
+pub fn load_purchase_medians(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, development_only: bool)
+    -> std.BTreeMap<(u64, u64), PurchaseMedian>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let selected = parameters.clone()
+    selected.insert("development_only", .Unsigned(if development_only { 1 } else { 0 }))
+    let medians: std.BTreeMap<(u64, u64), PurchaseMedian> = std.BTreeMap.new()
+    for row in database.query_rows(SELECT_ITEM_PURCHASE_MEDIANS, selected)? {
+        let key = (deadlock.data.integer(row, "hero_id")?, deadlock.data.integer(row, "item_id")?)
+        medians.insert(key, PurchaseMedian {
+            buy_time_s: deadlock.data.number(row, "median_buy_time_s")?,
+            net_worth: deadlock.data.integer(row, "median_net_worth")?,
+            soul_window: [deadlock.data.integer(row, "lower_quartile_net_worth")?, deadlock.data.integer(row, "upper_quartile_net_worth")?],
+        })
+    }
+    medians
+}
+
+/// Loads the states in database order. States of one team share the inventory of the opposing team.
+pub fn load_landmark_states(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>) -> StateTable
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let table = StateTable {}
+    let positions: Map<Vec<u64>, u64> = Map.new()
+    database.start_query(SELECT_LANDMARK_STATES, parameters)?
+    while database.next()? {
+        let (state, enemy_items) = try { read_landmark_state(database.session)? } catch { problem => fail database_error(problem.message) }
+        if positions.lookup(enemy_items) is .Some(position) {
+            state.enemy_inventory = position
+        } else {
+            state.enemy_inventory = table.inventories.len()
+            positions.insert(enemy_items.clone(), state.enemy_inventory)
+            table.inventories.push(move enemy_items)
+        }
+        table.rows.push(move state)
+    }
+    table
+}
+
+priv fn read_landmark_state(session: deadlock.duckdb.Session) -> (LandmarkState, Vec<u64>)
+    needs { deadlock.duckdb.Native } fails { deadlock.duckdb.Error } {
+    let fold = session.text(4)?
+    let state = LandmarkState {
+        match_id: session.unsigned(0)?,
+        player_slot: session.unsigned(1)?,
+        team_id: session.signed(2)?,
+        hero_id: session.unsigned(3)?,
+        fold: fold.to_str() catch { std.Malformed { .. } => fail deadlock.duckdb.Error { message: "Column 4 has invalid text" } },
+        landmark_s: session.unsigned(5)?,
+        won: session.unsigned(6)? != 0,
+        average_badge: session.unsigned(7)?,
+        net_worth: session.unsigned(8)?,
+        team_lead: session.float(9)?,
+        item_ids: session.unsigned_list(10)?,
+        enemy_spirit_share: session.float(11)?,
+        owned_cost: session.unsigned(12)?,
+        enemy_inventory: 0,
+    }
+    (move state, session.unsigned_list(13)?)
+}
+
+/// Loads the heroes of each team in the extracted matches of a run, by match and team.
+///
+/// The query reads all players of each match, also calibration players and players outside
+/// the rank range, because the enemy team includes them.
+///
+/// Fails when the manifest, the analysis database, or the query fails.
+pub fn load_team_heroes(paths: RunPaths, resources: ExtractionResources) -> std.BTreeMap<(u64, i64), Vec<u64>>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock } fails { deadlock.data.Error } {
+    RunManifest.read(paths)?.cohort.ranks()?
+    let database = open_run_database(paths, resources)?
+    defer AnalysisDatabase.close(move database)
+    let teams: std.BTreeMap<(u64, i64), Vec<u64>> = std.BTreeMap.new()
+    for row in database.query_rows(SELECT_TEAM_HEROES, bind_parameters([]))? {
+        let heroes: Vec<u64> = []
+        for hero in deadlock.data.array(deadlock.data.field(row, "hero_ids")?)? {
+            let .Some(id) = hero.as_u64() else { fail deadlock.data.Error.new("Invalid hero identifier") }
+            heroes.push(id)
+        }
+        teams.insert((deadlock.data.integer(row, "match_id")?, deadlock.data.signed_integer(row, "team_id")?), move heroes)
+    }
+    teams
+}
+
+/// Loads the assembly inputs of a run with the rank range of its manifest.
+///
+/// Fails when the manifest, the analysis database, or a query fails.
+pub fn load_run_inputs(paths: RunPaths, resources: ExtractionResources) -> AssemblyInputs
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let ranks = RunManifest.read(paths)?.cohort.ranks()?
+    let database = open_run_database(paths, resources)?
+    defer AnalysisDatabase.close(move database)
+    load_assembly_inputs(database, rank_parameters(ranks), paths)?
+}

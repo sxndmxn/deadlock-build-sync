@@ -1,0 +1,10 @@
+namespace deadlock.math
+
+/// The C mathematics library. The models use it because `std.f64` can round the last bit
+/// in another direction, and a different bit changes the fingerprints of the artifacts.
+pub shareable extern service Libm {
+    fn exp(value: f64) -> f64 = "exp";
+    fn ln(value: f64) -> f64 = "log";
+    fn ln_1p(value: f64) -> f64 = "log1p";
+    fn tanh(value: f64) -> f64 = "tanh";
+}

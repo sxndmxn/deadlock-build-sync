@@ -1,0 +1,33 @@
+namespace deadlock.data
+
+/// A failed operation. The message is complete text for the user.
+@derive(Eq)
+pub struct Error {
+    pub message: str
+}
+
+pub fn Error.new(message: str) -> Error { Error { message: message.clone() } }
+
+/// Puts the context before the message.
+pub fn Error.context(error: Error, context: str) -> Error {
+    Error { message: "$context: ${error.message}" }
+}
+
+/// Describes a failed file operation.
+pub fn io_error(error: std.sys.IoError) -> Error {
+    let reason: str = match error.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .Other { code } => "Operation failed (os error $code)",
+        .NotEmpty => "Directory not empty (os error 39)",
+        .TimedOut => "Operation timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "Unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error 11)",
+    }
+    if error.path.is_empty() { Error { message: reason } } else { Error { message: "${error.path}: $reason" } }
+}

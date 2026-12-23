@@ -1,0 +1,138 @@
+namespace deadlock.steam
+
+const STEAM_ROOTS: [str; 5] = [
+    ".local/share/Steam",
+    ".steam/steam",
+    ".steam/root",
+    ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+    "snap/steam/common/.local/share/Steam",
+]
+
+/// Returns the Steam directories below the home directory.
+///
+/// Fails when an existing Steam directory cannot be resolved.
+pub fn steam_roots(home: str) -> Vec<str> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let roots: Vec<str> = []
+    for relative in STEAM_ROOTS {
+        let candidate = std.path.join(home, relative)
+        if !path_exists(candidate)? { continue }
+        let canonical = try { canonicalize(candidate)? } catch { problem => fail system_error(problem) }
+        if is_directory(canonical) && !roots.contains(canonical) { roots.push(move canonical) }
+    }
+    roots
+}
+
+/// Finds the cache of one account.
+///
+/// Fails when no cache matches, multiple caches match, or the account does not match.
+pub fn discover_cache(search: CacheSearch, home: str) -> CacheLocation needs { std.sys.Fs } fails { deadlock.data.Error } {
+    discover_location(search, home, false)?
+}
+
+/// Finds a restore destination when the cache or its previous contents are missing.
+///
+/// Fails for an ambiguous destination or an invalid account.
+pub fn discover_restore_location(search: CacheSearch, home: str) -> CacheLocation needs { std.sys.Fs } fails { deadlock.data.Error } {
+    discover_location(search, home, true)?
+}
+
+priv fn discover_location(search: CacheSearch, home: str, allow_missing: bool) -> CacheLocation needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if search.account_id is .Some(0) { fail deadlock.data.Error.new("Steam account ID must be positive") }
+    if search.cache_path is .Some(path) {
+        return resolve_explicit_location(path, search.account_id, allow_missing)?
+    }
+    let candidates: Vec<CacheLocation> = []
+    for root in steam_roots(home)? {
+        for account in find_account_directories(std.path.join(root, "userdata"), search.account_id)? {
+            let app_directory = std.path.join(account.path, APPLICATION_ID)
+            let cache_path = std.path.join(app_directory, CACHE_RELATIVE_PATH)
+            let is_candidate = is_file(cache_path)
+                || allow_missing && is_directory(std.path.parent(cache_path) ?? "")
+            if !is_candidate { continue }
+            let resolved = resolve_cache_path(cache_path)?
+            if candidates.any({ location => location.cache_path == resolved }) { continue }
+            let directory = try { canonicalize(app_directory)? } catch { problem => fail system_error(problem) }
+            candidates.push(CacheLocation {
+                account_id: account.account_id, cache_path: move resolved, app_directory: move directory,
+            })
+        }
+    }
+    select_location(candidates)?
+}
+
+priv struct AccountDirectory {
+    account_id: u32
+    path: str
+}
+
+/// Parses a decimal account ID. A plus sign and zeros can precede the digits.
+priv fn parse_account(name: str) -> Option<u32> {
+    let bytes: [u8] = name
+    let start: u64 = if name.starts_with("+") { 1 } else { 0 }
+    if start == bytes.len() { return .None }
+    let value: u64 = 0
+    for index in start..bytes.len() {
+        let byte = bytes[index]
+        if byte < '0' || byte > '9' { return .None }
+        value = value * 10 + (byte - '0').to_u64()
+        if value > 0xffff_ffff { return .None }
+    }
+    .Some(value.to_u32())
+}
+
+priv fn find_account_directories(userdata: str, selected: Option<u32>) -> Vec<AccountDirectory> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if selected is .Some(account_id) {
+        return [AccountDirectory { account_id, path: std.path.join(userdata, "$account_id") }]
+    }
+    if !path_exists(userdata)? { return [] }
+    let accounts: Vec<AccountDirectory> = []
+    let entries = try { std.sys.Fs.list(userdata)? } catch { problem => fail system_error(problem) }
+    for entry in entries {
+        let .Some(account_id) = parse_account(entry.name) else { continue }
+        let path = std.path.join(userdata, entry.name)
+        if account_id != 0 && is_directory(path) { accounts.push(AccountDirectory { account_id, path: move path }) }
+    }
+    accounts.sort_by { first, second =>
+        if first.account_id == second.account_id { first.path.cmp(second.path) } else { first.account_id.cmp(second.account_id) }
+    }
+    accounts
+}
+
+priv fn resolve_explicit_location(path: str, selected: Option<u32>, allow_missing: bool) -> CacheLocation needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let cache_path = try { resolve_cache_path(path)? } catch {
+        problem => fail deadlock.data.Error.new("Cannot resolve cache $path: ${problem.message}")
+    }
+    if !is_file(cache_path) && (!allow_missing || path_exists(cache_path)?) {
+        fail deadlock.data.Error.new("Steam cache path must be a regular file")
+    }
+    let app_directory = cache_path.clone()
+    for _ in 0..3 {
+        app_directory = try { std.path.parent(app_directory)? } catch {
+            _ => fail deadlock.data.Error.new("Steam cache path has no application directory")
+        }
+    }
+    let inferred = parse_account_directory(app_directory)
+    let account_id = selected ?? (inferred ?? 0)
+    if account_id == 0 { fail deadlock.data.Error.new("A nonstandard cache path requires --account-id") }
+    if (inferred ?? account_id) != account_id {
+        fail deadlock.data.Error.new("Steam cache account does not match --account-id")
+    }
+    CacheLocation { account_id, cache_path: move cache_path, app_directory: move app_directory }
+}
+
+priv fn parse_account_directory(app_directory: str) -> Option<u32> {
+    if (std.path.file_name(app_directory) ?? "") != APPLICATION_ID { return .None }
+    let account = std.path.parent(app_directory) ?? ""
+    parse_account(std.path.file_name(account) ?? "")
+}
+
+priv fn select_location(candidates: Vec<CacheLocation>) -> CacheLocation fails { deadlock.data.Error } {
+    if candidates.len() > 1 {
+        let descriptions = ["${location.account_id} at ${location.cache_path}" for location in candidates]
+        fail deadlock.data.Error.new("Multiple Steam caches match: ${std.text.join(descriptions, ", ")}. Set --account-id or --cache-path")
+    }
+    let .Some(location) = candidates.get_cloned(0) else {
+        fail deadlock.data.Error.new("No Deadlock Steam cache matches the request")
+    }
+    location
+}

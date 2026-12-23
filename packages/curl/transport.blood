@@ -1,0 +1,61 @@
+namespace deadlock.curl
+
+const FAILURE_NONE: i32 = 0
+const FAILURE_TIMEOUT: i32 = 1
+const FAILURE_CONNECTION: i32 = 2
+const FAILURE_SIZE: i32 = 3
+const ERROR_TEXT: i32 = 0
+const RETRY_AFTER_TEXT: i32 = 1
+
+/// The C functions of `native/http_get.c`.
+pub shareable extern service Native {
+    fn get(url: [u8], headers: [u8], timeout_ms: u64, limit: u64) -> u64 = "deadlock_http_get";
+    fn failure(response: u64) -> i32 = "deadlock_http_failure";
+    fn status(response: u64) -> i32 = "deadlock_http_status";
+    fn body_length(response: u64) -> u64 = "deadlock_http_body_length";
+    fn body_copy(response: u64, mut output: [u8]) = "deadlock_http_body_copy";
+    fn text_length(response: u64, kind: i32) -> u64 = "deadlock_http_text_length";
+    fn text_copy(response: u64, kind: i32, mut output: [u8]) = "deadlock_http_text_copy";
+    fn free(response: u64) = "deadlock_http_free";
+}
+
+/// Sends the requests with libcurl. Each thread keeps its own connections.
+pub layer CurlTransport: deadlock.input.HttpTransport needs { Native } {
+    fn get(request: deadlock.input.HttpRequest) -> deadlock.input.HttpResponse fails { deadlock.input.TransportError } {
+        send_request(request)?
+    }
+}
+
+priv fn send_request(request: deadlock.input.HttpRequest) -> deadlock.input.HttpResponse needs { Native } fails { deadlock.input.TransportError } {
+    let headers = ""
+    for (name, value) in request.headers { headers.push("$name: $value\n") }
+    let timeout_ms = std.num.max(request.total_timeout.ns / 1_000_000, 1).to_u64()
+    let response = Native.get(request.url, headers, timeout_ms, request.maximum_body_bytes)
+    defer Native.free(response)
+    let failure = Native.failure(response)
+    let status = std.num.max(Native.status(response), 0).to_u16()
+    // The client does not read the body of an unsuccessful status, so a body fault has no effect.
+    let is_unsuccessful = status != 0 && (status < 200 || status > 299)
+    if failure != FAILURE_NONE && !is_unsuccessful {
+        fail deadlock.input.TransportError {
+            failure: match failure {
+                FAILURE_TIMEOUT => .TimeLimit,
+                FAILURE_CONNECTION => .Connection,
+                FAILURE_SIZE => .Size,
+                _ => .Other,
+            },
+            message: read_text(response, ERROR_TEXT) ?? "The request failed",
+        }
+    }
+    let body = std.Vec.filled<u8>(Native.body_length(response), 0)
+    Native.body_copy(response, mut body)
+    deadlock.input.HttpResponse { status, retry_after: read_text(response, RETRY_AFTER_TEXT), body: move body }
+}
+
+priv fn read_text(response: u64, kind: i32) -> Option<str> needs { Native } {
+    let length = Native.text_length(response, kind)
+    if length == 0 { return .None }
+    let bytes = std.Vec.filled<u8>(length - 1, 0)
+    Native.text_copy(response, kind, mut bytes)
+    (try std.text.from_utf8(bytes)).ok()
+}

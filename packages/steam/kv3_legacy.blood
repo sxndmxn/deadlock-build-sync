@@ -1,0 +1,154 @@
+namespace deadlock.steam
+
+pub const RAW_ENCODING: [u8; 16] = [
+    0, 5, 134, 27, 216, 247, 193, 64, 173, 130, 117, 164, 130, 103, 231, 20,
+]
+const BLOCK_ENCODING: [u8; 16] = [
+    70, 26, 121, 149, 188, 149, 108, 79, 167, 11, 5, 188, 161, 183, 223, 210,
+]
+const LZ4_ENCODING: [u8; 16] = [
+    138, 52, 71, 104, 161, 99, 92, 79, 161, 151, 83, 128, 111, 217, 177, 25,
+]
+
+priv struct LegacyDecoder {
+    data: Vec<u8>
+    input: BinaryCursor
+    strings: Vec<str>
+    remaining_values: u64 = MAX_VALUE_COUNT
+    value_bytes: u64 = 0
+}
+
+pub fn read_legacy(mut input: BinaryCursor, bytes: [u8]) -> Kv3Document fails { deadlock.data.Error } {
+    let encoding = input.read_format(bytes)?
+    let format = input.read_format(bytes)?
+    let data: Vec<u8> = if encoding == RAW_ENCODING {
+        input.read(bytes, input.remaining())?.to_vec()
+    } else if encoding == BLOCK_ENCODING {
+        read_compressed_blocks(mut input, bytes)?
+    } else if encoding == LZ4_ENCODING {
+        let expected = input.read_length(bytes)?
+        decompress(input.read(bytes, input.remaining())?, expected, 1)?
+    } else {
+        fail deadlock.data.Error.new("Legacy KV3 encoding is unsupported")
+    }
+    let payload = BinaryCursor.new(data)
+    let string_count = payload.read_count(data)?
+    let strings = read_strings(mut payload, data, string_count)?
+    let decoder = LegacyDecoder { data: move data, input: payload, strings: move strings }
+    let root = read_legacy_value(mut decoder, 0)?
+    let _ = root.object()?
+    if decoder.input.read_u32(decoder.data)? != 0xffff_ffff {
+        fail deadlock.data.Error.new("Legacy KV3 trailer is invalid")
+    }
+    let trailing_zero_bytes = decoder.input.trailing_padding(decoder.data)? + input.trailing_padding(bytes)?
+    if trailing_zero_bytes > 15 { fail deadlock.data.Error.new("KV3 trailing padding exceeds 15 bytes") }
+    Kv3Document { version: 0, format, root: move root, trailing_zero_bytes }
+}
+
+priv fn read_compressed_blocks(mut input: BinaryCursor, bytes: [u8]) -> Vec<u8> fails { deadlock.data.Error } {
+    let header = input.read_u32(bytes)?
+    let expected = (header & 0x00ff_ffff).to_u64()
+    let _ = checked_total([expected])?
+    if header & 0x8000_0000 != 0 { return input.read(bytes, expected)?.to_vec() }
+    let output = std.bytes.Bytes.new()
+    while output.len() < expected {
+        let rest = input.read_u16(bytes)?
+        for _ in 0..16 {
+            if output.len() == expected { break }
+            let is_literal = rest & 1 == 0
+            rest >>= 1
+            if is_literal {
+                output.push_byte(input.read_byte(bytes)?)
+                continue
+            }
+            let token = input.read_u16(bytes)?.to_u64()
+            let distance = (token >> 4) + 1
+            let count = (token & 15) + 3
+            if distance > output.len() || count > expected - output.len() {
+                fail deadlock.data.Error.new("Legacy KV3 block reference exceeds its buffer")
+            }
+            copy_lz4_match(mut output, [], distance, count)?
+        }
+    }
+    std.bytes.Bytes.into_vec(move output)
+}
+
+priv fn read_legacy_value(mut decoder: LegacyDecoder, depth: u64) -> Kv3Value fails { deadlock.data.Error } {
+    let (tag, flag) = read_type(mut decoder.input, decoder.data, 0)?
+    read_legacy_typed_value(mut decoder, tag, flag, depth)?
+}
+
+priv fn read_legacy_typed_value(mut decoder: LegacyDecoder, tag: u8, flag: Kv3Flag, depth: u64) -> Kv3Value fails { deadlock.data.Error } {
+    check_depth(depth)?
+    take_value(mut decoder.remaining_values)?
+    let element_type: Option<(u8, Kv3Flag)> = .None
+    let kind: Kv3Kind = match tag {
+        1 => .Null,
+        2 => read_boolean(decoder.input.read_byte(decoder.data)?)?,
+        3 => .Signed(decoder.input.read_u64(decoder.data)?.to_i64()),
+        4 => .Unsigned(decoder.input.read_u64(decoder.data)?),
+        5 => .Float64(decoder.input.read_u64(decoder.data)?),
+        6 => .String(read_legacy_string(mut decoder)?),
+        7 => {
+            let length = decoder.input.read_length(decoder.data)?
+            decoder.value_bytes = checked_total([decoder.value_bytes, length])?
+            .Blob(decoder.input.read(decoder.data, length)?.to_vec())
+        }
+        8 | 10 => {
+            let count = read_legacy_child_count(mut decoder)?
+            if tag == 10 { element_type = .Some(read_type(mut decoder.input, decoder.data, 0)?) }
+            let values: Vec<Kv3Value> = []
+            for _ in 0..count {
+                let value = match element_type {
+                    .Some(element) => read_legacy_typed_value(mut decoder, element.0, element.1, depth + 1)?,
+                    .None => read_legacy_value(mut decoder, depth + 1)?,
+                }
+                values.push(move value)
+            }
+            .Array(move values)
+        }
+        9 => read_legacy_object(mut decoder, depth)?,
+        11 => .Signed(decoder.input.read_i32(decoder.data)?.to_i64()),
+        12 => .Unsigned(decoder.input.read_u32(decoder.data)?.to_u64()),
+        _ => read_constant(tag) ?? fail deadlock.data.Error.new("Unsupported legacy KV3 type $tag"),
+    }
+    Kv3Value { flag, kind: move kind, tag, element_type }
+}
+
+/// Reads one string of the table. The identifier -1 is the empty string.
+priv fn find_string(strings: Vec<str>, identifier: i32, mut value_bytes: u64) -> str fails { deadlock.data.Error } {
+    if identifier == -1 { return "" }
+    require_range(identifier >= 0)?
+    let .Some(value) = strings.get_view(identifier.to_u64()) else {
+        fail deadlock.data.Error.new("KV3 string index exceeds the string table")
+    }
+    value_bytes = checked_total([value_bytes, value.len()])?
+    value.clone()
+}
+
+priv fn read_legacy_string(mut decoder: LegacyDecoder) -> str fails { deadlock.data.Error } {
+    let identifier = decoder.input.read_i32(decoder.data)?
+    find_string(decoder.strings, identifier, mut decoder.value_bytes)?
+}
+
+priv fn read_legacy_child_count(mut decoder: LegacyDecoder) -> u64 fails { deadlock.data.Error } {
+    let count = decoder.input.read_count(decoder.data)?
+    check_children(count, decoder.remaining_values)?
+    count
+}
+
+priv fn read_legacy_object(mut decoder: LegacyDecoder, depth: u64) -> Kv3Kind fails { deadlock.data.Error } {
+    let count = read_legacy_child_count(mut decoder)?
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let members: Vec<(str, Kv3Value)> = []
+    for index in 0..count {
+        let name = read_legacy_string(mut decoder)?
+        if name.is_empty() { name = "$index" }
+        if !names.insert(name.clone()) {
+            fail deadlock.data.Error.new("Legacy KV3 object contains a duplicate field name")
+        }
+        let value = read_legacy_value(mut decoder, depth + 1)?
+        members.push((move name, move value))
+    }
+    .Object(move members)
+}

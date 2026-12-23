@@ -1,0 +1,476 @@
+namespace deadlock.data
+
+/// One JSON value. An object keeps its members in byte order of their keys, without duplicates.
+/// Unsigned integers, negative integers, and floating point numbers are different values.
+@derive(Eq)
+pub enum Json {
+    Null
+    Bool { value: bool }
+    Unsigned { value: u64 }
+    Signed { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    List { items: Vec<Json> }
+    Object { members: Vec<Member> }
+}
+
+@derive(Eq)
+pub struct Member {
+    pub key: str
+    pub value: Json
+}
+
+const MAXIMUM_JSON_DEPTH: u64 = 128
+
+pub fn Json.text(value: str) -> Json { .Text(value.clone()) }
+
+pub fn Json.integer(value: i64) -> Json {
+    if value < 0 { .Signed(value) } else { .Unsigned(value.to_u64()) }
+}
+
+/// A floating point number that is not finite becomes null.
+pub fn Json.float(value: f64) -> Json { if value.is_finite() { .Float(value) } else { .Null } }
+
+pub fn Json.texts(values: Vec<str>) -> Json { .List([Json.Text(value.clone()) for value in values]) }
+
+pub fn Json.unsigned_list(values: Vec<u64>) -> Json { .List([Json.Unsigned(value) for value in values]) }
+
+/// Builds an object. A later entry replaces an earlier entry with the same key.
+pub fn Json.object(move entries: Vec<(str, Json)>) -> Json {
+    let members: Vec<Member> = []
+    for entry in move entries {
+        let (key, value) = move entry
+        set_member(mut members, move key, move value)
+    }
+    .Object(move members)
+}
+
+priv fn find_member(members: Vec<Member>, key: str) -> (u64, bool) {
+    let low: u64 = 0
+    let high = members.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        match members[middle].key.cmp(key) {
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+            .Equal => { return (middle, true) }
+        }
+    }
+    (low, false)
+}
+
+priv fn set_member(mut members: Vec<Member>, move key: str, move value: Json) {
+    let (index, found) = find_member(members, key)
+    if found {
+        members[index].value = move value
+    } else {
+        members.insert(index, Member { key: move key, value: move value }) ?? ()
+    }
+}
+
+/// Sets one object member. A value of another type becomes an object first.
+pub fn Json.set(mut value: Json, key: str, move member: Json) {
+    let current = std.mem.replace(mut value, Json.Null)
+    let members: Vec<Member> = match move current {
+        .Object(members) => move members,
+        _ => [],
+    }
+    set_member(mut members, key.clone(), move member)
+    value = .Object(move members)
+}
+
+/// Removes one object member.
+pub fn Json.remove(mut value: Json, key: str) {
+    if !(value is .Object(_)) { return }
+    let current = std.mem.replace(mut value, Json.Null)
+    let members: Vec<Member> = match move current {
+        .Object(members) => move members,
+        _ => [],
+    }
+    members.retain { member => member.key != key }
+    value = .Object(move members)
+}
+
+pub fn Json.get(value: Json, key: str) -> Option<view Json> {
+    match value {
+        .Object(members) => {
+            let (index, found) = find_member(members, key)
+            if found { .Some(members[index].value) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+pub fn Json.is_null(value: Json) -> bool { value is .Null }
+pub fn Json.is_object(value: Json) -> bool { value is .Object(_) }
+
+pub fn Json.as_text(value: Json) -> Option<view str> {
+    match value {
+        .Text(text) => .Some(text),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_u64(value: Json) -> Option<u64> {
+    if value is .Unsigned(number) { .Some(number) } else { .None }
+}
+
+pub fn Json.as_i64(value: Json) -> Option<i64> {
+    match value {
+        .Unsigned(number) if number <= 9223372036854775807 => .Some(number.to_i64()),
+        .Signed(number) => .Some(number),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_f64(value: Json) -> Option<f64> {
+    match value {
+        .Unsigned(number) => .Some(number.to_f64()),
+        .Signed(number) => .Some(number.to_f64()),
+        .Float(number) => .Some(number),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_bool(value: Json) -> Option<bool> {
+    if value is .Bool(flag) { .Some(flag) } else { .None }
+}
+
+/// Reads the array items.
+pub fn array(value: Json) -> [Json] fails { Error } {
+    match value {
+        .List(items) => items.view_of(),
+        _ => fail Error.new("Expected a JSON array"),
+    }
+}
+
+/// Reads the object members in byte order of their keys.
+pub fn object(value: Json) -> [Member] fails { Error } {
+    match value {
+        .Object(members) => members.view_of(),
+        _ => fail Error.new("Expected a JSON object"),
+    }
+}
+
+pub fn field(value: Json, name: str) -> view Json fails { Error } {
+    if !value.is_object() { fail Error.new("Expected a JSON object") }
+    let .Some(found) = value.get(name) else { fail Error.new("Missing field: $name") }
+    found
+}
+
+pub fn text(value: Json, name: str) -> view str fails { Error } {
+    let .Some(found) = field(value, name)?.as_text() else { fail Error.new("Invalid text field: $name") }
+    found
+}
+
+pub fn integer(value: Json, name: str) -> u64 fails { Error } {
+    let .Some(found) = field(value, name)?.as_u64() else { fail Error.new("Invalid integer field: $name") }
+    found
+}
+
+pub fn signed_integer(value: Json, name: str) -> i64 fails { Error } {
+    let .Some(found) = field(value, name)?.as_i64() else { fail Error.new("Invalid integer field: $name") }
+    found
+}
+
+pub fn number(value: Json, name: str) -> f64 fails { Error } {
+    let .Some(found) = field(value, name)?.as_f64() else { fail Error.new("Invalid number field: $name") }
+    found
+}
+
+pub fn boolean(value: Json, name: str) -> bool fails { Error } {
+    let .Some(found) = field(value, name)?.as_bool() else { fail Error.new("Invalid boolean field: $name") }
+    found
+}
+
+/// Refuses an object with a member that the contract does not name.
+pub fn reject_unknown_fields(value: Json, names: Vec<str>) fails { Error } {
+    for member in object(value)? {
+        if !names.contains(member.key) { fail Error.new("unknown field `${member.key}`") }
+    }
+}
+
+/// Parses one complete JSON document.
+pub fn parse_json(bytes: [u8]) -> Json fails { Error } {
+    try { read_document(bytes)? } catch { problem => fail Error.new("Invalid JSON: ${problem.format_in(bytes)}") }
+}
+
+priv fn read_document(bytes: [u8]) -> Json fails { std.json.Bad } {
+    let pull = std.json.Pull.new(bytes)
+    let value = read_value(mut pull, 0)?
+    if !pull.at_end() {
+        fail std.json.Bad { at: pull.offset(), expected: "the end of the document", found: .Other }
+    }
+    value
+}
+
+priv fn read_value(mut pull: std.json.Pull, depth: u64) -> Json fails { std.json.Bad } {
+    if depth >= MAXIMUM_JSON_DEPTH {
+        fail std.json.Bad { at: pull.offset(), expected: "a smaller nesting depth", found: .Other }
+    }
+    match pull.peek_kind()? {
+        .Null => {
+            pull.read_null()?
+            .Null
+        }
+        .Bool => .Bool(pull.read_bool()?),
+        .Number => {
+            let at = pull.offset()
+            let raw = pull.read_raw()?.to_vec()
+            read_number(raw, at)?
+        }
+        .Str => .Text(pull.read_str()?),
+        .Array => {
+            let items: Vec<Json> = []
+            pull.enter_array()?
+            while pull.next_elem_kind()? is .Some(_) { items.push(read_value(mut pull, depth + 1)?) }
+            .List(move items)
+        }
+        .Object => {
+            let members: Vec<Member> = []
+            let scratch = std.bytes.Bytes.new()
+            pull.enter_object()?
+            while true {
+                let key: str = match pull.next_field_key_bytes(mut scratch)? {
+                    .Some(raw) => std.text.from_utf8_lossy(raw),
+                    .None => break,
+                }
+                let member = read_value(mut pull, depth + 1)?
+                let sorted = members.len() == 0 || members[members.len() - 1].key.cmp(key) is .Less
+                if sorted {
+                    members.push(Member { key: move key, value: move member })
+                } else {
+                    set_member(mut members, move key, move member)
+                }
+            }
+            .Object(move members)
+        }
+    }
+}
+
+priv fn read_number(raw: [u8], at: u64) -> Json fails { std.json.Bad } {
+    let digits = std.text.from_utf8_lossy(raw).trim()
+    let invalid = std.json.Bad { at, expected: "a number", found: .Number }
+    if !(digits.contains(".") || digits.contains("e") || digits.contains("E") || digits == "-0") {
+        if digits.starts_with("-") {
+            if (try std.num.parse_i64(digits)).ok() is .Some(number) { return .Signed(number) }
+        } else {
+            if (try std.num.parse_u64(digits)).ok() is .Some(number) { return .Unsigned(number) }
+        }
+    }
+    let .Some(number) = (try std.num.parse_f64(digits)).ok() else { fail move invalid }
+    if !number.is_finite() { fail move invalid }
+    .Float(number)
+}
+
+@derive(Copy, Eq)
+priv enum Layout { Canonical, Compact }
+
+/// Serializes the value for a fingerprint: sorted keys, no spaces, and Python float text.
+pub fn canonical_json(value: Json) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    write_value(value, .Canonical, mut output)
+    output
+}
+
+/// Serializes the value on one line.
+pub fn compact_json(value: Json) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    write_value(value, .Compact, mut output)
+    output
+}
+
+/// Serializes the value with an indentation of two spaces.
+pub fn pretty_json(value: Json) -> std.bytes.Bytes {
+    let output = std.bytes.Bytes.new()
+    write_pretty(value, 0, mut output)
+    output
+}
+
+priv fn write_scalar(value: Json, layout: Layout, mut output: std.bytes.Bytes) {
+    match value {
+        .Bool(flag) => output.push_str(if flag { "true" } else { "false" }),
+        .Unsigned(number) => output.push_u64(number),
+        .Signed(number) => output.push_i64(number),
+        .Float(number) => output.push_str(if layout is .Canonical { python_float(number) } else { float_text(number) }),
+        .Text(text) => write_text(text, mut output),
+        _ => output.push_str("null"),
+    }
+}
+
+/// Writes a JSON string. Only control characters, quotation marks, and backslashes need an escape.
+priv fn write_text(text: str, mut output: std.bytes.Bytes) {
+    std.json.push_str_with(mut output, text, std.json.PutStrOptions {})
+}
+
+priv fn write_value(value: Json, layout: Layout, mut output: std.bytes.Bytes) {
+    match value {
+        .List(items) => {
+            output.push_byte('[')
+            for index in 0..items.len() {
+                if index != 0 { output.push_byte(',') }
+                write_value(items[index], layout, mut output)
+            }
+            output.push_byte(']')
+        }
+        .Object(members) => {
+            output.push_byte('{')
+            for index in 0..members.len() {
+                if index != 0 { output.push_byte(',') }
+                write_text(members[index].key, mut output)
+                output.push_byte(':')
+                write_value(members[index].value, layout, mut output)
+            }
+            output.push_byte('}')
+        }
+        _ => write_scalar(value, layout, mut output),
+    }
+}
+
+priv fn start_line(depth: u64, mut output: std.bytes.Bytes) {
+    output.push_byte('\n')
+    for _ in 0..depth { output.push_str("  ") }
+}
+
+priv fn write_pretty(value: Json, depth: u64, mut output: std.bytes.Bytes) {
+    match value {
+        .List(items) if items.len() > 0 => {
+            output.push_byte('[')
+            for index in 0..items.len() {
+                if index != 0 { output.push_byte(',') }
+                start_line(depth + 1, mut output)
+                write_pretty(items[index], depth + 1, mut output)
+            }
+            start_line(depth, mut output)
+            output.push_byte(']')
+        }
+        .Object(members) if members.len() > 0 => {
+            output.push_byte('{')
+            for index in 0..members.len() {
+                if index != 0 { output.push_byte(',') }
+                start_line(depth + 1, mut output)
+                write_text(members[index].key, mut output)
+                output.push_str(": ")
+                write_pretty(members[index].value, depth + 1, mut output)
+            }
+            start_line(depth, mut output)
+            output.push_byte('}')
+        }
+        _ => write_value(value, .Compact, mut output),
+    }
+}
+
+/// The shortest decimal digits of a finite number, and the exponent of the first digit.
+priv struct Decimal {
+    negative: bool
+    digits: str
+    exponent: i64
+}
+
+priv fn decimal_of(value: f64) -> Decimal {
+    let encoded = "$value"
+    let digits = ""
+    let point: Option<u64> = .None
+    let exponent: i64 = 0
+    let negative = false
+    let index: u64 = 0
+    while index < encoded.len() {
+        let byte = encoded.byte(index)
+        if byte == '-' {
+            negative = true
+        } else if byte == '.' {
+            point = .Some(digits.len())
+        } else if byte == 'e' {
+            exponent = std.num.parse_i64(encoded[index + 1..]) ?? 0
+            break
+        } else {
+            digits.push_byte(byte)
+        }
+        index += 1
+    }
+    let whole = (point ?? digits.len()).to_i64()
+    let leading: u64 = 0
+    while leading < digits.len() && digits.byte(leading) == '0' { leading += 1 }
+    let end = digits.len()
+    while end > leading && digits.byte(end - 1) == '0' { end -= 1 }
+    Decimal { negative, digits: digits[leading..end].clone(), exponent: whole - leading.to_i64() - 1 + exponent }
+}
+
+priv fn positional_text(number: Decimal) -> str {
+    let output = if number.negative { "-" } else { "" }
+    let position = number.exponent + 1
+    let count = number.digits.len()
+    if position <= 0 {
+        output.push("0.")
+        output.push(std.text.repeat("0", (0 - position).to_u64()))
+        output.push(number.digits)
+    } else if position.to_u64() >= count {
+        output.push(number.digits)
+        output.push(std.text.repeat("0", position.to_u64() - count))
+        output.push(".0")
+    } else {
+        output.push(number.digits[..position.to_u64()])
+        output.push(".")
+        output.push(number.digits[position.to_u64()..])
+    }
+    output
+}
+
+priv fn scientific_text(number: Decimal) -> str {
+    let output = if number.negative { "-" } else { "" }
+    output.push(number.digits[..1])
+    if number.digits.len() > 1 {
+        output.push(".")
+        output.push(number.digits[1..])
+    }
+    output.push("e")
+    output
+}
+
+/// Formats a number as Python does. Fingerprints and artifacts use this text.
+pub fn python_float(value: f64) -> str {
+    let number = decimal_of(value)
+    if number.digits.is_empty() { return if number.negative { "-0.0" } else { "0.0" } }
+    if number.exponent >= -4 && number.exponent < 16 { return positional_text(number) }
+    let output = scientific_text(number)
+    output.push(if number.exponent < 0 { "-" } else { "+" })
+    let magnitude = number.exponent.abs()
+    if magnitude < 10 { output.push("0") }
+    output.push_i64(magnitude)
+    output
+}
+
+/// Formats a number as `serde_json` does.
+pub fn float_text(value: f64) -> str {
+    let number = decimal_of(value)
+    if number.digits.is_empty() { return if number.negative { "-0.0" } else { "0.0" } }
+    if number.exponent >= -5 && number.exponent < 16 { return positional_text(number) }
+    let output = scientific_text(number)
+    output.push_i64(number.exponent)
+    output
+}
+
+/// Lowercase hexadecimal SHA-256 digest.
+pub fn sha256(bytes: [u8]) -> str {
+    let digest = std.crypto.Sha256.new()
+    digest.update(bytes)
+    digest_text(mut digest)
+}
+
+pub fn digest_text(mut digest: std.crypto.Sha256) -> str {
+    let raw = digest.finish()
+    let bytes: Vec<u8> = raw.to_vec()
+    std.text.to_hex(bytes)
+}
+
+pub fn fingerprint(value: Json) -> str { sha256(canonical_json(value)) }
+
+/// Requires 64 lowercase hexadecimal digits.
+pub fn validate_sha256(value: str, label: str) fails { Error } {
+    let valid = value.len() == 64
+    for index in 0..value.len() {
+        let byte = value.byte(index)
+        if !(byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f') { valid = false }
+    }
+    if !valid { fail Error.new("$label fingerprint must contain 64 lowercase hexadecimal digits") }
+}

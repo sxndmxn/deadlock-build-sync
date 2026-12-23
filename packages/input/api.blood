@@ -1,0 +1,55 @@
+namespace deadlock.input
+
+/// Access to the Deadlock API with one request schedule.
+///
+/// Several tasks can call the methods without `mut` at the same time.
+pub struct DeadlockApi {
+    priv session: ApiSession
+}
+
+/// Invalid connection settings or source boundaries are an error.
+pub fn DeadlockApi.new(move options: ApiOptions) -> DeadlockApi fails { deadlock.data.Error } {
+    DeadlockApi { session: ApiSession.new(options)? }
+}
+
+/// Returns the requested client version, or the latest one.
+///
+/// A requested client version that is unavailable is an error.
+pub fn DeadlockApi.resolve_client_version(mut api: DeadlockApi) -> u64 needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    api.session.resolve_client_version()?
+}
+
+/// Unavailable or malformed build tag assets are an error.
+pub fn DeadlockApi.build_tags(mut api: DeadlockApi) -> Vec<deadlock.data.Json> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    request_build_tags(mut api.session)?
+}
+
+/// A patch feed without a valid current patch is an error.
+pub fn DeadlockApi.current_patch(api: DeadlockApi) -> deadlock.data.Patch needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    request_current_patch(api.session)?
+}
+
+/// Returns the active heroes in ascending order.
+///
+/// An empty or invalid active hero list is an error.
+pub fn DeadlockApi.active_hero_ids(mut api: DeadlockApi) -> Vec<u64> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let parameters = api.session.asset_parameters()?
+    parameters.push(("only_active", deadlock.data.Json.Bool(true)))
+    select_active_heroes(api.session.get("/v1/assets/heroes", parameters)?)?.keys_cloned()
+}
+
+/// Unavailable versioned item assets are an error.
+pub fn DeadlockApi.item_assets(mut api: DeadlockApi) -> Vec<deadlock.data.Json> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let parameters = api.session.asset_parameters()?
+    object_rows(api.session.get("/v1/assets/items", parameters)?, "Item")?
+}
+
+/// Returns ability order statistics. A non-empty `item_ids` limits them to players who own
+/// these items.
+///
+/// Invalid query boundaries or unavailable statistics are an error.
+pub fn DeadlockApi.ability_order_stats(
+    api: DeadlockApi, hero_id: u64, minimum_timestamp: i64, minimum_matches: u32, item_ids: [u64],
+) -> Vec<deadlock.data.Json> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    request_ability_order_stats(api.session, hero_id, minimum_timestamp, minimum_matches, item_ids)?
+}

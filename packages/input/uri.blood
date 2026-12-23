@@ -1,0 +1,149 @@
+// The URL rules of the Rust `http` library, for the base URL and the query.
+namespace deadlock.input
+
+const MAXIMUM_URL_BYTES: u64 = 65_534
+const MAXIMUM_AUTHORITY_COLONS: u64 = 8
+const MAXIMUM_SCHEME_BYTES: u64 = 64
+
+priv struct Url {
+    scheme: str = ""
+    authority: str = ""
+    has_query: bool = false
+}
+
+priv fn is_letter_or_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9' || byte >= 'A' && byte <= 'Z' || byte >= 'a' && byte <= 'z'
+}
+
+/// Splits an absolute URL. The error text is the text of the Rust library.
+priv fn parse_url(value: str) -> Url fails { deadlock.data.Error } {
+    let bytes = std.bytes.of_str(value)
+    if bytes.len() > MAXIMUM_URL_BYTES { fail url_error("uri too long") }
+    if bytes.is_empty() { fail url_error("empty string") }
+    if value == "/" || value == "*" { return Url {} }
+    if bytes[0] == '/' { return Url { has_query: scan_path(bytes, 0)? } }
+    if bytes.len() == 1 {
+        if authority_end(bytes, 0)? != 1 { fail url_error("invalid uri character") }
+        return Url { authority: value.clone() }
+    }
+    let .Some(scheme_bytes) = scheme_length(bytes)? else {
+        if authority_end(bytes, 0)? != bytes.len() { fail url_error("invalid format") }
+        return Url { authority: value.clone() }
+    }
+    let start = scheme_bytes + 3
+    let end = authority_end(bytes, start)?
+    if end == start { fail url_error("invalid format") }
+    Url {
+        scheme: std.text.ascii_lower_str(value[0..scheme_bytes].clone()),
+        authority: value[start..end].clone(),
+        has_query: end < bytes.len() && scan_path(bytes, end)?,
+    }
+}
+
+priv fn url_error(message: str) -> deadlock.data.Error { deadlock.data.Error.new(message) }
+
+/// Returns the length of the scheme when the URL has one.
+priv fn scheme_length(bytes: Vec<u8>) -> Option<u64> fails { deadlock.data.Error } {
+    if bytes.len() <= 3 { return .None }
+    for index in 0..bytes.len() {
+        let byte = bytes[index]
+        if byte == ':' {
+            if bytes.len() < index + 3 || bytes[index + 1] != '/' || bytes[index + 2] != '/' { return .None }
+            if index > MAXIMUM_SCHEME_BYTES { fail url_error("scheme too long") }
+            return .Some(index)
+        }
+        if !is_letter_or_digit(byte) && byte != '+' && byte != '-' && byte != '.' { return .None }
+    }
+    .None
+}
+
+/// Checks the authority and returns its end.
+priv fn authority_end(bytes: Vec<u8>, start: u64) -> u64 fails { deadlock.data.Error } {
+    if start == bytes.len() { fail url_error("empty string") }
+    let colons: u64 = 0
+    let opened = false
+    let closed = false
+    let has_percent = false
+    let end = bytes.len()
+    let after_at: Option<u64> = .None
+    for index in start..bytes.len() {
+        let byte = bytes[index]
+        match byte {
+            '/' | '?' | '#' => {
+                end = index
+                break
+            }
+            '%' => { has_percent = true }
+            ':' => {
+                if colons >= MAXIMUM_AUTHORITY_COLONS { fail url_error("invalid authority") }
+                colons += 1
+            }
+            '[' => {
+                if has_percent || opened { fail url_error("invalid authority") }
+                opened = true
+            }
+            ']' => {
+                if !opened || closed { fail url_error("invalid authority") }
+                closed = true
+                colons = 0
+                has_percent = false
+            }
+            '@' => {
+                after_at = .Some(index + 1)
+                colons = 0
+                has_percent = false
+            }
+            _ => {
+                if !is_letter_or_digit(byte) && !"!$&'()*+,-.;=_~".contains(std.text.from_scalar(byte.to_u32())) {
+                    fail url_error("invalid uri character")
+                }
+            }
+        }
+    }
+    if opened != closed || colons > 1 || has_percent || after_at == .Some(end) { fail url_error("invalid authority") }
+    end
+}
+
+/// Checks the path and the query, and tells if the URL has a query.
+priv fn scan_path(bytes: Vec<u8>, start: u64) -> bool fails { deadlock.data.Error } {
+    let in_query = false
+    for index in start..bytes.len() {
+        let byte = bytes[index]
+        if byte == '#' { break }
+        if byte == '?' && !in_query {
+            in_query = true
+            continue
+        }
+        let refused = byte <= ' ' || byte == 127 || byte == '<' || byte == '>'
+            || if in_query { byte == '"' } else { byte == '`' }
+        if refused { fail url_error("invalid uri character") }
+    }
+    in_query
+}
+
+/// The host of the authority. The authority is not empty after an `@`.
+priv fn url_host(url: Url) -> str {
+    let parts = url.authority.split("@")
+    let address = parts[parts.len() - 1].clone()
+    if address.starts_with("[") { return "${address.split("]")[0]}]" }
+    address.split(":")[0].clone()
+}
+
+const HEXADECIMAL_DIGITS: str = "0123456789ABCDEF"
+
+/// Encodes text for a query. Letters, digits, and `! ( ) * - . _ ~` stay as they are.
+priv fn percent_encode(value: str) -> str {
+    let output = ""
+    for byte in std.bytes.of_str(value) {
+        if is_letter_or_digit(byte) || "!()*-._~".contains(std.text.from_scalar(byte.to_u32())) {
+            output.push_scalar(byte.to_u32())
+        } else {
+            let high = byte.to_u64() / 16
+            let low = byte.to_u64() % 16
+            output.push("%")
+            output.push(HEXADECIMAL_DIGITS[high..high + 1])
+            output.push(HEXADECIMAL_DIGITS[low..low + 1])
+        }
+    }
+    output
+}

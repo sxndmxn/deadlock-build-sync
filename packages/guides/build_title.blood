@@ -1,0 +1,26 @@
+namespace deadlock.guides
+
+pub const MAX_BUILD_NAME_CHARACTERS: u64 = 50
+
+pub fn format_build_title(ability: Option<str>, item: str) -> str {
+    if ability is .Some(name) {
+        let title = "$name + $item"
+        if title.char_count() <= MAX_BUILD_NAME_CHARACTERS { return title }
+    }
+    item.clone()
+}
+
+/// Formats the visible Steam build name as `persona | build name`.
+///
+/// When the combined name exceeds the Steam limit, the build name stands alone.
+/// An empty persona, an empty build name, or a build name that exceeds the limit is an error.
+pub fn format_build_name(persona: str, build_name: str) -> str fails { deadlock.data.Error } {
+    let visible = join_words(persona) { character => std.text.is_whitespace(character) }
+    if visible.is_empty() { fail deadlock.data.Error.new("Persona must contain visible text") }
+    let build = trim_text(build_name)
+    if build.is_empty() || build.char_count() > MAX_BUILD_NAME_CHARACTERS {
+        fail deadlock.data.Error.new("Build name is empty or exceeds the title limit")
+    }
+    let named = "$visible | $build"
+    if named.char_count() <= MAX_BUILD_NAME_CHARACTERS { named } else { build }
+}

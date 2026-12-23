@@ -1,0 +1,159 @@
+namespace deadlock.analysis
+
+/// One connection to the analysis database. Close it, or give it to a function that closes it.
+pub linear struct AnalysisDatabase {
+    pub session: deadlock.duckdb.Session
+}
+
+pub fn database_error(message: str) -> deadlock.data.Error {
+    deadlock.data.Error.new("Analysis database operation failed: $message")
+}
+
+/// Fails when the connection or the resource settings are invalid.
+pub fn AnalysisDatabase.open(path: str, resources: ExtractionResources) -> AnalysisDatabase
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    resources.validate()?
+    let options = deadlock.duckdb.Options { threads: resources.threads, memory_limit_mb: resources.memory_limit_mb }
+    let session = try { deadlock.duckdb.Session.open(path, options)? } catch { problem => fail database_error(problem.message) }
+    AnalysisDatabase { session: move session }
+}
+
+pub fn AnalysisDatabase.open_read_only(path: str, temporary: str, resources: ExtractionResources) -> AnalysisDatabase
+    needs { deadlock.duckdb.Native, std.sys.Fs } fails { deadlock.data.Error } {
+    resources.validate()?
+    try { std.sys.Fs.make_dir_all(temporary)? } catch { problem => fail deadlock.data.io_error(problem) }
+    let options = deadlock.duckdb.Options {
+        threads: resources.threads, memory_limit_mb: resources.memory_limit_mb, read_only: true, temporary: temporary.clone(),
+    }
+    let session = try { deadlock.duckdb.Session.open(path, options)? } catch { problem => fail database_error(problem.message) }
+    AnalysisDatabase { session: move session }
+}
+
+/// Opens one more connection to the same database, for use on another task.
+pub fn AnalysisDatabase.try_clone(database: AnalysisDatabase) -> AnalysisDatabase
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let session = try { database.session.try_clone()? } catch { problem => fail database_error(problem.message) }
+    AnalysisDatabase { session: move session }
+}
+
+pub fn AnalysisDatabase.close(move database: AnalysisDatabase) needs { deadlock.duckdb.Native } {
+    let AnalysisDatabase { session } = move database
+    deadlock.duckdb.Session.close(move session)
+}
+
+/// Fails when the database rejects the statement.
+pub fn AnalysisDatabase.execute(database: AnalysisDatabase, sql: str, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    deadlock.data.trace_operation("analysis.database.execute", .None) { =>
+        try {
+            if parameters.is_empty() { database.session.run(sql)? } else { database.session.query(sql, parameters)? }
+        } catch { problem => fail database_error(problem.message) }
+    }
+}
+
+/// Runs statements that have no parameters.
+pub fn AnalysisDatabase.run(database: AnalysisDatabase, sql: str)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let parameters: std.BTreeMap<str, deadlock.duckdb.Value> = std.BTreeMap.new()
+    database.execute(sql, parameters)?
+}
+
+/// Runs the operation in a transaction. A conflict starts the transaction again.
+pub fn AnalysisDatabase.retry_transaction(database: AnalysisDatabase, operation: () -> std.Result<(), deadlock.data.Error>)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    for attempt in 0..4 {
+        database.run("BEGIN TRANSACTION")?
+        let result = operation()
+        if result.is_ok() { result = try database.run("COMMIT") }
+        if move result is .Err(problem) {
+            // DuckDB also rolls back a transaction when its commit fails.
+            database.run("ROLLBACK") ?? ()
+            if attempt == 3 || !is_retryable_error(problem) { fail problem }
+            std.sys.Clock.sleep(std.time.millis((100 << attempt).to_i64()))
+        } else {
+            return
+        }
+    }
+}
+
+pub fn AnalysisDatabase.execute_remote(database: AnalysisDatabase, sql: str, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    for attempt in 0..4 {
+        if (try database.execute(sql, parameters)).err() is .Some(problem) {
+            if attempt == 3 || !is_retryable_error(problem) { fail problem.clone() }
+            let delay = (1 << attempt).to_i64()
+            std.sys.Stdio.eprintln("Remote snapshot data is unavailable. Retry after $delay seconds")
+            std.sys.Clock.sleep(std.time.seconds(delay))
+        } else {
+            return
+        }
+    }
+}
+
+pub fn AnalysisDatabase.count(database: AnalysisDatabase, sql: str, parameters: std.BTreeMap<str, deadlock.duckdb.Value>) -> u64
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    try {
+        database.session.query(sql, parameters)?
+        if !database.session.next()? { fail deadlock.duckdb.Error { message: "Query returned no rows" } }
+        database.session.unsigned(0)?
+    } catch { problem => fail database_error(problem.message) }
+}
+
+/// Reads each result row as one JSON object.
+pub fn AnalysisDatabase.query_rows(database: AnalysisDatabase, sql: str, parameters: std.BTreeMap<str, deadlock.duckdb.Value>) -> Vec<deadlock.data.Json>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let statement = sql.trim()
+    while statement.ends_with(";") { statement = statement[..statement.len() - 1].clone() }
+    deadlock.data.trace_operation("analysis.database.query", .None) { =>
+        database.start_query("SELECT to_json(result) FROM ($statement) AS result", parameters)?
+        let rows: Vec<deadlock.data.Json> = []
+        while database.next()? { rows.push(database.json(0)?) }
+        rows
+    }
+}
+
+/// Starts a query. Call `next` before each row.
+pub fn AnalysisDatabase.start_query(database: AnalysisDatabase, sql: str, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    try { database.session.query(sql, parameters)? } catch { problem => fail database_error(problem.message) }
+}
+
+/// Moves to the next row of the active query. The result is false after the last row.
+pub fn AnalysisDatabase.next(database: AnalysisDatabase) -> bool needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    try { database.session.next()? } catch { problem => fail database_error(problem.message) }
+}
+
+/// Reads one JSON text cell of the current row.
+pub fn AnalysisDatabase.json(database: AnalysisDatabase, column: u64) -> deadlock.data.Json
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let bytes = try { database.session.text(column)? } catch { problem => fail database_error(problem.message) }
+    deadlock.data.parse_json(bytes)?
+}
+
+/// Fails when the statement or an input row is invalid.
+pub fn AnalysisDatabase.insert_rows(database: AnalysisDatabase, sql: str, rows: [Vec<deadlock.duckdb.Value>])
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    try { database.session.insert(sql, rows)? } catch { problem => fail database_error(problem.message) }
+}
+
+priv fn is_retryable_error(problem: deadlock.data.Error) -> bool {
+    let markers = [
+        "No magic bytes found at end of file",
+        "HTTP GET error",
+        "Connection error",
+        "Transaction conflict",
+        "Conflict on",
+        "write-write conflict",
+    ]
+    for marker in markers {
+        if problem.message.contains(marker) { return true }
+    }
+    false
+}
+
+/// Builds the parameters of a statement.
+pub fn bind_parameters(move values: Vec<(str, deadlock.duckdb.Value)>) -> std.BTreeMap<str, deadlock.duckdb.Value> {
+    let parameters: std.BTreeMap<str, deadlock.duckdb.Value> = std.BTreeMap.new()
+    for (name, value) in move values { parameters.insert(name, value) }
+    parameters
+}

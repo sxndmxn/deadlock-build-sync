@@ -1,0 +1,291 @@
+namespace deadlock.guides
+
+/// Schema 13 uses 12 distinct heroes per match and at most five landmarks per hero.
+const PLAYERS_PER_MATCH: u64 = 12
+const LANDMARKS_PER_HERO_MATCH: u64 = 5
+
+/// Returns the selection rules of the catalog. An older catalog without rules used the
+/// legacy defaults.
+pub fn HeroBuildCatalog.selection_rules(catalog: HeroBuildCatalog) -> BuildRules {
+    catalog.rules ?? BuildRules.legacy()
+}
+
+/// Reads a catalog and validates it.
+pub fn HeroBuildCatalog.read(path: str) -> HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = HeroBuildCatalog.from_json(deadlock.data.read_json(path)?)?
+    catalog.validate()?
+    catalog
+}
+
+/// Validates the catalog and writes it atomically.
+pub fn HeroBuildCatalog.write(catalog: HeroBuildCatalog, path: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    catalog.validate()?
+    deadlock.data.atomic_write_json(path, catalog.to_json())?
+}
+
+priv fn has_legacy_method(catalog: HeroBuildCatalog) -> bool {
+    match catalog.schema_version {
+        5 => {
+            for build in catalog.heroes {
+                if build.variant_id.is_some() { return false }
+            }
+            catalog.method == "item-effect-ridge-v1"
+        }
+        6 => catalog.method == "item-effect-variants-v1",
+        7 => catalog.method == "item-effect-variants-v2",
+        8 | 9 => catalog.method == "item-effect-counters-v1",
+        10 => catalog.method == "item-effect-contrasts-v1",
+        11 => catalog.method == "inventory-effects-v1",
+        12 => catalog.method == "purchase-windows-v1",
+        _ => false,
+    }
+}
+
+/// An unsupported schema or method, repeated build paths, or an invalid build is an error.
+pub fn HeroBuildCatalog.validate(catalog: HeroBuildCatalog) fails { deadlock.data.Error } {
+    let current = catalog.schema_version == HERO_BUILD_SCHEMA_VERSION && catalog.method == HERO_BUILD_METHOD
+    catalog.selection_rules().validate()?
+    if catalog.schema_version >= 10 && catalog.rules.is_none() {
+        fail deadlock.data.Error.new("Current hero builds require their selection rules")
+    }
+    if catalog.heroes.is_empty() { fail deadlock.data.Error.new("Hero build catalog has no builds") }
+    let targets: std.BTreeSet<CounterTarget> = std.BTreeSet.new()
+    for evidence in catalog.counter_evidence {
+        evidence.validate()?
+        if !targets.insert(evidence.target) {
+            fail deadlock.data.Error.new("Counter evidence repeats a damage type")
+        }
+    }
+    if !current && !has_legacy_method(catalog) {
+        fail deadlock.data.Error.new("Hero builds use another schema or method. Run deadlock-build-sync sync")
+    }
+    catalog.patch.validate()?
+    validate_cohort(catalog.cohort)?
+    validate_builds(catalog, targets)?
+    let hero_matches = validate_purchase_statistics(catalog, catalog.schema_version >= 10)?
+    validate_comparison_counts(catalog, current, hero_matches)?
+}
+
+priv fn validate_cohort(cohort: BuildCohort) fails { deadlock.data.Error } {
+    if cohort.minimum_badge > cohort.maximum_badge {
+        fail deadlock.data.Error.new("Hero build cohort has an invalid rank range")
+    }
+    try {
+        let _ = cohort.dates()?
+    } catch { problem => fail problem.context("Hero build cohort has an invalid timestamp") }
+}
+
+priv fn validate_builds(catalog: HeroBuildCatalog, targets: std.BTreeSet<CounterTarget>) fails { deadlock.data.Error } {
+    let paths: std.BTreeSet<str> = std.BTreeSet.new()
+    let names: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let main_builds: u64 = 0
+    for hero in catalog.heroes {
+        if !paths.insert(hero.path_id()) {
+            fail deadlock.data.Error.new("Hero builds repeat a hero and build path pair")
+        }
+        let previous = names.replace(hero.hero_id, hero.hero_name.clone())
+        if previous is .Some(name) && name != hero.hero_name {
+            fail deadlock.data.Error.new("Build variants use different names for the same hero")
+        }
+        if catalog.schema_version >= 11 && !has_key_ability_name(hero) {
+            fail deadlock.data.Error.new("Current builds require a key ability name")
+        }
+        validate_hero(hero)?
+        if catalog.schema_version >= 12 { validate_purchase_targets(hero)? }
+        validate_counters(hero, targets)?
+        if hero.variant_id.is_none() { main_builds += 1 }
+    }
+    if main_builds != names.len() { fail deadlock.data.Error.new("Each hero requires exactly one main build") }
+}
+
+priv fn has_key_ability_name(hero: HeroBuild) -> bool {
+    if hero.key_ability_name is .Some(name) { !is_blank(name) } else { false }
+}
+
+priv fn validate_comparison_counts(catalog: HeroBuildCatalog, current: bool, hero_matches: std.BTreeMap<u64, u64>) fails { deadlock.data.Error } {
+    let main_counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for hero in catalog.heroes {
+        if hero.variant_id.is_none() { main_counts.insert(hero.hero_id, hero.evaluation.observations) }
+    }
+    for hero in catalog.heroes {
+        let matches = hero_matches.get_cloned(hero.hero_id) ?? 0
+        if current && (matches > catalog.cohort.player_matches / PLAYERS_PER_MATCH
+            || hero.evaluation.observations > matches * LANDMARKS_PER_HERO_MATCH) {
+            fail deadlock.data.Error.new("Build ${hero.path_id()} exceeds the available hero matches or evaluation states")
+        }
+        // Both evaluation counts bound the comparison. Tied matches can add states without support.
+        let .Some(contrast) = hero.main_contrast else { continue }
+        let consistent = if contrast.support is .Some(support) {
+            current && has_required_counts(support, contrast.observations, matches)
+                && contrast.observations <= hero.evaluation.observations
+                && contrast.observations <= (main_counts.get_cloned(hero.hero_id) ?? 0)
+        } else {
+            !current
+        }
+        if !consistent {
+            fail deadlock.data.Error.new("Build ${hero.path_id()} has inconsistent comparison counts")
+        }
+    }
+}
+
+priv fn validate_purchase_targets(hero: HeroBuild) fails { deadlock.data.Error } {
+    let previous: u64 = 0
+    for item in hero.core {
+        let lower = item.soul_window[0]
+        let upper = item.soul_window[1]
+        let valid = if item.target_net_worth is .Some(target) {
+            let reachable = upper > 0 && target >= lower && target <= upper && target >= previous && target >= item.cost
+            previous = target
+            reachable
+        } else {
+            lower == 0 && upper == 0
+        }
+        if !valid {
+            fail deadlock.data.Error.new("Invalid CORE purchase target for ${item.name} on ${hero.hero_name}")
+        }
+    }
+    let key_target: u64 = if hero.key_item() is .Some(item) { item.target_net_worth ?? 0 } else { 0 }
+    if hero.power_spike_net_worth != key_target {
+        fail deadlock.data.Error.new("The power spike must match the key item purchase target")
+    }
+}
+
+/// Requires equal statistics for each hero and item. Returns the match count of each hero.
+priv fn validate_purchase_statistics(catalog: HeroBuildCatalog, required: bool) -> std.BTreeMap<u64, u64> fails { deadlock.data.Error } {
+    let hero_counts: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let item_counts: std.BTreeMap<str, ItemStatistics> = std.BTreeMap.new()
+    for hero in catalog.heroes {
+        hero.for_each_item({ item =>
+            if item.statistics is .Some(statistics) {
+                statistics.validate()?
+                let hero_count = hero_counts.get_cloned(hero.hero_id) ?? statistics.hero_matches
+                let key = "${hero.hero_id}-${item.item_id}"
+                let item_count = item_counts.get_cloned(key) ?? statistics
+                if statistics.buyer_matches == 0 && !hero.generic
+                    || statistics.hero_matches > catalog.cohort.player_matches
+                    || hero_count != statistics.hero_matches || item_count != statistics {
+                    fail deadlock.data.Error.new("Item purchase statistics disagree across the hero cohort")
+                }
+                hero_counts.insert(hero.hero_id, statistics.hero_matches)
+                item_counts.insert(move key, statistics)
+            } else if required {
+                fail deadlock.data.Error.new("Current builds require item purchase statistics")
+            }
+        })?
+    }
+    hero_counts
+}
+
+priv fn has_valid_item_values(item: BuildItem) -> bool {
+    item.tier >= 1 && item.tier <= 4 && is_share(item.adoption) && is_share(item.win_rate) && item.effect.is_finite()
+}
+
+priv fn validate_contrast(contrast: BuildContrast) fails { deadlock.data.Error } {
+    if !contrast.coefficient.is_finite() || !contrast.standard_error.is_finite() || contrast.standard_error <= 0.0
+        || contrast.observations == 0 || !contrast.z().is_finite() || contrast.z() <= CONTRAST_REMOVAL_Z {
+        fail deadlock.data.Error.new("Build contrast requires valid values and no worse result than the main build")
+    }
+}
+
+priv fn validate_ability_focus(focus: AbilityFocus, build: HeroBuild) fails { deadlock.data.Error } {
+    let items: std.BTreeSet<u64> = std.BTreeSet.new()
+    for item_id in focus.supporting_item_ids { let _ = items.insert(item_id) }
+    if focus.ability_id == 0 || is_blank(focus.name) || !build.ability_ids.contains(focus.ability_id)
+        || items.is_empty() || items.len() != focus.supporting_item_ids.len() {
+        fail deadlock.data.Error.new("Ability focus has an invalid identity or item list")
+    }
+    for item_id in focus.supporting_item_ids {
+        if !has_core_imbue_target(build, item_id, focus.ability_id) {
+            fail deadlock.data.Error.new("Ability focus lacks a matching CORE imbue target")
+        }
+    }
+    if !supports_ability_focus(build, focus.ability_id, focus.supporting_item_ids) {
+        fail deadlock.data.Error.new("Ability focus lacks key item, CORE item, or ability order support")
+    }
+}
+
+priv fn has_core_imbue_target(build: HeroBuild, item_id: u64, ability_id: u64) -> bool {
+    for item in build.core {
+        if item.item_id == item_id && item.imbue_target is .Some(target) {
+            if target.ability_id == ability_id { return true }
+        }
+    }
+    false
+}
+
+priv fn validate_hero(hero: HeroBuild) fails { deadlock.data.Error } {
+    validate_variant_id(hero.variant_id)?
+    if !hero.ability_ids.is_empty() && !is_complete_ability_order(hero.ability_ids) {
+        fail deadlock.data.Error.new("A complete ability order requires four upgrades for each of four abilities")
+    }
+    if hero.generic && (hero.variant_id.is_some() || hero.evaluation.confidence != Confidence.Limited) {
+        fail deadlock.data.Error.new("Generic builds require limited confidence and a main build identity")
+    }
+    if hero.main_contrast is .Some(contrast) {
+        if hero.variant_id.is_none() {
+            fail deadlock.data.Error.new("The main build for ${hero.hero_name} cannot have a contrast with itself")
+        }
+        validate_contrast(contrast)?
+    }
+    if hero.ability_focus is .Some(focus) { validate_ability_focus(focus, hero)? }
+    if hero.hero_id == 0 || is_blank(hero.hero_name) || hero.core.is_empty() {
+        fail deadlock.data.Error.new("Build for ${hero.hero_name} requires a hero and CORE items")
+    }
+    if hero.key_item().is_none() {
+        fail deadlock.data.Error.new("Build for ${hero.hero_name} has a key item outside CORE")
+    }
+    hero.for_each_item({ item =>
+        if item.imbue_target is .Some(target) {
+            target.validate()?
+            if !hero.ability_ids.contains(target.ability_id) {
+                fail deadlock.data.Error.new("Item imbue target is absent from the hero ability order")
+            }
+        }
+    })?
+    let items: std.BTreeSet<u64> = std.BTreeSet.new()
+    for item in hero.core { validate_unique_item(mut items, item, hero.hero_name)? }
+    for item in hero.situational { validate_unique_item(mut items, item, hero.hero_name)? }
+    let evaluation = hero.evaluation
+    if !evaluation.agreement_coefficient.is_finite() || !evaluation.standard_error.is_finite()
+        || evaluation.standard_error < 0.0
+        || Confidence.classify(evaluation.agreement_coefficient, evaluation.standard_error) != evaluation.confidence {
+        fail deadlock.data.Error.new("Build for ${hero.hero_name} has an inconsistent evaluation")
+    }
+}
+
+priv fn validate_unique_item(mut items: std.BTreeSet<u64>, item: BuildItem, hero_name: str) fails { deadlock.data.Error } {
+    if !items.insert(item.item_id) || !has_valid_item_values(item) {
+        fail deadlock.data.Error.new("Build for $hero_name has a repeated or invalid item")
+    }
+}
+
+/// Checks that each counter panel has tested evidence and distinct valid items outside CORE.
+priv fn validate_counters(hero: HeroBuild, targets: std.BTreeSet<CounterTarget>) fails { deadlock.data.Error } {
+    let panels: std.BTreeSet<CounterTarget> = std.BTreeSet.new()
+    for panel in hero.counters {
+        let valid = targets.contains(panel.target) && panels.insert(panel.target)
+            && panel.items.len() >= 1 && panel.items.len() <= MAXIMUM_COUNTER_ITEMS
+        let items: std.BTreeSet<u64> = std.BTreeSet.new()
+        for item in hero.core { let _ = items.insert(item.item_id) }
+        for item in panel.items {
+            if !items.insert(item.item_id) || !has_valid_item_values(item) { valid = false }
+        }
+        if !valid { fail deadlock.data.Error.new("Build for ${hero.hero_name} has an invalid counter panel") }
+    }
+}
+
+/// A build path or variant has lowercase letters, digits, and hyphens.
+pub fn is_build_path(path: str) -> bool {
+    for index in 0..path.len() {
+        let byte = path.byte(index)
+        if !(std.text.is_ascii_lower(byte) || std.text.is_ascii_digit(byte) || byte == '-') { return false }
+    }
+    !path.is_empty()
+}
+
+priv fn validate_variant_id(variant_id: Option<str>) fails { deadlock.data.Error } {
+    let .Some(variant) = variant_id else { return }
+    if variant == "main" || variant.len() > 80 || !is_build_path(variant) {
+        fail deadlock.data.Error.new("Build variant requires 1 to 80 lowercase letters, digits, or hyphens")
+    }
+}

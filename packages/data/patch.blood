@@ -1,0 +1,103 @@
+namespace deadlock.data
+
+/// The source fields of a patch post.
+@derive(Eq)
+pub struct PatchPost {
+    pub title: str
+    pub start_timestamp: i64
+    pub published_at: str
+    pub source: str
+    pub guid: str
+    pub link: str
+    pub content_sha256: str
+}
+
+/// The game update that starts a match window, from the Steam news feed or the forum.
+///
+/// The identity is the fingerprint of the source fields. Two catalogs with the same identity
+/// come from the same patch post with the same content.
+@derive(Eq)
+pub struct Patch {
+    pub identity: str
+    pub title: str
+    pub start_timestamp: i64
+    pub published_at: str
+    pub source: str
+    pub guid: str
+    pub link: str
+    pub content_sha256: str
+}
+
+priv fn identity_of(post: PatchPost) -> str {
+    fingerprint(Json.Object([]).with_post_fields(post))
+}
+
+priv fn Json.with_post_fields(move value: Json, post: PatchPost) -> Json {
+    value.set("title", .Text(trim_text(post.title)))
+    value.set("start_timestamp", Json.integer(post.start_timestamp))
+    value.set("source", .Text(post.source.clone()))
+    value.set("guid", .Text(post.guid.clone()))
+    value.set("published_at", .Text(post.published_at.clone()))
+    value.set("link", .Text(post.link.clone()))
+    value.set("content_sha256", .Text(post.content_sha256.clone()))
+    value
+}
+
+priv fn Patch.post(patch: Patch) -> PatchPost {
+    PatchPost {
+        title: patch.title.clone(),
+        start_timestamp: patch.start_timestamp,
+        published_at: patch.published_at.clone(),
+        source: patch.source.clone(),
+        guid: patch.guid.clone(),
+        link: patch.link.clone(),
+        content_sha256: patch.content_sha256.clone(),
+    }
+}
+
+/// Builds a patch with the identity of its post.
+pub fn Patch.from_post(post: PatchPost) -> Patch fails { Error } {
+    let patch = Patch {
+        identity: identity_of(post),
+        title: trim_text(post.title),
+        start_timestamp: post.start_timestamp,
+        published_at: post.published_at.clone(),
+        source: post.source.clone(),
+        guid: post.guid.clone(),
+        link: post.link.clone(),
+        content_sha256: post.content_sha256.clone(),
+    }
+    patch.validate()?
+    patch
+}
+
+/// Requires complete fields and the identity of these fields.
+pub fn Patch.validate(patch: Patch) fails { Error } {
+    if patch.start_timestamp < 0 || trim_text(patch.title) != patch.title || patch.title.is_empty()
+        || trim_text(patch.source).is_empty() || patch.guid.is_empty() {
+        fail Error.new("Patch requires a title, a source, and a GUID")
+    }
+    validate_sha256(patch.content_sha256, "patch content")?
+    if patch.identity != identity_of(patch.post()) { fail Error.new("Patch identity does not match its fields") }
+}
+
+pub fn Patch.to_json(patch: Patch) -> Json {
+    let value = Json.Object([]).with_post_fields(patch.post())
+    value.set("title", .Text(patch.title.clone()))
+    value.set("identity", .Text(patch.identity.clone()))
+    value
+}
+
+pub fn Patch.from_json(value: Json) -> Patch fails { Error } {
+    reject_unknown_fields(value, ["identity", "title", "start_timestamp", "published_at", "source", "guid", "link", "content_sha256"])?
+    Patch {
+        identity: text(value, "identity")?.to_owned(),
+        title: text(value, "title")?.to_owned(),
+        start_timestamp: signed_integer(value, "start_timestamp")?,
+        published_at: text(value, "published_at")?.to_owned(),
+        source: text(value, "source")?.to_owned(),
+        guid: text(value, "guid")?.to_owned(),
+        link: text(value, "link")?.to_owned(),
+        content_sha256: text(value, "content_sha256")?.to_owned(),
+    }
+}

@@ -1,0 +1,58 @@
+namespace deadlock.input
+
+priv fn post(date: str, title: str) -> str {
+    "{\"pub_date\":\"$date\",\"title\":\"$title\",\"source\":\"steam\",\"guid\":\" g \",\"content\":\"text\"}"
+}
+
+priv fn selected_title(rows: Vec<str>, as_of: Option<i64>) -> str fails { deadlock.data.Error } {
+    let feed = deadlock.data.parse_json("[${std.text.join(rows, ",")}]")?
+    parse_patch_feed(feed, as_of)?.title.clone()
+}
+
+test "the latest game update is the patch" {
+    let rows: Vec<str> = [
+        post("2026-10-01", "Update one"), post("2026-10-02T00:00:00.2Z", "Minor UPDATE - two"), post("2026-10-02 00:00:00.1", "Update three"),
+        post("2026-10-09T00:00:00Z", "Hero release"),
+    ]
+    assert selected_title(rows, .None)? == "Minor UPDATE - two"
+    assert selected_title(rows, .Some(1_790_812_800))? == "Update one"
+    assert selected_title([post("2026-10-09", "Updates"), post("2026-10-08", "Other")], .None)? == "Updates"
+    // The last of two posts at the same time is the patch.
+    assert selected_title([post("2026-10-09", "First update"), post("2026-10-08T23:00:00-01:00", "Second update")], .None)? == "Second update"
+    assert (try selected_title(rows, .Some(5))).err() == .Some(deadlock.data.Error.new("Patch response has no dated patch"))
+}
+
+test "a patch has normalized fields" {
+    let feed = deadlock.data.parse_json("""
+        {"data":[{"pub_date":"2026-10-01T12:00:00+02:00","title":"\u{a0}Update ","source":"steam","guid":{"b":2,"a":"x"},"link":5,
+        "content":["https://clan.akamai.steamstatic.com/i https://SHARED.fastly.steamstatic.com/j"]}]}
+        """)?
+    let patch = parse_patch_feed(feed, .None)?
+    assert patch.title == "Update" && patch.link == "" && patch.guid == "{\"a\":\"x\",\"b\":2}"
+    assert patch.start_timestamp == 1_790_848_800 && patch.published_at == "2026-10-01T12:00:00+02:00"
+    let content = deadlock.data.parse_json("[\"https://clan.cdn.steamstatic.com/i https://SHARED.cdn.steamstatic.com/j\"]")?
+    assert patch.content_sha256 == deadlock.data.fingerprint(content)
+}
+
+test "a malformed feed fails" {
+    for (feed, expected) in [
+        ("{}", "Patch response has no patch list"), ("5", "Patch response must be a list of objects"), ("{\"patches\":null,\"data\":[]}", "Patch response must be a list of objects"),
+        ("[${post("October", "Update")}]", "Patch timestamp is invalid: October"),
+        ("[{\"pub_date\":\"2026-10-01\",\"title\":\"t\",\"source\":\"s\",\"guid\":\" \"}]", "Patch post has no GUID"),
+    ] {
+        let result = try parse_patch_feed(deadlock.data.parse_json(feed)?, .None)
+        assert result is .Err(problem) && problem.message == expected
+    }
+}
+
+test "timestamps follow the source formats" {
+    for (value, seconds, nanoseconds) in [
+        ("1970-01-02T00:00:00.5Z", 86_400i64, 500_000_000i64), ("1970-01-01 01:00:00.0000000019+01:00", 0, 1), ("1970-01-01T00:00:60Z", 59, 1_000_000_000),
+        ("1970-01-01T00:00:07", 7, 0), (" 1970- 1-1  0:0:8.25", 8, 250_000_000), ("+1970-01-02", 86_400, 0), ("1970-01-01T00:00:00\u{2212}00:01", 60, 0),
+    ] {
+        assert parse_datetime(value)? == SourceTime { seconds, nanoseconds }
+    }
+    for value in ["", "1970-02-30", "1970-01-01T24:00:00Z", "1970-01-01T00:00Z", "1970-01-01T00:00:00+24:00", "1970-01-01T00:00:00 Z", "19700-01-01", "1970-01-01 "] {
+        assert (try parse_datetime(value)).is_err()
+    }
+}

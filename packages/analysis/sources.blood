@@ -1,0 +1,81 @@
+namespace deadlock.analysis
+
+pub const HEROES_FILE: str = "heroes.json"
+pub const ITEM_ASSETS_FILE: str = "items-all.json"
+pub const SHOP_ITEMS_FILE: str = "items.json"
+const PATCHES_FILE: str = "patches.json"
+
+/// The API responses that a run captures in its `raw` directory, in capture order.
+pub const SOURCE_FILES: [str; 5] = ["client_versions.json", HEROES_FILE, ITEM_ASSETS_FILE, SHOP_ITEMS_FILE, PATCHES_FILE]
+
+/// Fails when a captured source file differs from its recorded fingerprint.
+pub fn validate_source_fingerprints(paths: RunPaths, sources: SourceRecord) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if sources.source_sha256.len() != SOURCE_FILES.len() {
+        fail deadlock.data.Error.new("Source snapshot requires all source fingerprints")
+    }
+    for name in SOURCE_FILES {
+        let .Some(expected) = sources.source_sha256.get_cloned(name) else {
+            fail deadlock.data.Error.new("Source snapshot has no fingerprint for $name")
+        }
+        deadlock.data.validate_sha256(expected, name)?
+        let document = try { deadlock.data.read_json(paths.raw_file(name))? } catch {
+            problem => fail problem.context("Cannot validate source $name")
+        }
+        if deadlock.data.fingerprint(document) != expected {
+            fail deadlock.data.Error.new("Source fingerprint differs for $name. Use a new --run-id")
+        }
+    }
+}
+
+/// Selects the accepted rows in the order of their identifiers.
+///
+/// Fails when a row is not an object, or for an invalid or duplicate identifier.
+pub fn select_asset_rows(document: deadlock.data.Json, is_selected: deadlock.data.Json -> bool) -> Vec<deadlock.data.Json> fails { deadlock.data.Error } {
+    let rows = deadlock.data.array(document)?
+    for row in rows {
+        if !row.is_object() { fail deadlock.data.Error.new("Asset response must contain only objects") }
+    }
+    let selected: Vec<(Option<u64>, u64)> = []
+    for index in 0..rows.len() {
+        if is_selected(rows[index]) { selected.push((member_integer(rows[index], "id"), index)) }
+    }
+    // A row without an identifier precedes all other rows.
+    selected.sort_by { first, second => (first.0 ?? 0).cmp(second.0 ?? 0) }
+    let result: Vec<deadlock.data.Json> = []
+    let previous: u64 = 0
+    for (_, index) in selected {
+        let id = deadlock.data.integer(rows[index], "id")?
+        if id == previous { fail deadlock.data.Error.new("Invalid or duplicate asset ID $id") }
+        previous = id
+        result.push(rows[index].clone())
+    }
+    result
+}
+
+/// Returns the logic value of a member. Another type is false.
+pub fn member_flag(value: deadlock.data.Json, name: str) -> bool {
+    let .Some(member) = value.get(name) else { return false }
+    member.as_bool() ?? false
+}
+
+/// Returns true for an available upgrade in a shop tier.
+pub fn is_shop_item(row: deadlock.data.Json) -> bool {
+    let tier = member_integer(row, "item_tier") ?? 0
+    has_text(row, "type", "upgrade") && member_flag(row, "shopable") && !member_flag(row, "disabled") && tier >= 1 && tier <= 4
+}
+
+/// Fails for an empty or excessive shop, a duplicate item, or an invalid cost.
+pub fn validate_shop(rows: [deadlock.data.Json]) fails { deadlock.data.Error } {
+    if rows.is_empty() || rows.len() > 1024 { fail deadlock.data.Error.new("The shop requires 1 to 1024 items") }
+    let ids: Set<u64> = Set.new()
+    let total: u64 = 0
+    for row in rows {
+        let id = deadlock.data.integer(row, "id")?
+        let cost = limited_integer(row, "cost", 4_294_967_295)?
+        if id == 0 || !ids.insert(id) || cost == 0 || cost > 2_147_483_647 {
+            fail deadlock.data.Error.new("Invalid or duplicate shop item $id")
+        }
+        total += cost
+        if total > 4_294_967_295 { fail deadlock.data.Error.new("Shop costs exceed the inventory range") }
+    }
+}

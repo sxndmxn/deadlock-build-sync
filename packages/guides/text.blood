@@ -1,0 +1,50 @@
+namespace deadlock.guides
+
+/// Returns the text without Unicode white space at its start and its end.
+priv fn trim_text(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for character in text.chars() {
+        let next = at + std.text.from_scalar(character).len()
+        if !std.text.is_whitespace(character) {
+            if start > at { start = at }
+            end = next
+        }
+        at = next
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}
+
+priv fn is_blank(text: str) -> bool { trim_text(text).is_empty() }
+
+/// Splits the text at each white space character that the test accepts, and joins the parts with one space.
+priv fn join_words(text: str, is_space: std.text.Char -> bool) -> str {
+    let output = ""
+    let pending = false
+    for character in text.chars() {
+        if is_space(character) {
+            pending = !output.is_empty()
+        } else {
+            if pending { output.push(" ") }
+            pending = false
+            output.push_scalar(character)
+        }
+    }
+    output
+}
+
+/// Formats a number with a fixed count of decimals.
+priv fn fixed(value: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(value, decimals) }
+
+/// Formats a number with its sign and a fixed count of decimals.
+priv fn signed_fixed(value: f64, decimals: u64) -> str {
+    let digits = fixed(value, decimals)
+    if digits.starts_with("-") || value.is_nan() { digits } else { "+$digits" }
+}
+
+/// Formats a number as `serde_json` does. `float_text` omits the `+` of a positive exponent.
+priv fn number_text(value: f64) -> str {
+    let text = deadlock.data.float_text(value)
+    if text.contains("e+") || text.contains("e-") { text } else { text.replace("e", "e+") }
+}

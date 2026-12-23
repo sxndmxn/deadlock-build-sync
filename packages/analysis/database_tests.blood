@@ -1,0 +1,30 @@
+namespace deadlock.analysis
+
+test "database rows decode as JSON and errors have a context" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let database = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 128, threads: 1 })?
+        defer AnalysisDatabase.close(move database)
+        database.run("CREATE TABLE a AS SELECT i::UBIGINT AS i FROM range(3) AS t(i)")?
+        let total: u64 = 0
+        for row in database.query_rows("SELECT i FROM a WHERE i > $$low;", bind_parameters([("low", .Signed(0))]))? {
+            total += deadlock.data.integer(row, "i")?
+        }
+        assert total == 3
+        assert database.count("SELECT count(*) FROM a", bind_parameters([]))? == 3
+        let refused = try {
+            database.run("SELECT absent FROM a")?
+            ""
+        } catch { problem => problem.message }
+        assert refused.starts_with("Analysis database operation failed: Binder Error: ")
+        let attempts: u64 = 0
+        let result = try database.retry_transaction { =>
+            attempts += 1
+            .Err(deadlock.data.Error.new("Transaction conflict"))
+        }
+        assert result.is_err() && attempts == 4
+    }
+}
+
+test "extraction SQL has the fingerprint of the Rust build" {
+    assert extraction_sql_sha256() == "56f0e156e1bd97603beb9e251f2aa8d95bfac9cece8a45587d15ae18c3ff19f1"
+}

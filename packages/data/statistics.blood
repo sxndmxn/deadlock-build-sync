@@ -1,0 +1,34 @@
+namespace deadlock.data
+
+@derive(Copy, Eq)
+pub struct ObservationCounts {
+    pub matches: u64 = 0
+    pub wins: u64 = 0
+    pub losses: u64 = 0
+}
+
+/// Requires that wins and losses equal the match count.
+pub fn ObservationCounts.validate(counts: ObservationCounts) -> ObservationCounts fails { Error } {
+    let valid = counts.wins <= counts.matches && counts.matches - counts.wins == counts.losses
+    if !valid { fail Error.new("Observation wins and losses must equal the match count") }
+    counts
+}
+
+priv fn add_counts(first: u64, second: u64) -> u64 fails { Error } {
+    if second > std.u64.MAX - first { fail Error.new("Combined observation count exceeds 64 bits") }
+    first + second
+}
+
+pub fn ObservationCounts.add(first: ObservationCounts, second: ObservationCounts) -> ObservationCounts fails { Error } {
+    ObservationCounts {
+        matches: add_counts(first.matches, second.matches)?,
+        wins: add_counts(first.wins, second.wins)?,
+        losses: add_counts(first.losses, second.losses)?,
+    }
+}
+
+/// Converts a count to a floating point number without rounding.
+pub fn count_as_f64(count: u64) -> f64 fails { Error } {
+    if count > 9_007_199_254_740_992 { fail Error.new("Observation count exceeds the exact integer range") }
+    count.to_f64()
+}

@@ -1,0 +1,120 @@
+namespace deadlock.steam
+
+@derive(Eq)
+pub struct RestoreResult {
+    pub cache_path: str
+    pub source_directory: str
+    pub recovery_backup_directory: Option<str>
+}
+
+/// Restores the latest complete backup and first backs up the current cache.
+///
+/// Fails when no valid backup exists, ownership differs, or a guarded write fails.
+pub fn restore_latest(location: CacheLocation, state_directory: str) -> RestoreResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata, ProcessInspection } fails { deadlock.data.Error } {
+    restore_backup(location, state_directory, .None)?
+}
+
+/// Restore a specified backup or the latest committed installation.
+///
+/// Fails when the backup or the replacement fails validation.
+pub fn restore_backup(location: CacheLocation, state_directory: str, backup_id: Option<str>) -> RestoreResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata, ProcessInspection } fails { deadlock.data.Error } {
+    ProcessInspection.require_stopped()?
+    let lock = lock_cache(location, state_directory)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let source = latest_backup(location, state_directory, backup_id)?
+    let recovery: Option<str> = .None
+    let previous: Option<OriginalCache> = .None
+    if path_exists(location.cache_path)? {
+        let original = read_limited(location.cache_path, MAX_BINARY_BYTES)?
+        if original != source.cache.bytes {
+            let details = deadlock.data.Json.object([
+                ("operation", .Text("restore")),
+                ("replacement_sha256", .Text(source.cache.fingerprint())),
+                ("source_directory", .Text(source.directory.clone())),
+            ])
+            let backup = create_backup(location, original, state_directory, details)?
+            previous = .Some(OriginalCache { digest: deadlock.data.sha256(original), backup: backup.clone() })
+            recovery = .Some(move backup)
+            replace_cache(location, previous, source.cache.bytes)?
+        }
+    } else {
+        replace_cache(location, previous, source.cache.bytes)?
+    }
+    RestoreResult {
+        cache_path: location.cache_path.clone(), source_directory: source.directory.clone(), recovery_backup_directory: move recovery,
+    }
+}
+
+priv struct BackupSource {
+    directory: str
+    cache: SteamCache
+}
+
+priv struct BackupCandidate {
+    created: i64
+    directory: str
+    digest: str
+}
+
+/// Returns the manifest data of an eligible backup. Another backup gives `None`.
+priv fn read_candidate(directory: str, location: CacheLocation, is_specified: bool) -> Option<BackupCandidate>
+    needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let manifest = BackupManifest.read(directory)?
+    // A value that is not a text counts as a missing value.
+    let operation = manifest_detail(manifest, "operation")
+    let state = manifest_detail(manifest, "state")
+    let is_eligible = if is_specified {
+        (operation.is_none() || operation == .Some("install") || operation == .Some("restore") || operation == .Some("automatic_recovery"))
+            && (state.is_none() || state == .Some("aborted") || state == .Some("committed"))
+    } else {
+        operation == .Some("install") && state == .Some("committed")
+    }
+    if !is_eligible || !manifest.matches(location)? { return .None }
+    let created = try { std.time.parse_rfc3339(manifest.created_at)? } catch {
+        _ => fail deadlock.data.Error.new("Invalid backup creation time: ${manifest.created_at}")
+    }
+    deadlock.data.validate_sha256(manifest.cache_sha256, "Backup cache")?
+    .Some(BackupCandidate { created: created.ns, directory: directory.clone(), digest: manifest.cache_sha256.clone() })
+}
+
+/// Returns the complete backup of this destination with the latest creation time.
+priv fn latest_backup(location: CacheLocation, state_directory: str, backup_id: Option<str>) -> BackupSource
+    needs { std.sys.Fs, std.sys.Stdio } fails { deadlock.data.Error } {
+    if backup_id is .Some(identifier) {
+        if (std.path.file_name(identifier) ?? "") != identifier || identifier.is_empty() {
+            fail deadlock.data.Error.new("Specify one backup directory name")
+        }
+    }
+    let parent = backup_directory(state_directory, location)
+    let entries = try { std.sys.Fs.list(parent)? } catch { problem => fail system_error(problem) }
+    let candidates: Vec<BackupCandidate> = []
+    for entry in entries {
+        if backup_id is .Some(identifier) { if identifier != entry.name { continue } }
+        let path = std.path.join(parent, entry.name)
+        if !is_complete_backup(path) {
+            std.sys.Stdio.eprintln("Skipping incomplete backup $path")
+            continue
+        }
+        match (try read_candidate(path, location, backup_id.is_some())) {
+            .Ok(found) => { if found is .Some(candidate) { candidates.push(candidate.clone()) } }
+            .Err(problem) => std.sys.Stdio.eprintln("Skipping invalid backup $path: ${problem.message}"),
+        }
+    }
+    candidates.sort_by { first, second =>
+        if first.created == second.created { first.directory.cmp(second.directory) } else { first.created.cmp(second.created) }
+    }
+    while (try candidates.pop()).ok() is .Some(candidate) {
+        match (try read_cache(std.path.join(candidate.directory, CACHE_FILENAME))) {
+            .Ok(cache) => {
+                if cache.fingerprint() == candidate.digest {
+                    return BackupSource { directory: candidate.directory.clone(), cache: cache.clone() }
+                }
+                std.sys.Stdio.eprintln("Skipping backup with incorrect fingerprint: ${candidate.directory}")
+            }
+            .Err(problem) => std.sys.Stdio.eprintln("Skipping invalid backup ${candidate.directory}: ${problem.message}"),
+        }
+    }
+    fail deadlock.data.Error.new("No valid installation backup exists for this destination")
+}

@@ -1,0 +1,88 @@
+namespace deadlock.cli
+
+@derive(Copy, Eq, Show)
+pub enum StageState { Current, Stale, Missing, Malformed, Unavailable }
+
+pub fn StageState.name(state: StageState) -> str {
+    match state { .Current => "current", .Stale => "stale", .Missing => "missing", .Malformed => "malformed", .Unavailable => "unavailable" }
+}
+
+/// The state of the generated builds or of the installed builds.
+pub struct Stage {
+    pub name: str
+    pub state: StageState
+    pub detail: str
+}
+
+pub struct FreshnessReport {
+    /// 0 when both stages are current, 1 when a stage is malformed or unavailable, and 2 when a stage needs a new sync.
+    pub exit_code: u8
+    pub stages: Vec<Stage>
+}
+
+pub fn FreshnessReport.to_json(report: FreshnessReport) -> deadlock.data.Json {
+    let stages: Vec<deadlock.data.Json> = []
+    for stage in report.stages {
+        stages.push(deadlock.data.Json.object([
+            ("stage", deadlock.data.Json.text(stage.name)),
+            ("state", deadlock.data.Json.text(stage.state.name())),
+            ("detail", deadlock.data.Json.text(stage.detail)),
+        ]))
+    }
+    deadlock.data.Json.object([("stages", deadlock.data.Json.List(move stages))])
+}
+
+/// Reports whether the generated builds match the current game and whether Steam has them.
+/// The report describes unavailable API data and an unavailable cache location.
+pub fn build_freshness_report(directory: str, base_url: str, location: std.Result<deadlock.steam.CacheLocation, deadlock.data.Error>) -> FreshnessReport
+    needs { deadlock.input.HttpTransport, deadlock.data.Trace, std.sys.Fs, std.sys.Clock } {
+    let (builds, catalog) = check_builds(directory, base_url)
+    let installed = check_installed_cache(location, catalog)
+    let code: u8 = 0
+    for state in [builds.state, installed.state] {
+        if state is .Malformed || state is .Unavailable { code = 1 } else if code == 0 && !(state is .Current) { code = 2 }
+    }
+    FreshnessReport { exit_code: code, stages: [move builds, move installed] }
+}
+
+priv fn builds_stage(state: StageState, detail: str) -> Stage { Stage { name: "hero_builds", state, detail: detail.clone() } }
+priv fn cache_stage(state: StageState, detail: str) -> Stage { Stage { name: "installed_cache", state, detail: detail.clone() } }
+
+/// Checks the generated builds. The result has no catalog when the catalog cannot be read.
+priv fn check_builds(directory: str, base_url: str) -> (Stage, Option<deadlock.guides.HeroBuildCatalog>)
+    needs { deadlock.input.HttpTransport, deadlock.data.Trace, std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(directory, CATALOG_FILE)
+    if (try recover_artifacts(directory)) is .Err(problem) { return (builds_stage(.Unavailable, problem.message), .None) }
+    let kind = try { file_kind(path)? } catch { problem => return (builds_stage(.Unavailable, problem.message), .None) }
+    if kind is .None { return (builds_stage(.Missing, path), .None) }
+    if !(kind is .Some(found) && found is .File) { return (builds_stage(.Malformed, "Expected a regular catalog file at $path"), .None) }
+    let catalog = try { read_catalog(directory)? } catch { problem => return (builds_stage(.Malformed, problem.message), .None) }
+    let stage = match (try check_catalog(catalog, base_url)) {
+        .Err(problem) => builds_stage(.Unavailable, problem.message),
+        .Ok(.Stale(reason)) => builds_stage(.Stale, reason),
+        .Ok(.Current(_)) => builds_stage(.Current, "Validated ${catalog.heroes.len()} hero builds"),
+    }
+    (move stage, .Some(move catalog))
+}
+
+priv fn check_installed_cache(location: std.Result<deadlock.steam.CacheLocation, deadlock.data.Error>, catalog: Option<deadlock.guides.HeroBuildCatalog>) -> Stage
+    needs { std.sys.Fs } {
+    if location is .Err(problem) { return cache_stage(.Unavailable, problem.message) }
+    let .Some(builds) = catalog else { return cache_stage(.Missing, "No hero builds to compare") }
+    let .Ok(cache) = location else { return cache_stage(.Unavailable, "") }
+    let comparison = try { compare_installation(cache, builds)? } catch { problem => return cache_stage(.Malformed, problem.message) }
+    if !comparison.is_current { return cache_stage(.Stale, "Managed builds differ from the generated hero builds") }
+    if comparison.retained_heroes == 0 { return cache_stage(.Current, "Validated") }
+    cache_stage(.Current, "Validated. ${comparison.retained_heroes} other heroes keep managed builds from an earlier install")
+}
+
+priv fn compare_installation(location: deadlock.steam.CacheLocation, catalog: deadlock.guides.HeroBuildCatalog) -> deadlock.steam.ManagedBuildComparison
+    needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let snapshot = catalog_snapshot(catalog)
+    let expected: std.BTreeMap<deadlock.steam.BuildKey, deadlock.guides.BuildPresentation> = std.BTreeMap.new()
+    for build in catalog.heroes {
+        let presentation = deadlock.guides.build_hero_presentation(build, catalog, snapshot.snapshot_id, "Build Preview")?
+        expected.insert(deadlock.steam.BuildKey { hero_id: build.hero_id, path_id: build.path_id() }, move presentation)
+    }
+    deadlock.steam.compare_managed_builds(deadlock.steam.read_cache(location.cache_path)?, location.account_id, expected)?
+}

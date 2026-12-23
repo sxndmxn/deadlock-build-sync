@@ -1,0 +1,133 @@
+namespace deadlock.input
+
+pub const PATCH_FEED_PATH: str = "/v2/patches"
+
+priv struct DatedRow {
+    time: SourceTime
+    row: deadlock.data.Json
+}
+
+/// Returns true when the title or text of a feed post contains the word "update".
+///
+/// Game updates use this word, for example "Minor Update" and "City Never Sleeps".
+/// Hero release posts are stories without it.
+priv fn is_game_update(row: deadlock.data.Json) -> bool {
+    for name in ["title", "content"] {
+        if row.get(name) is .Some(value) && value.as_text() is .Some(text) && contains_update_word(text) { return true }
+    }
+    false
+}
+
+priv fn contains_update_word(text: str) -> bool {
+    let lowercase = std.text.ascii_lower_str(text)
+    let bytes = std.bytes.of_str(lowercase)
+    let start: u64 = 0
+    for index in 0..=bytes.len() {
+        if index < bytes.len() && is_letter_or_digit(bytes[index]) { continue }
+        if index - start == 6 && lowercase[start..index] == "update" { return true }
+        start = index + 1
+    }
+    false
+}
+
+priv fn request_current_patch(session: ApiSession) -> deadlock.data.Patch needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    parse_patch_feed(session.get(PATCH_FEED_PATH, [])?, .Some(session.options.as_of_timestamp))?
+}
+
+/// A malformed patch feed, or a feed without a valid patch before the optional cutoff, is an error.
+pub fn parse_patch_feed(response: deadlock.data.Json, as_of: Option<i64>) -> deadlock.data.Patch fails { deadlock.data.Error } {
+    let dated: Vec<DatedRow> = []
+    for row in patch_rows(response)? {
+        let time = parse_datetime(deadlock.data.text(row, "pub_date")?)?
+        if as_of is .Some(cutoff) && time.seconds > cutoff { continue }
+        dated.push(DatedRow { time, row: row.clone() })
+    }
+    // Hero release posts are not patches. Use the latest game update, or the latest post
+    // when the feed has no game update.
+    let latest: Option<u64> = .None
+    let latest_update: Option<u64> = .None
+    for index in 0..dated.len() {
+        if is_latest(dated, index, latest) { latest = .Some(index) }
+        if is_game_update(dated[index].row) && is_latest(dated, index, latest_update) { latest_update = .Some(index) }
+    }
+    let .Some(selected) = (if latest_update.is_some() { latest_update } else { latest }) else {
+        fail deadlock.data.Error.new("Patch response has no dated patch")
+    }
+    let row = dated[selected].row.clone()
+    let link = ""
+    if row.get("link") is .Some(value) && value.as_text() is .Some(text) { link = text.to_owned() }
+    let content = if row.get("content") is .Some(value) { normalize_content(value) } else { deadlock.data.Json.Null }
+    deadlock.data.Patch.from_post(deadlock.data.PatchPost {
+        // The patch type removes only ASCII white space.
+        title: trim_text(deadlock.data.text(row, "title")?),
+        start_timestamp: dated[selected].time.seconds,
+        published_at: deadlock.data.text(row, "pub_date")?.to_owned(),
+        source: deadlock.data.text(row, "source")?.to_owned(),
+        guid: normalize_guid(row)?,
+        link,
+        content_sha256: deadlock.data.fingerprint(content),
+    })?
+}
+
+/// Tells if the post is not older than the selected post. The last of equal posts is the latest.
+priv fn is_latest(dated: Vec<DatedRow>, index: u64, selected: Option<u64>) -> bool {
+    if selected is .Some(other) { dated[index].time >= dated[other].time } else { true }
+}
+
+priv fn patch_rows(response: deadlock.data.Json) -> Vec<deadlock.data.Json> fails { deadlock.data.Error } {
+    if !response.is_object() { return object_rows(response, "Patch")? }
+    for name in ["patches", "data"] {
+        if response.get(name) is .Some(rows) { return object_rows(rows, "Patch")? }
+    }
+    fail deadlock.data.Error.new("Patch response has no patch list")
+}
+
+priv fn parse_datetime(value: str) -> SourceTime fails { deadlock.data.Error } {
+    if parse_rfc3339(value) is .Some(time) { return time }
+    let .Some(time) = parse_utc_text(value) else { fail deadlock.data.Error.new("Patch timestamp is invalid: $value") }
+    time
+}
+
+/// Returns the GUID text, or the canonical JSON of a structured GUID.
+priv fn normalize_guid(row: deadlock.data.Json) -> str fails { deadlock.data.Error } {
+    if row.get("guid") is .Some(value) {
+        if value.as_text() is .Some(text) && !trim_text(text).is_empty() { return trim_text(text) }
+        if value.is_object() || value is .List(_) {
+            return deadlock.data.canonical_json(value).to_str() ?? ""
+        }
+    }
+    fail deadlock.data.Error.new("Patch post has no GUID")
+}
+
+priv fn normalize_content(value: deadlock.data.Json) -> deadlock.data.Json {
+    match value {
+        .Text(text) => .Text(normalize_cdn(text)),
+        .List(values) => .List([normalize_content(item) for item in values]),
+        .Object(members) => deadlock.data.Json.object([(member.key.clone(), normalize_content(member.value)) for member in members]),
+        _ => value.clone(),
+    }
+}
+
+/// Replaces the changing CDN hosts of Steam images with one stable host.
+priv fn normalize_cdn(value: str) -> str {
+    let lowercase = std.text.ascii_lower_str(value)
+    let output = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while (try lowercase.find_from("://", at)).ok() is .Some(index) {
+        let host_start = index + 3
+        at = host_start
+        for prefix in ["clan", "shared"] {
+            for provider in ["akamai", "fastly"] {
+                let host = "$prefix.$provider.steamstatic.com"
+                if lowercase[host_start..lowercase.len()].starts_with(host) {
+                    output.push(value[copied..host_start + prefix.len()])
+                    output.push(".cdn.steamstatic.com")
+                    copied = host_start + host.len()
+                }
+            }
+        }
+    }
+    output.push(value[copied..value.len()])
+    output
+}

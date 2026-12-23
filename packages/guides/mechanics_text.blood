@@ -1,0 +1,189 @@
+namespace deadlock.guides
+
+/// Cleans a JSON text. Another type gives an empty text.
+pub fn clean_mechanical_text(value: deadlock.data.Json) -> str {
+    if value.as_text() is .Some(text) { clean_text(text) } else { "" }
+}
+
+/// Decodes HTML references, removes markup and template tokens, and joins the words with one space.
+pub fn clean_text(text: str) -> str {
+    let decoded = unescape_html(remove_invalid_numeric_references(text))
+    let without_markup = replace_delimited(decoded, "<", ">") { _ => true }
+    let without_tokens = replace_delimited(without_markup, "{", "}") { token => is_token(token) }
+    join_words(without_tokens) { character => is_text_space(character) }
+}
+
+priv fn is_token(token: str) -> bool {
+    for index in 0..token.len() {
+        let byte = token.byte(index)
+        if !std.text.is_ascii_alnum(byte) && byte != '_' && byte != '.' && byte != ':' && byte != '-' { return false }
+    }
+    true
+}
+
+priv fn is_text_space(character: std.text.Char) -> bool {
+    std.text.is_whitespace(character) || character >= 0x1c && character <= 0x1f
+}
+
+/// One numeric reference: its size in bytes and its character. A reference without digits has no character.
+@derive(Copy)
+priv struct NumericReference {
+    length: u64
+    character: Option<u32>
+}
+
+/// Reads the numeric reference at the position of its `&#`.
+priv fn read_numeric_reference(text: str, start: u64) -> NumericReference {
+    let at = start + 2
+    let hexadecimal = at < text.len() && (text.byte(at) == 'x' || text.byte(at) == 'X')
+    if hexadecimal { at += 1 }
+    let radix: u64 = if hexadecimal { 16 } else { 10 }
+    let first = at
+    let number: u64 = 0
+    while at < text.len() {
+        let digit = digit_value(text.byte(at))
+        if digit >= radix { break }
+        // Each value above the Unicode range gives the same character.
+        if number < 0x11_0000 { number = number * radix + digit }
+        at += 1
+    }
+    let has_digits = at > first
+    if at < text.len() && text.byte(at) == ';' { at += 1 }
+    NumericReference { length: at - start, character: if has_digits { .Some(correct_reference(number)) } else { .None } }
+}
+
+/// Returns the value of a hexadecimal digit, or 255 for another byte.
+priv fn digit_value(byte: u8) -> u64 {
+    if std.text.is_ascii_digit(byte) { return (byte - '0').to_u64() }
+    if !std.text.is_ascii_hexdigit(byte) { return 255 }
+    (std.text.ascii_lower(byte) - 'a').to_u64() + 10
+}
+
+/// The characters of the references 0x80 to 0x9f, from the HTML standard. Zero keeps the number.
+const CONTROL_REFERENCES: [u32; 32] = [
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0,
+    0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+]
+
+/// Returns the character that the HTML standard gives a reference number.
+priv fn correct_reference(number: u64) -> u32 {
+    if number == 0 || number >= 0x11_0000 || number >= 0xd800 && number <= 0xdfff { return 0xfffd }
+    if number >= 0x80 && number <= 0x9f && CONTROL_REFERENCES[number - 0x80] != 0 {
+        return CONTROL_REFERENCES[number - 0x80]
+    }
+    number.to_u32()
+}
+
+priv fn remove_invalid_numeric_references(text: str) -> str {
+    let output = ""
+    let copied: u64 = 0
+    while (try text.find_from("&#", copied)).ok() is .Some(start) {
+        let reference = read_numeric_reference(text, start)
+        let end = start + reference.length
+        let valid = if reference.character is .Some(character) { !is_invalid_numeric_character(character) } else { true }
+        output.push(text[copied..if valid { end } else { start }])
+        copied = end
+    }
+    output.push(text[copied..])
+    output
+}
+
+priv fn is_invalid_numeric_character(character: u32) -> bool {
+    character >= 1 && character <= 8 || character == 11 || character >= 14 && character <= 31 || character == 127
+        || character >= 0xfdd0 && character <= 0xfdef || character & 0xffff >= 0xfffe
+}
+
+/// Decodes the HTML references of a text. An unknown reference stays unchanged.
+priv fn unescape_html(text: str) -> str {
+    let output = ""
+    let copied: u64 = 0
+    let from: u64 = 0
+    while (try text.find_from("&", from)).ok() is .Some(start) {
+        let expansion = ""
+        let end = if std.text.matches_at(text, start, "&#") {
+            let reference = read_numeric_reference(text, start)
+            if reference.character is .Some(character) { expansion.push_scalar(character) }
+            start + reference.length
+        } else {
+            read_named_reference(text, start, mut expansion)
+        }
+        if expansion.is_empty() {
+            from = start + 1
+        } else {
+            output.push(text[copied..start])
+            output.push(expansion)
+            copied = end
+            from = end
+        }
+    }
+    output.push(text[copied..])
+    output
+}
+
+/// The number of letters in the longest entity name and in the longest name without a semicolon.
+const MAXIMUM_ENTITY_NAME: u64 = 31
+const MAXIMUM_BARE_NAME: u64 = 6
+
+/// Reads the longest entity at the position of its `&`. Returns the end of the reference.
+priv fn read_named_reference(text: str, start: u64, mut expansion: str) -> u64 {
+    let first = start + 1
+    let end = first
+    while end < text.len() && end - first <= MAXIMUM_ENTITY_NAME && std.text.is_ascii_alnum(text.byte(end)) { end += 1 }
+    if end == first { return first }
+    if end < text.len() && text.byte(end) == ';' {
+        push_entity(text[first..end], mut expansion)
+        if !expansion.is_empty() { return end + 1 }
+    }
+    let last = if end - first < MAXIMUM_BARE_NAME { end } else { first + MAXIMUM_BARE_NAME }
+    for bare_end in first + 2..=last {
+        if is_bare_entity(text[first..bare_end]) {
+            push_entity(text[first..bare_end], mut expansion)
+            return bare_end
+        }
+    }
+    first
+}
+
+priv fn is_bare_entity(name: str) -> bool {
+    let .Some(at) = (try BARE_ENTITIES.find(" $name")).ok() else { return false }
+    std.text.is_ascii_space(BARE_ENTITIES.byte(at + 1 + name.len()))
+}
+
+/// Adds the characters of an entity. An unknown name adds nothing.
+priv fn push_entity(name: str, mut expansion: str) {
+    let key = " $name="
+    let .Some(found) = (try ENTITIES.find(key)).ok() else { return }
+    let at = found + key.len()
+    let character: u32 = 0
+    while true {
+        let byte = ENTITIES.byte(at)
+        let digit = digit_value(byte)
+        if digit < 16 {
+            character = character * 16 + digit.to_u32()
+        } else {
+            expansion.push_scalar(character)
+            if byte != '+' { return }
+            character = 0
+        }
+        at += 1
+    }
+}
+
+/// Replaces each nonempty delimited part that the test accepts with one space.
+priv fn replace_delimited(text: str, start: str, end: str, matches: str -> bool) -> str {
+    let output = ""
+    let copied: u64 = 0
+    while (try text.find_from(start, copied)).ok() is .Some(position) {
+        let content = position + start.len()
+        output.push(text[copied..position])
+        copied = content
+        if (try text.find_from(end, content)).ok() is .Some(limit) && limit > content && matches(text[content..limit].clone()) {
+            output.push(" ")
+            copied = limit + end.len()
+        } else {
+            output.push(start)
+        }
+    }
+    output.push(text[copied..])
+    output
+}

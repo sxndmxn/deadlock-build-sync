@@ -1,0 +1,247 @@
+namespace deadlock.analysis
+
+/// The API requires this number of matches for each ability order.
+const ABILITY_MINIMUM_MATCHES: u32 = 10
+const ABILITY_REQUEST_TASKS: u64 = 4
+
+/// Produces a main build and distinct supported variants for each active hero.
+///
+/// The test fold measures each build assembled from the other folds.
+/// The installed build uses all folds, so it uses all available matches.
+///
+/// Fails when the run, the analysis database, a model, or the API fails.
+pub fn produce_hero_builds(paths: RunPaths, resources: ExtractionResources, api_base_url: str, rules: deadlock.guides.BuildRules)
+    -> deadlock.guides.HeroBuildCatalog
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    rules.validate()?
+    let manifest = RunManifest.read(paths)?
+    let ranks = manifest.cohort.ranks()?
+    let as_of = deadlock.data.parse_timestamp(manifest.cohort.as_of)?
+    let patch = read_snapshot_patch(paths, as_of)?
+    let since = std.num.max(deadlock.data.parse_timestamp(manifest.cohort.since)?, patch.start_timestamp)
+    manifest.bind_requests(api_base_url, rules, since)?
+    let client_version = manifest.sources.client_version
+    let hero_assets = deadlock.data.read_json(paths.raw_file(HEROES_FILE))?
+    let heroes = read_hero_names(hero_assets)?
+    let api = build_api(api_base_url, ranks, client_version, as_of)?
+    let api_inputs = ApiInputs.read(paths.raw_file(API_INPUTS_FILE))?
+    let main_requests: Vec<AbilityRequest> = []
+    heroes.for_each { hero_id, _ => main_requests.push(AbilityRequest { hero_id }) }
+    record_orders(paths, mut manifest, mut api, mut api_inputs, main_requests)?
+    let development_failures = record_development_orders(paths, resources, mut manifest, main_requests, since)?
+    let local = assemble_from_database(paths, resources, ranks, heroes, VariantSelection.from_rules(rules))?
+    // A variant build needs the ability orders of the players who own its key item.
+    let variant_requests: Vec<AbilityRequest> = []
+    for build in local.assembled.builds {
+        if build.variant_id.is_some() { variant_requests.push(ability_request(build)) }
+    }
+    record_orders(paths, mut manifest, mut api, mut api_inputs, variant_requests)?
+    let asset_document = deadlock.data.read_json(paths.raw_file(ITEM_ASSETS_FILE))?
+    let .List(assets) = asset_document else { fail deadlock.data.Error.new("Item assets must be an array") }
+    api_inputs.validate_orders(assets)
+    let .Some(tag_assets) = api_inputs.build_tags else { fail deadlock.data.Error.new("Build tag assets were not requested") }
+    let tags = deadlock.guides.BuildTagCatalog.from_assets(tag_assets)?
+    let builds: Vec<deadlock.guides.HeroBuild> = []
+    for assembled in local.assembled.builds {
+        let build = assembled.clone()
+        deadlock.guides.assign_build_tags(mut build, api_inputs.ability_rows(ability_request(build)), assets, tags)?
+        if build.key_ability_name.is_none() {
+            build.key_ability_name = .Some(default_ability_name(build.hero_id, hero_assets, assets)?)
+        }
+        attach_item_imbues(mut build, local.imbues, assets)
+        attach_item_statistics(mut build, local.statistics)?
+        deadlock.guides.assign_build_focus(mut build, assets)?
+        builds.push(move build)
+    }
+    require_main_builds(heroes, builds)?
+    let catalog = deadlock.guides.HeroBuildCatalog {
+        schema_version: deadlock.guides.HERO_BUILD_SCHEMA_VERSION,
+        method: deadlock.guides.HERO_BUILD_METHOD,
+        rules: .Some(rules),
+        client_version,
+        patch: move patch,
+        cohort: deadlock.guides.BuildCohort {
+            minimum_badge: ranks.minimum.badge(),
+            maximum_badge: ranks.maximum.badge(),
+            since: manifest.cohort.since.clone(),
+            as_of: manifest.cohort.as_of.clone(),
+            player_matches: manifest.extraction_counts()?.player_matches,
+        },
+        counter_evidence: local.assembled.counter_evidence.clone(),
+        heroes: move builds,
+    }
+    catalog.validate()?
+    if !manifest.completed {
+        manifest.completed = true
+        manifest.write(paths)?
+    }
+    report_failed_orders(heroes, "main", api_inputs.failed_heroes(main_requests))
+    report_failed_orders(heroes, "variant", api_inputs.failed_heroes(variant_requests))
+    report_failed_orders(heroes, "development", development_failures)
+    catalog
+}
+
+/// The builds, the counter evidence, and the item data from the extracted matches.
+priv struct LocalBuilds {
+    assembled: AssembledHeroes
+    imbues: std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>
+    statistics: HeroItemStatistics
+}
+
+/// Reads the extracted matches and assembles the builds of each hero.
+priv fn assemble_from_database(paths: RunPaths, resources: ExtractionResources, ranks: deadlock.data.RankRange, heroes: std.BTreeMap<u64, str>, rule: VariantSelection)
+    -> LocalBuilds
+    needs { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    let (inputs, imbues, statistics) = read_local_inputs(paths, resources, ranks)?
+    LocalBuilds { assembled: assemble_hero_builds(inputs, heroes, rule)?, imbues: move imbues, statistics: move statistics }
+}
+
+/// Reads all database inputs. The database closes before the models use the memory.
+priv fn read_local_inputs(paths: RunPaths, resources: ExtractionResources, ranks: deadlock.data.RankRange)
+    -> (AssemblyInputs, std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>, HeroItemStatistics)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let database = open_run_database(paths, resources)?
+    defer AnalysisDatabase.close(move database)
+    let parameters = rank_parameters(ranks)
+    let inputs = load_assembly_inputs(database, parameters, paths)?
+    let imbues = read_imbues(database, parameters, false)?
+    let statistics = load_item_statistics(database, parameters)?
+    (move inputs, move imbues, move statistics)
+}
+
+priv fn require_incomplete(manifest: RunManifest) fails { deadlock.data.Error } {
+    if manifest.completed { fail deadlock.data.Error.new("The completed run lacks a request. Use a new --run-id") }
+}
+
+/// Requests the inputs that the record does not have, and records them.
+priv fn record_orders(paths: RunPaths, mut manifest: RunManifest, mut api: deadlock.input.DeadlockApi, mut inputs: ApiInputs, requests: [AbilityRequest])
+    needs { deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    let missing = inputs.missing_requests(requests, manifest.completed)
+    let needs_tags = inputs.build_tags.is_none()
+    if !needs_tags && missing.is_empty() { return }
+    require_incomplete(manifest)?
+    if needs_tags { inputs.record_tags(api.build_tags()?) }
+    inputs.record_orders(request_ability_orders(api, missing, manifest.ability_start)?)
+    inputs.write(paths.raw_file(API_INPUTS_FILE))?
+    manifest.checkpoint(paths, API_INPUTS_FILE)?
+}
+
+/// Requests the ability orders from several tasks.
+///
+/// An uncached request takes about 1 s. The client still starts at most one request
+/// in each request interval, so the tasks do not increase the request rate.
+///
+/// A failed request leaves the ability order of its build unset and prints a warning.
+/// The build keeps its items. When every request fails, the API is unavailable and the
+/// run stops.
+priv fn request_ability_orders(api: deadlock.input.DeadlockApi, requests: [AbilityRequest], since: i64) -> Vec<(AbilityRequest, AbilityOutcome)>
+    needs { deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    if requests.is_empty() { return [] }
+    std.sys.Stdio.eprintln("Requesting ability orders for ${requests.len()} builds")
+    let responses = std.tasks.for_n_bounded(requests.len(), ABILITY_REQUEST_TASKS) { index =>
+        try api.ability_order_stats(requests[index].hero_id, since, ABILITY_MINIMUM_MATCHES, requests[index].item_ids)
+    }
+    let results: Vec<(AbilityRequest, std.Result<Vec<deadlock.data.Json>, deadlock.data.Error>)> = []
+    let index: u64 = 0
+    for response in move responses {
+        results.push((requests[index].clone(), response))
+        index += 1
+    }
+    collect_orders(move results)?
+}
+
+/// Records the ability orders that end before the held-out test. The result has the heroes with failed requests.
+priv fn record_development_orders(paths: RunPaths, resources: ExtractionResources, mut manifest: RunManifest, requests: [AbilityRequest], since: i64) -> ItemSet
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    let cutoff = read_development_end(paths, resources)?
+    if manifest.development_end is .Some(saved) && saved != cutoff {
+        fail deadlock.data.Error.new("The development cutoff changed. Use a new --run-id")
+    }
+    manifest.development_end = .Some(cutoff)
+    let input_file = paths.raw_file(DEVELOPMENT_INPUTS_FILE)
+    let development = ApiInputs.read(input_file)?
+    let missing = development.missing_requests(requests, manifest.completed)
+    let requested = !missing.is_empty() && cutoff >= since
+    if requested || !is_regular_file(input_file) {
+        require_incomplete(manifest)?
+        if requested {
+            let api = build_api(manifest.api_origin, manifest.cohort.ranks()?, manifest.sources.client_version, cutoff)?
+            development.record_orders(request_ability_orders(api, missing, since)?)
+        }
+        development.write(input_file)?
+        manifest.checkpoint(paths, DEVELOPMENT_INPUTS_FILE)?
+    }
+    development.failed_heroes(requests)
+}
+
+priv fn read_development_end(paths: RunPaths, resources: ExtractionResources) -> i64
+    needs { deadlock.duckdb.Native, std.sys.Fs } fails { deadlock.data.Error } {
+    let database = open_run_database(paths, resources)?
+    defer AnalysisDatabase.close(move database)
+    database.count("SELECT floor(development_end)::BIGINT FROM split_boundaries", bind_parameters([]))?.to_i64()
+}
+
+/// Returns the ability order request of a build. Only a variant build filters by its key item.
+priv fn ability_request(build: deadlock.guides.HeroBuild) -> AbilityRequest {
+    AbilityRequest { hero_id: build.hero_id, item_ids: if build.variant_id.is_some() { [build.key_item_id] } else { [] } }
+}
+
+priv fn report_failed_orders(heroes: std.BTreeMap<u64, str>, group: str, failures: ItemSet) needs { std.sys.Stdio } {
+    let names: Vec<str> = []
+    for hero_id in failures.ids {
+        if heroes.get_cloned(hero_id) is .Some(name) { names.push(name) }
+    }
+    if failures.len() > 0 {
+        std.sys.Stdio.eprintln("The analysis omitted $group ability data for ${std.text.join(names, ", ")} because requests failed.")
+    }
+}
+
+priv fn require_main_builds(heroes: std.BTreeMap<u64, str>, builds: [deadlock.guides.HeroBuild]) fails { deadlock.data.Error } {
+    let present = ItemSet {}
+    for build in builds {
+        if build.variant_id.is_none() { present.insert(build.hero_id) }
+    }
+    let missing: Vec<str> = []
+    heroes.for_each { hero_id, name =>
+        if !present.contains(hero_id) { missing.push(name.clone()) }
+    }
+    if !missing.is_empty() { fail deadlock.data.Error.new("The catalog has no main build for ${std.text.join(missing, ", ")}") }
+}
+
+priv fn build_api(api_base_url: str, ranks: deadlock.data.RankRange, client_version: u64, as_of: i64) -> deadlock.input.DeadlockApi
+    needs { std.sys.Clock } fails { deadlock.data.Error } {
+    deadlock.input.DeadlockApi.new(deadlock.input.ApiOptions {
+        base_url: api_base_url.clone(), rank_range: ranks, client_version: .Some(client_version), as_of_timestamp: as_of,
+    })?
+}
+
+/// Uses the hero's first signature ability when no observed order identifies a key ability.
+priv fn default_ability_name(id: u64, heroes: deadlock.data.Json, assets: [deadlock.data.Json]) -> str fails { deadlock.data.Error } {
+    let missing = deadlock.data.Error.new("Missing first signature ability for hero $id")
+    let signature: Option<str> = .None
+    for hero in deadlock.data.array(heroes)? {
+        if member_integer(hero, "id") != .Some(id) { continue }
+        if hero.get("items") is .Some(items) { signature = member_text(items, "signature1") }
+        break
+    }
+    let .Some(class_name) = signature else { fail missing }
+    for asset in assets {
+        if !has_text(asset, "type", "ability") || !has_text(asset, "class_name", class_name) { continue }
+        if member_text(asset, "name") is .Some(name) && !deadlock.data.trim_text(name).is_empty() { return name }
+        break
+    }
+    fail missing
+}
+
+/// Reads the hero names. Source capture keeps only the active heroes, so every row is a hero to build.
+priv fn read_hero_names(document: deadlock.data.Json) -> std.BTreeMap<u64, str> fails { deadlock.data.Error } {
+    let .List(rows) = document else { fail deadlock.data.Error.new("Hero assets must be an array") }
+    let heroes: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    for row in rows { heroes.insert(deadlock.data.integer(row, "id")?, deadlock.data.text(row, "name")?.to_owned()) }
+    if heroes.is_empty() { fail deadlock.data.Error.new("Hero assets contain no active heroes") }
+    heroes
+}

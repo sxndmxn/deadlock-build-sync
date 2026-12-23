@@ -1,0 +1,19 @@
+namespace deadlock.input
+
+pub const DEFAULT_API_BASE_URL: str = "https://api.deadlock-api.com"
+
+/// The API allows about three requests a second. Every client of this package waits this long
+/// between requests.
+pub fn request_interval() -> std.time.Duration { std.time.millis(310) }
+
+pub struct ApiOptions {
+    pub base_url: str = DEFAULT_API_BASE_URL
+    pub rank_range: deadlock.data.RankRange = deadlock.data.RankRange {}
+    pub client_version: Option<u64> = .None
+    pub as_of_timestamp: i64
+}
+
+/// The default options, with the current time as the cutoff.
+pub fn ApiOptions.default() -> ApiOptions needs { std.sys.Clock } {
+    ApiOptions { as_of_timestamp: deadlock.data.current_timestamp() }
+}

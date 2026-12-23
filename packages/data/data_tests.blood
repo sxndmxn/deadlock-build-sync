@@ -1,0 +1,90 @@
+namespace deadlock.data
+
+test "ranks parse names, numbers, and old tier names" {
+    assert Rank.parse("Ritualist I")?.badge() == 61
+    assert Rank.parse("  archon_three ")?.badge() == 73
+    assert Rank.parse("eternus-5")?.label() == "Eternus V"
+    assert Rank.parse("115")?.command_text() == "eternus-v"
+    assert RankRange {}.label() == "Ritualist I–Eternus V"
+    for source in ["", "ritualist", "ritualist-0", "ritualist-seven", "nobody-i", "120", "67", "-61"] {
+        assert (try Rank.parse(source)).is_err()
+    }
+}
+
+test "timestamps convert between text and seconds" {
+    assert parse_timestamp("1970-01-02")? == 86400
+    assert parse_timestamp("2026-12-23T00:34:43+00:00")? == 1797986083
+    assert parse_timestamp("2026-12-22T16:34:43.9-08:00")? == 1797986083
+    assert parse_timestamp("2026-12-23T00:34:43")? == 1797986083
+    assert format_timestamp(1797986083)? == "2026-12-23T00:34:43+00:00"
+    assert basic_timestamp(1797986083) == "20261223T003443"
+    assert date_text("2026-12-22T23:59:59-08:00")? == "2026-12-23"
+    for source in ["", "today", "1969-12-31", "2026-13-01", "2026-02-30"] {
+        assert (try parse_timestamp(source)).is_err()
+    }
+}
+
+test "a patch keeps the identity of its post" {
+    let patch = Patch.from_post(PatchPost {
+        title: " Update ", start_timestamp: 5, published_at: "x", source: "steam", guid: "1", link: "l",
+        content_sha256: std.text.repeat("a", 64),
+    })?
+    assert patch.title == "Update"
+    let value = patch.to_json()
+    assert Patch.from_json(value)? == patch
+    value.set("extra", .Null)
+    assert (try Patch.from_json(value)).is_err()
+    patch.link = "other"
+    assert (try patch.validate()).is_err()
+}
+
+test "an atomic write replaces a file and leaves no temporary file" {
+    provide { std.sys.Host } {
+        let temporary = std.r#test.TempDir.with_prefix("data")?
+        let directory = temporary.path()
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let path = std.path.join(directory, "a/b.json")
+        atomic_write_json(path, Json.object([("a", Json.float(0.5))]))?
+        atomic_write_json(path, Json.object([("a", Json.float(1e-7))]))?
+        assert std.sys.Fs.read_text(path)? == "{\"a\":1e-07}\n"
+        assert std.sys.Fs.list(std.path.join(directory, "a"))?.len() == 1
+        assert file_sha256(path)? == sha256("{\"a\":1e-07}\n")
+        assert (try read_limited(path, 4, "large")).is_err()
+    }
+}
+
+priv fn run_traced_operations() -> u64 needs { Trace, std.sys.Clock } {
+    trace_operation("outer", .Some("command")) { =>
+        trace_operation("inner", .None) { => 1 } + 1
+    }
+}
+
+priv fn run_failing_operation() -> u64 needs { Trace, std.sys.Clock } fails { Error } {
+    trace_operation("failing", .None) { => fail Error.new("no") }
+}
+
+test "a trace records nested operations and failures" {
+    provide { std.sys.Host } {
+        let temporary = std.r#test.TempDir.with_prefix("trace")?
+        let directory = temporary.path()
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        provide { Trace.File } {
+            let session = TraceSession.start(directory, "build", true)?
+            assert run_traced_operations() == 2
+            assert (try run_failing_operation()).is_err()
+            session.finish(0)?
+            let summary = render_trace_summary(session.directory, 2)?
+            assert summary.contains("Mode: calls | Command: build | Status: success")
+            assert summary.contains("\nouter [")
+            assert summary.contains("\n  inner [")
+            assert summary.contains("1 additional spans omitted")
+            assert summary.contains("| 1 calls | failing")
+            assert render_trace_summary(session.directory, 9)?.contains("failing [0.000 ms, failure]")
+            for _ in 0..3 {
+                let next = TraceSession.start(directory, "build", false)?
+                next.finish(1)?
+            }
+            assert std.sys.Fs.list(directory)?.len() == 3
+        }
+    }
+}

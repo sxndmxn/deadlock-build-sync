@@ -1,0 +1,114 @@
+namespace deadlock.guides
+
+// The game command Compact All gave these sizes to installed builds on 2026-11-01.
+const MAXIMUM_COLUMNS: u64 = 6
+const ITEM_COLUMN_WIDTH: f32 = 81.75
+const CATEGORY_SIDE_PADDING: f32 = 12.0
+const MINIMUM_CATEGORY_WIDTH: f32 = 100.0
+const ITEM_ROW_HEIGHT: f32 = 120.0
+const CATEGORY_HEADER_HEIGHT: f32 = 42.75
+const EMPTY_WIDTH: f32 = 256.0
+const EMPTY_HEIGHT: f32 = 56.0
+
+/// The description of each counter panel. The tests confirmed the effects from 20 minutes.
+/// Catalog validation checks that each panel has tested run evidence.
+const COUNTER_PANEL_TEXT: str = "From midgame"
+
+/// Converts one hero build to the Steam presentation.
+///
+/// MAIN CORE holds the purchase order from left to right. TIER 1 to TIER 4 hold
+/// situational items for the matching shop tier.
+/// A build that violates the Steam presentation contract is an error.
+pub fn build_hero_presentation(
+    build: HeroBuild, catalog: HeroBuildCatalog, snapshot_id: str, persona: str,
+) -> BuildPresentation fails { deadlock.data.Error } {
+    let categories: Vec<PresentationCategory> = [
+        build_category(MAIN_CORE_PANEL, build.core, "Buy from left to right.", false)?,
+    ]
+    for panel in build.counters {
+        // A narrow panel shows only a short text without covering its items.
+        // The panel name states the condition, and the Markdown export states the evidence.
+        categories.push(build_category(panel.target.panel_name(), panel.items, COUNTER_PANEL_TEXT, true)?)
+    }
+    for tier in 1u8..=4 {
+        let items = build.situational.filter { item => item.tier == tier.to_u64() }
+        categories.push(build_category(tier_panel_name(tier), items, "", true)?)
+    }
+    let abilities: Option<PresentationAbilities> = if build.ability_ids.is_empty() {
+        .None
+    } else {
+        let source = if build.variant_id.is_some() { "from key item owners" } else { "at this rank" }
+        .Some(PresentationAbilities {
+            ability_ids: build.ability_ids.clone(),
+            annotation: "Order $source. Full matches: ${build.ability_matches}.",
+        })
+    }
+    BuildPresentation.new(PresentationContent {
+        hero_id: build.hero_id,
+        name: format_build_name(persona, display_title(build, catalog))?,
+        tag_ids: build.tag_ids,
+        description: describe_build(build, catalog, snapshot_id)?,
+        categories,
+        abilities,
+    })?
+}
+
+priv fn build_category(name: str, items: Vec<BuildItem>, description: str, optional: bool) -> PresentationCategory fails { deadlock.data.Error } {
+    let (width, height) = compact_category_size(items.len())
+    PresentationCategory {
+        name: name.clone(),
+        description: description.clone(),
+        width,
+        height,
+        optional,
+        items: [present_item(item)? for item in items],
+    }
+}
+
+priv fn present_item(item: BuildItem) -> PresentationItem fails { deadlock.data.Error } {
+    PresentationItem {
+        item_id: item.item_id,
+        name: item.name.clone(),
+        annotation: describe_item(item)?,
+        required_flex_slots: .None,
+        sell_priority: .None,
+        imbue_target_ability_id: if item.imbue_target is .Some(target) { .Some(target.ability_id) } else { .None },
+    }
+}
+
+/// Returns the width and height that the game command Compact All gives a category.
+///
+/// The game uses the fewest rows of at most six items.
+/// It then uses the fewest columns that hold the items in those rows.
+priv fn compact_category_size(item_count: u64) -> (f32, f32) {
+    if item_count == 0 { return (EMPTY_WIDTH, EMPTY_HEIGHT) }
+    let rows = (item_count + MAXIMUM_COLUMNS - 1) / MAXIMUM_COLUMNS
+    let columns = (item_count + rows - 1) / rows
+    let width = std.f32.fma(ITEM_COLUMN_WIDTH, columns.to_f32(), CATEGORY_SIDE_PADDING)
+    let height = std.f32.fma(ITEM_ROW_HEIGHT, rows.to_f32(), CATEGORY_HEADER_HEIGHT)
+    (if width < MINIMUM_CATEGORY_WIDTH { MINIMUM_CATEGORY_WIDTH } else { width }, height)
+}
+
+/// Shows the purchase target or the selection phase, the purchase rates, and the soul window.
+priv fn describe_item(item: BuildItem) -> str fails { deadlock.data.Error } {
+    let (win_rate, pick_rate) = item.describe_rates()?
+    let timing = if item.target_net_worth is .Some(target) { "TARGET NET WORTH: $target" } else { phase_label(item.phase_s) }
+    "$timing\nITEM WIN RATE: $win_rate\nPICK RATE: $pick_rate\nSOUL WINDOW: ${format_soul_window(item.soul_window)}"
+}
+
+/// Combines purchase guidance, evidence, and the complete managed trailer.
+priv fn describe_build(build: HeroBuild, catalog: HeroBuildCatalog, snapshot_id: str) -> str fails { deadlock.data.Error } {
+    let trailer = ManagedTrailer {
+        path_id: build.path_id(),
+        patch_title: catalog.patch.title.clone(),
+        snapshot_id: snapshot_id.clone(),
+    }.render()
+    let lines: Vec<str> = [play_around(build)?]
+    if ability_order(build) is .Some(sentence) { lines.push(sentence.clone()) }
+    lines.append_move(build_stats(build, catalog)?)
+    let description = "${std.text.join(lines, "\n")}\n\n$trailer"
+    if description.len() > MAXIMUM_DESCRIPTION_BYTES {
+        fail deadlock.data.Error.new("Build guidance and trailer exceed 1024 UTF-8 bytes")
+    }
+    description
+}

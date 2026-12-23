@@ -1,0 +1,142 @@
+namespace deadlock.guides
+
+priv fn sample_json() -> deadlock.data.Json fails { deadlock.data.Error } {
+    deadlock.data.parse_json(SAMPLE_CATALOG.replace("\n", ""))?
+}
+
+priv fn sample_catalog() -> HeroBuildCatalog fails { deadlock.data.Error } { HeroBuildCatalog.from_json(sample_json()?)? }
+
+/// Returns the decode or validation error of the sample catalog after one text replacement.
+priv fn error_after(from: str, to: str) -> str {
+    let source = SAMPLE_CATALOG.replace("\n", "")
+    if !source.contains(from) { return "the sample has no $from" }
+    try {
+        HeroBuildCatalog.from_json(deadlock.data.parse_json(source.replace(from, to))?)?.validate()?
+        ""
+    } catch { problem => problem.message.clone() }
+}
+
+test "a catalog keeps its bytes" {
+    let value = sample_json()?
+    let catalog = HeroBuildCatalog.from_json(value)?
+    catalog.validate()?
+    assert catalog.to_json() == value
+    assert deadlock.data.canonical_json(catalog.to_json()).to_str()? == SAMPLE_CATALOG.replace("\n", "")
+}
+
+test "optional fields follow the serialized contract" {
+    let catalog = sample_catalog()?
+    let build = catalog.heroes[0].clone()
+    build.ability_focus = .None
+    build.key_ability_name = .None
+    build.counters = []
+    build.generic = true
+    let value = build.to_json()
+    for name in ["ability_focus", "key_ability_name"] { assert required(value, name)?.is_null() }
+    for name in ["variant_id", "counters", "main_contrast"] { assert value.get(name).is_none() }
+    assert HeroBuild.from_json(value)? == build
+    value.remove("ability_focus")
+    value.set("main_contrast", .Null)
+    assert HeroBuild.from_json(value)? == build
+    value.set("counters", .Null)
+    assert (try HeroBuild.from_json(value)).is_err()
+}
+
+test "malformed fields fail" {
+    for (from, to, expected) in [
+        ("\"client_version\":77,", "", "missing field `client_version`"),
+        ("\"client_version\":77", "\"client_version\":\"77\"", "invalid type: string \"77\", expected u64"),
+        ("\"client_version\":77", "\"client_version\":77.0", "invalid type: floating point `77.0`, expected u64"),
+        ("\"minimum_badge\":61", "\"minimum_badge\":65536", "invalid value: integer `65536`, expected u16"),
+        ("\"tier\":1,", "\"tier\":256,", "invalid value: integer `256`, expected u8"),
+        ("\"power_spike_net_worth\":10400", "\"power_spike_net_worth\":4294967296", "invalid value: integer `4294967296`, expected u32"),
+        ("[1000,3000]", "[1000]", "invalid length 1, expected an array of length 2"),
+        ("[1000,3000]", "[1000,3000,1]", "invalid length 3, expected fewer elements in array"),
+        ("\"target\":\"weapon\"", "\"target\":\"melee\"", "unknown variant `melee`, expected one of `weapon`, `spirit`, `sustain`"),
+        ("\"main_matches\":100", "\"extra\":100", "unknown field `extra`, expected `main_matches` or `variant_matches`"),
+    ] {
+        assert error_after(from, to) == expected
+    }
+}
+
+test "validation refuses inconsistent catalogs" {
+    assert error_after("\"client_version\":77", "\"client_version\":78") == ""
+    for (from, to, expected) in [
+        ("purchase-windows-v2", "purchase-windows-v3", "Hero builds use another schema or method. Run deadlock-build-sync sync"),
+        ("\"schema_version\":13", "\"schema_version\":12", "Hero builds use another schema or method. Run deadlock-build-sync sync"),
+        ("\"variant_distinct_items\":1", "\"variant_distinct_items\":0", "Additional builds need at least one distinct item"),
+        ("\"variant_separation\":0.3", "\"variant_separation\":1.5", "The variant separation must be a share from 0 to 1"),
+        ("\"coefficient\":-0.01,", "\"coefficient\":-0.03,", "Counter evidence requires valid phases without a contradiction"),
+        ("Reference patch", "Other patch", "Patch identity does not match its fields"),
+        ("\"minimum_badge\":61", "\"minimum_badge\":116", "Hero build cohort has an invalid rank range"),
+        ("2026-10-11T", "2026-13-11T", "Hero build cohort has an invalid timestamp: Invalid ISO 8601 timestamp"),
+        ("\"variant_id\":\"item-10\"", "\"variant_id\":\"main\"", "Hero builds repeat a hero and build path pair"),
+        ("\"variant_id\":\"item-10\"", "\"variant_id\":\"Item\"", "Build variant requires 1 to 80 lowercase letters, digits, or hyphens"),
+        ("\"power_spike_net_worth\":10400", "\"power_spike_net_worth\":10401", "The power spike must match the key item purchase target"),
+        ("\"target_net_worth\":2500", "\"target_net_worth\":700", "Invalid CORE purchase target for Item 16 on Hero 1"),
+        ("\"player_matches\":120000", "\"player_matches\":999", "Item purchase statistics disagree across the hero cohort"),
+        ("\"player_matches\":120000", "\"player_matches\":11999", "Build 1-main exceeds the available hero matches or evaluation states"),
+        ("\"main_matches\":100", "\"main_matches\":19", "Build 1-item-10 has inconsistent comparison counts"),
+        ("\"supporting_item_ids\":[10]", "\"supporting_item_ids\":[16]", "Ability focus lacks a matching CORE imbue target"),
+        ("\"confidence\":\"strong\"", "\"confidence\":\"limited\"", "Build for Hero 1 has an inconsistent evaluation"),
+        ("\"item_id\":30", "\"item_id\":10", "Build for Hero 1 has an invalid counter panel"),
+        ("\"item_id\":17", "\"item_id\":16", "Build for Hero 1 has a repeated or invalid item"),
+        ("\"key_item_id\":10", "\"key_item_id\":17", "Build for Hero 1 has a key item outside CORE"),
+    ] {
+        assert error_after(from, to) == expected
+    }
+}
+
+test "an older catalog uses the earlier rules" {
+    let catalog = sample_catalog()?
+    assert catalog.selection_rules() == BuildRules {}
+    catalog.rules = .None
+    assert catalog.selection_rules().variant_distinct_items == 2
+    assert (try catalog.validate()).is_err()
+}
+
+test "the best build has the largest supported contrast" {
+    let catalog = sample_catalog()?
+    assert !catalog.heroes[0].is_best(catalog) && catalog.heroes[1].is_best(catalog)
+    let second = catalog.heroes[1].clone()
+    second.variant_id = .Some("item-11")
+    catalog.heroes.push(second.clone())
+    // The last build wins a tie.
+    assert !catalog.heroes[1].is_best(catalog) && second.is_best(catalog)
+    catalog.heroes[1].main_contrast = .None
+    catalog.heroes[2].main_contrast = .Some(BuildContrast { coefficient: 0.3, standard_error: 0.1, observations: 400 })
+    assert catalog.heroes[0].is_best(catalog) && !second.is_best(catalog)
+    catalog.heroes = [catalog.heroes[0].clone()]
+    assert !catalog.heroes[0].is_best(catalog)
+}
+
+test "items change in place" {
+    let build = sample_catalog()?.heroes[0].clone()
+    build.for_each_item_mut { mut item => item.cost += 1 }
+    let costs: Vec<u64> = []
+    build.for_each_item { item => costs.push(item.cost) }
+    assert costs == [801, 2401, 1601, 1601]
+}
+
+/// Finds the repository fixture from the repository root or from a workspace below it.
+priv fn read_fixture(name: str) -> HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    for root in ["", "../../../"] {
+        let path = "${root}tests/fixtures/$name"
+        if std.sys.Fs.exists(path) ?? false { return HeroBuildCatalog.read(path)? }
+    }
+    fail deadlock.data.Error.new("The fixture is absent: $name")
+}
+
+test "a catalog file has one round trip" {
+    provide { std.sys.Host } {
+        let catalog = read_fixture("imbue-catalog.json")?
+        assert catalog.schema_version == 5 && catalog.heroes[0].variant_id.is_none()
+        let temporary = std.r#test.TempDir.with_prefix("guides")?
+        let path = std.path.join(temporary.path(), "catalog.json")
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        catalog.write(path)?
+        assert HeroBuildCatalog.read(path)? == catalog
+        catalog.heroes = []
+        assert (try catalog.write(path)).is_err()
+    }
+}

@@ -1,0 +1,48 @@
+namespace deadlock.analysis
+
+/// Purchase counts for each hero and item, and the match count of each hero.
+pub struct HeroItemStatistics {
+    pub purchases: std.BTreeMap<(u64, u64), deadlock.guides.ItemStatistics>
+    pub hero_matches: std.BTreeMap<u64, u64>
+}
+
+/// Fails when the database query or a purchase count is invalid.
+pub fn load_item_statistics(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>) -> HeroItemStatistics
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let result = HeroItemStatistics { purchases: std.BTreeMap.new(), hero_matches: std.BTreeMap.new() }
+    for row in database.query_rows(SELECT_ITEM_STATISTICS, parameters)? {
+        let hero_id = deadlock.data.integer(row, "hero_id")?
+        let hero_matches = deadlock.data.integer(row, "hero_matches")?
+        result.hero_matches.insert(hero_id, hero_matches)
+        let statistics = deadlock.guides.ItemStatistics {
+            hero_matches,
+            buyer_matches: deadlock.data.integer(row, "buyer_matches")?,
+            buyer_wins: deadlock.data.integer(row, "buyer_wins")?,
+        }
+        if member_integer(row, "item_id") is .Some(item_id) {
+            statistics.validate()?
+            result.purchases.insert((hero_id, item_id), statistics)
+        }
+    }
+    result
+}
+
+/// Fails when a hero-specific build lacks purchase records.
+pub fn attach_item_statistics(mut build: deadlock.guides.HeroBuild, statistics: HeroItemStatistics) fails { deadlock.data.Error } {
+    let hero_id = build.hero_id
+    let generic = build.generic
+    let missing: Option<u64> = .None
+    build.for_each_item_mut { mut item =>
+        let counts = statistics.purchases.get_cloned((hero_id, item.item_id))
+        if counts is .None && generic {
+            counts = .Some(deadlock.guides.ItemStatistics {
+                hero_matches: statistics.hero_matches.get_cloned(hero_id) ?? 0, buyer_matches: 0, buyer_wins: 0,
+            })
+        }
+        if counts is .None && missing is .None { missing = .Some(item.item_id) }
+        item.statistics = counts
+    }
+    if missing is .Some(item_id) {
+        fail deadlock.data.Error.new("Missing purchase statistics for hero $hero_id and item $item_id")
+    }
+}

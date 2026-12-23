@@ -1,0 +1,5 @@
+Package {
+    name: "deadlock.guides"
+    version: "0.2.0"
+    deps: [Dep { name: "deadlock.data" }]
+}

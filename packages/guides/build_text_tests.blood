@@ -1,0 +1,40 @@
+namespace deadlock.guides
+
+test "show measured window endpoints" {
+    assert format_soul_window([1748, 2320]) == "1748-2320"
+    assert format_soul_window([1000, 3000]) == "1k-3k"
+    assert format_soul_window([0, 2000]) == "0k-2k"
+    assert format_soul_window([0, 0]) == "unavailable"
+}
+
+test "phases end at their landmark" {
+    assert phase_label(600) == "EARLY GAME" && phase_label(601) == "MID GAME"
+    assert phase_label(1500) == "MID GAME" && phase_label(1501) == "LATE GAME"
+}
+
+test "numbers round to the nearest even digit" {
+    assert fixed(0.25, 1) == "0.2" && fixed(0.35, 1) == "0.3" && fixed(1.005, 2) == "1.00"
+    assert signed_fixed(-0.04, 1) == "-0.0" && signed_fixed(0.0, 1) == "+0.0" && signed_fixed(0.05, 1) == "+0.1"
+}
+
+test "titles stay within the limit" {
+    assert format_build_title(.Some("Fire"), "Item") == "Fire + Item"
+    assert format_build_title(.None, "Item") == "Item"
+    assert format_build_title(.Some(std.text.repeat("é", 43)), "Item") == "${std.text.repeat("é", 43)} + Item"
+    assert format_build_title(.Some(std.text.repeat("é", 44)), "Item") == "Item"
+    assert format_build_name(" My\u{a0} name\n", " Build ")? == "My name | Build"
+    assert format_build_name("Name", std.text.repeat("b", 44))? == std.text.repeat("b", 44)
+    for (persona, build) in [(" ", "Build"), ("Name", " \u{2003}"), ("Name", std.text.repeat("b", 51))] {
+        assert (try format_build_name(persona, build)).is_err()
+    }
+}
+
+test "a marked title that is too long names the key item" {
+    let catalog = sample_catalog()?
+    let build = catalog.heroes[1].clone()
+    assert display_title(build, catalog) == "BEST Ability + Item 10"
+    build.title = std.text.repeat("t", 46)
+    assert display_title(build, catalog) == "BEST Item 10"
+    build.core[1].name = std.text.repeat("n", 46)
+    assert display_title(build, catalog) == build.title
+}

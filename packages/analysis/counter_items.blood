@@ -1,0 +1,311 @@
+namespace deadlock.analysis
+
+/// The standard deviation of the enemy spirit share is near 0.06.
+/// This factor gives the condition a standard deviation near 1.
+pub const CONDITION_SCALE: f64 = 16.0
+/// The smallest hero adoption at a counter phase for an item in a counter panel.
+const MINIMUM_PANEL_ADOPTION: f64 = 0.01
+
+/// The item class names of each counter group.
+///
+/// Experiments E6 and E9 in `docs/research-log.md` tested these groups on four patches.
+const WEAPON_COUNTERS: [str; 6] = [
+    "upgrade_regenerating_bullet_shield",
+    "upgrade_weapon_shielding",
+    "upgrade_improved_bullet_armor",
+    "upgrade_metal_skin",
+    "upgrade_deflecting_armor",
+    "upgrade_return_fire",
+]
+const SPIRIT_COUNTERS: [str; 2] = ["upgrade_spirit_bubble", "upgrade_tech_purge"]
+const SUSTAIN_COUNTERS: [str; 6] = [
+    "upgrade_healbane",
+    "upgrade_toxic_bullets",
+    "upgrade_rupture",
+    "upgrade_banshee_slugs",
+    "upgrade_inhibitor",
+    "upgrade_spirit_burn",
+]
+/// The healing and lifesteal item class names that define the enemy sustain condition.
+const SUSTAIN_ITEMS: [str; 14] = [
+    "upgrade_vampire",
+    "upgrade_health_stealing_magic",
+    "upgrade_damage_recycler",
+    "upgrade_siphon_bullets",
+    "upgrade_health_stimpak",
+    "upgrade_healing_booster",
+    "upgrade_restorative_locket",
+    "upgrade_health_nova",
+    "upgrade_healbuff",
+    "upgrade_rescue_beam",
+    "upgrade_lifestrike_gauntlets",
+    "upgrade_boxing_glove",
+    "upgrade_surging_power",
+    "upgrade_endurance",
+]
+
+/// The counter item groups that exist in the current shop.
+pub struct CounterGroups {
+    pub targets: Vec<deadlock.guides.CounterTarget> = []
+    /// The items of each group, in the order of the targets.
+    pub items: Vec<ItemSet> = []
+    /// The healing and lifesteal items that define the enemy sustain condition.
+    pub sustain_items: ItemSet
+}
+
+/// Finds the group items in the shop. Items that a patch removed are left out.
+/// The sustain group is left out when the shop has no sustain condition items.
+pub fn CounterGroups.from_catalog(catalog: ItemCatalog) -> CounterGroups {
+    let groups = CounterGroups { sustain_items: find_classes(catalog, SUSTAIN_ITEMS) }
+    groups.add(.Weapon, find_classes(catalog, WEAPON_COUNTERS))
+    groups.add(.Spirit, find_classes(catalog, SPIRIT_COUNTERS))
+    if groups.sustain_items.len() > 0 { groups.add(.Sustain, find_classes(catalog, SUSTAIN_COUNTERS)) }
+    groups
+}
+
+priv fn CounterGroups.add(mut groups: CounterGroups, target: deadlock.guides.CounterTarget, items: ItemSet) {
+    if items.len() == 0 { return }
+    groups.targets.push(target)
+    groups.items.push(items.clone())
+}
+
+priv fn find_classes(catalog: ItemCatalog, class_names: [str]) -> ItemSet {
+    let items = ItemSet {}
+    for item in catalog.items {
+        for name in class_names {
+            if name == item.class_name { items.insert(item.item_id) }
+        }
+    }
+    items
+}
+
+/// Returns the standardized enemy spirit share of each state.
+pub fn spirit_conditions(states: [LandmarkState], selected: [u64], spirit_mean: f64) -> Vec<f64> {
+    let values: Vec<f64> = []
+    for position in selected { values.push((states[position].enemy_spirit_share - spirit_mean) * CONDITION_SCALE) }
+    values
+}
+
+/// Fits one global model at one landmark with match conditions and item group interactions.
+///
+/// Each condition has one standardized value for each state. For each condition, the model adds
+/// a main term and one term for each group: the number of owned group items multiplied by the
+/// condition. A positive coefficient means that the group wins more when the condition is higher.
+/// The result holds the interactions of the first condition for each group, then of the next condition.
+///
+/// Fails when a condition has the wrong value count, or when the model fails.
+pub fn fit_group_interactions(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, groups: [ItemSet], conditions: [Vec<f64>], hero_terms: bool)
+    -> Vec<CoefficientEstimate> needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    for values in conditions {
+        if values.len() != selected.len() { fail deadlock.data.Error.new("Each condition requires one value for each state") }
+    }
+    let items = catalog.items.len()
+    let block = 1 + groups.len()
+    let heroes = ItemSet {}
+    let matches: Vec<u64> = []
+    for position in selected {
+        heroes.insert(states[position].hero_id)
+        matches.push(states[position].match_id)
+    }
+    let hero_base = COVARIATES + items + conditions.len() * block
+    let hero_block = 1 + conditions.len()
+    let width = hero_base
+    if hero_terms && heroes.len() > 1 { width += (heroes.len() - 1) * hero_block }
+    let penalty = std.Vec.filled<f64>(width, 1.0)
+    for index in COVARIATES..COVARIATES + items { penalty[index] = EffectPenalties {}.global_item }
+    let rows: Vec<FeatureRow> = []
+    for index in 0..selected.len() {
+        let state: LandmarkState = states[selected[index]]
+        let row = build_feature_row(state, catalog)
+        let owned: Vec<f64> = []
+        for group in groups {
+            let count: u64 = 0
+            for item in state.item_ids {
+                if group.contains(item) { count += 1 }
+            }
+            owned.push(count.to_f64())
+        }
+        for condition in 0..conditions.len() {
+            let value = conditions[condition][index]
+            let base = COVARIATES + items + condition * block
+            row.features.push((base, value))
+            for offset in 0..owned.len() {
+                if owned[offset] > 0.0 { row.features.push((base + 1 + offset, value * owned[offset])) }
+            }
+        }
+        // The first hero has no terms, because the common terms describe it.
+        let hero = find_position(heroes.ids, state.hero_id)
+        if hero_terms && hero > 0 {
+            let base = hero_base + (hero - 1) * hero_block
+            row.features.push((base, 1.0))
+            for condition in 0..conditions.len() { row.features.push((base + 1 + condition, conditions[condition][index])) }
+        }
+        rows.push(move row)
+    }
+    let fit = fit_ridge_logistic(rows, std.Vec.filled<f64>(width, 0.0), penalty)?
+    let estimates: Vec<CoefficientEstimate> = []
+    for condition in 0..conditions.len() {
+        for offset in 0..groups.len() {
+            let index = COVARIATES + items + condition * block + 1 + offset
+            estimates.push(CoefficientEstimate {
+                coefficient: fit.coefficients[index],
+                standard_error: fit.clustered_standard_error(index, rows, matches)?,
+            })
+        }
+    }
+    estimates
+}
+
+/// Returns the mean enemy spirit share of the states.
+pub fn mean_enemy_spirit_share(states: [LandmarkState], selected: [u64]) -> f64 {
+    let total = -0.0
+    for position in selected { total += states[position].enemy_spirit_share }
+    total / std.num.max(selected.len(), 1).to_f64()
+}
+
+/// Tests each counter group at each counter phase with all matches of the run.
+///
+/// The evidence keeps a group unless a phase contradicts its counter effect.
+/// The model has hero terms, so it compares players of the same hero (E31).
+///
+/// Fails when a model cannot be fitted.
+pub fn estimate_counter_evidence(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups)
+    -> Vec<deadlock.guides.CounterEvidence> needs { deadlock.math.Libm, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let supported: Vec<deadlock.guides.CounterEvidence> = []
+    for evidence in measure_counter_groups(table, selected, catalog, groups, true)? {
+        if evidence.is_supported() { supported.push(evidence.clone()) }
+    }
+    supported
+}
+
+/// The counter model of one phase.
+priv struct CounterPhaseFit {
+    observations: u64
+    interactions: Vec<CoefficientEstimate>
+}
+
+/// Measures each counter group at each counter phase, in the direction of its damage type.
+///
+/// The weapon group coefficient changes sign, because a low spirit share means more weapon damage.
+/// With hero terms, the model compares players of the same hero only.
+///
+/// Fails when a model cannot be fitted.
+pub fn measure_counter_groups(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups, hero_terms: bool)
+    -> Vec<deadlock.guides.CounterEvidence> needs { deadlock.math.Libm, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let spirit_mean = mean_enemy_spirit_share(table.rows, selected)
+    // The phases are independent, so each one uses its own task.
+    let fits = std.tasks.par_map_dynamic(LATE_PHASES, 1) { phase_s =>
+        try measure_counter_phase(table, selected, catalog, groups, phase_s, spirit_mean, hero_terms)
+    }
+    let phases: Vec<CounterPhaseFit> = []
+    for fit in move fits {
+        let .Some(phase) = (move fit)? else { return [] }
+        phases.push(phase)
+    }
+    let evidence: Vec<deadlock.guides.CounterEvidence> = []
+    for group in 0..groups.targets.len() {
+        let target = groups.targets[group]
+        let direction = if target is .Weapon { -1.0 } else { 1.0 }
+        // The sustain interactions follow the spirit interactions of all groups.
+        let column = if target is .Sustain { groups.targets.len() + group } else { group }
+        let tested: Vec<deadlock.guides.CounterPhase> = []
+        for index in 0..phases.len() {
+            tested.push(deadlock.guides.CounterPhase {
+                phase_s: LATE_PHASES[index],
+                coefficient: direction * phases[index].interactions[column].coefficient,
+                standard_error: phases[index].interactions[column].standard_error,
+                observations: phases[index].observations,
+            })
+        }
+        evidence.push(deadlock.guides.CounterEvidence { target, phases: move tested })
+    }
+    evidence
+}
+
+/// Fits the counter model of one phase. The result is missing when the phase has no states.
+priv fn measure_counter_phase(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups, phase_s: u64, spirit_mean: f64, hero_terms: bool)
+    -> Option<CounterPhaseFit> needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let positions = filter_states(table.rows, selected) { state => state.landmark_s == phase_s }
+    if positions.is_empty() { return .None }
+    let conditions: Vec<Vec<f64>> = [
+        spirit_conditions(table.rows, positions, spirit_mean),
+        enemy_item_conditions(table, positions, catalog, groups.sustain_items),
+    ]
+    let interactions = fit_group_interactions(table.rows, positions, catalog, groups.items, conditions, hero_terms)?
+    .Some(CounterPhaseFit { observations: positions.len(), interactions: move interactions })
+}
+
+/// Returns the standardized share of enemy item cost in the condition items, for each state.
+///
+/// The share divides the cost of condition items that the enemy players own at the landmark
+/// by the cost of all items that they own. A share describes the enemy build without its wealth.
+/// The states must belong to one landmark. The values have mean 0 and standard deviation 1.
+pub fn enemy_item_conditions(table: StateTable, selected: [u64], catalog: ItemCatalog, items: ItemSet) -> Vec<f64> {
+    let shares: Vec<f64> = []
+    let sum = -0.0
+    for position in selected {
+        let total: f64 = 0.0
+        let owned: f64 = 0.0
+        for id in table.inventories[table.rows[position].enemy_inventory] {
+            let .Some(column) = catalog.column(id) else { continue }
+            let cost = catalog.items[column].cost.to_f64()
+            total += cost
+            if items.contains(id) { owned += cost }
+        }
+        let share = owned / std.f64.max(total, 1.0)
+        shares.push(share)
+        sum += share
+    }
+    let count = std.num.max(shares.len(), 1).to_f64()
+    let mean = sum / count
+    let spread = -0.0
+    for share in shares { spread += (share - mean) * (share - mean) }
+    let deviation = std.f64.max(std.f64.sqrt(spread / count), 1e-9)
+    for index in 0..shares.len() { shares[index] = (shares[index] - mean) / deviation }
+    shares
+}
+
+/// Selects the counter items that this hero buys, for each group with run evidence.
+///
+/// A panel holds group items outside CORE with a hero adoption of at least 1% at a counter phase.
+/// The panel orders items by adoption and holds at most four items.
+pub fn select_counter_panels(build: deadlock.guides.HeroBuild, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, groups: CounterGroups, evidence: [deadlock.guides.CounterEvidence])
+    -> Vec<deadlock.guides.CounterPanel> {
+    let core = ItemSet {}
+    for item in build.core { core.insert(item.item_id) }
+    let panels: Vec<deadlock.guides.CounterPanel> = []
+    for index in 0..groups.targets.len() {
+        let target = groups.targets[index]
+        let has_evidence = false
+        for group in evidence { has_evidence = has_evidence || group.target == target }
+        if !has_evidence { continue }
+        let candidates: Vec<deadlock.guides.BuildItem> = []
+        for id in groups.items[index].ids {
+            if core.contains(id) { continue }
+            if select_counter_item(build.hero_id, id, table, catalog, medians) is .Some(item) { candidates.push(item) }
+        }
+        candidates.sort_by { first, second =>
+            let order = compare_floats(second.adoption, first.adoption)
+            if order is .Equal { first.item_id.cmp(second.item_id) } else { order }
+        }
+        let items = candidates.slice(0, std.num.min(candidates.len(), deadlock.guides.MAXIMUM_COUNTER_ITEMS))
+        if !items.is_empty() { panels.push(deadlock.guides.CounterPanel { target, items: move items }) }
+    }
+    panels
+}
+
+/// Describes the item at the counter phase where this hero owns it most often.
+priv fn select_counter_item(hero_id: u64, item_id: u64, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>)
+    -> Option<deadlock.guides.BuildItem> {
+    let best: Option<deadlock.guides.BuildItem> = .None
+    let best_adoption: f64 = 0.0
+    for phase in LATE_PHASES {
+        let .Some(item) = describe_item(hero_id, item_id, phase, table, catalog, medians) else { continue }
+        if item.adoption < MINIMUM_PANEL_ADOPTION { continue }
+        if best is .None || !(compare_floats(item.adoption, best_adoption) is .Less) {
+            best_adoption = item.adoption
+            best = .Some(item)
+        }
+    }
+    best
+}

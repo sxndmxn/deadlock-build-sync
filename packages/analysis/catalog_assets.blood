@@ -1,0 +1,42 @@
+namespace deadlock.analysis
+
+/// Checks the selected builds against the assets of the same client version.
+///
+/// Fails for unknown assets, invalid imbues or unaffordable purchase targets.
+pub fn validate_catalog_assets(catalog: deadlock.guides.HeroBuildCatalog, assets: [deadlock.data.Json]) fails { deadlock.data.Error } {
+    // This also guarantees that CORE items are distinct before replaying purchases.
+    catalog.validate()?
+    let rows: Vec<deadlock.data.Json> = []
+    for row in assets {
+        if is_shop_item(row) { rows.push(row.clone()) }
+    }
+    validate_shop(rows)?
+    let items: Vec<ItemAsset> = []
+    for row in rows { items.push(ItemAsset.from_shop_row(row)?) }
+    let shop = ItemCatalog.new(move items)?
+    let problems: Vec<str> = []
+    for hero in catalog.heroes {
+        let name = hero.hero_name.clone()
+        let allowed = deadlock.guides.hero_ability_ids(hero.hero_id, assets)
+        let valid_order = hero.ability_ids.is_empty() || deadlock.guides.is_complete_ability_order(hero.ability_ids)
+        for id in hero.ability_ids { valid_order = valid_order && allowed.contains(id) }
+        if !valid_order { problems.push("Invalid ability order for $name") }
+        let valid_items = true
+        hero.for_each_item { item =>
+            let known = if shop.asset(item.item_id) is .Some(asset) {
+                asset.cost == item.cost && asset.tier == item.tier && asset.item_name == item.name
+            } else { false }
+            if !known {
+                valid_items = false
+                problems.push("Invalid shop item ${item.item_id} for $name")
+            }
+            if item.imbue_target is .Some(target) && !is_current_target(hero.hero_id, item.item_id, target.ability_id, assets) {
+                problems.push("Invalid imbue ability ${target.ability_id} for item ${item.item_id} on $name")
+            }
+        }
+        if valid_items && catalog.schema_version >= 12 && (try validate_purchase_order(hero.core, shop)).err() is .Some(problem) {
+            problems.push(problem.context(name).message.clone())
+        }
+    }
+    if !problems.is_empty() { fail deadlock.data.Error.new(std.text.join(problems, "\n")) }
+}

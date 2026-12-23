@@ -1,0 +1,157 @@
+/// The assembly and the held-out tests of all heroes from the extracted matches.
+namespace deadlock.analysis
+
+/// The builds and the counter evidence of a run.
+pub struct AssembledHeroes {
+    pub builds: Vec<deadlock.guides.HeroBuild> = []
+    pub counter_evidence: Vec<deadlock.guides.CounterEvidence> = []
+}
+
+/// The builds that the development fold selected for one hero, and the held-out test of each build.
+priv struct TestedHero {
+    hero_id: u64
+    variants: Vec<ItemVariant>
+    /// The test of the main build is the first test.
+    tests: Vec<BuildTest>
+}
+
+/// Assembles the builds of each hero and adds counter panels for groups that pass the run test.
+///
+/// Fails when a model fails or a hero cannot be assembled.
+pub fn assemble_hero_builds(inputs: AssemblyInputs, heroes: std.BTreeMap<u64, str>, rule: VariantSelection) -> AssembledHeroes
+    needs { deadlock.math.Libm, std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
+    let states: [LandmarkState] = inputs.states.rows
+    let development_effects = estimate_development_effects(inputs)?
+    let positions: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
+    let hero_ids: Vec<u64> = []
+    heroes.for_each { hero_id, _ => hero_ids.push(hero_id) }
+    for hero_id in hero_ids { positions.insert(hero_id, select_states(states) { state => state.hero_id == hero_id }) }
+    // The heroes are independent, so each one uses its own task.
+    let results = std.tasks.par_map_dynamic(hero_ids, 1) { hero_id =>
+        try test_hero(hero_id, inputs, positions.get_cloned(hero_id) ?? [], development_effects, rule)
+    }
+    let selected: Vec<TestedHero> = []
+    for index in 0..results.len() {
+        let name = heroes.get_cloned(hero_ids[index]) ?? ""
+        match results[index] {
+            .Ok(hero) => selected.push(hero.clone()),
+            .Err(problem) => fail problem.context("Cannot build $name"),
+        }
+    }
+    let tests: Vec<BuildTest> = []
+    for hero in selected {
+        for estimate in hero.tests { tests.push(estimate.clone()) }
+    }
+    shrink_evaluations(mut tests, false)
+    shrink_evaluations(mut tests, true)
+    let effects = estimate_all_effects(inputs)?
+    let builds: Vec<deadlock.guides.HeroBuild> = []
+    for hero in selected {
+        let name = heroes.get_cloned(hero.hero_id) ?? ""
+        let own = positions.get_cloned(hero.hero_id) ?? []
+        for build in refit_hero(hero, name, inputs, own, effects, tests, rule)? {
+            if build.main_contrast is .Some(contrast) && contrast.is_worse() {
+                let z = std.text.fmt_f64_fixed_ties_even(contrast.z(), 1)
+                std.sys.Stdio.eprintln("Removed an additional build for ${build.hero_name}: item ${build.key_item_id} (tests worse than the main build, z=$z)")
+                continue
+            }
+            builds.push(build.clone())
+        }
+    }
+    std.sys.Stdio.eprintln("Testing counter item groups")
+    let groups = CounterGroups.from_catalog(inputs.catalog)
+    let evidence = estimate_counter_evidence(inputs.states, all_states(states), inputs.catalog, groups)?
+    for index in 0..builds.len() {
+        let panels = select_counter_panels(builds[index], effects, inputs.catalog, inputs.medians, groups, evidence)
+        builds[index].counters = move panels
+    }
+    AssembledHeroes { builds: move builds, counter_evidence: move evidence }
+}
+
+/// Selects the builds of one hero from the development fold and tests them on the test fold.
+priv fn test_hero(hero_id: u64, inputs: AssemblyInputs, own: [u64], effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, rule: VariantSelection) -> TestedHero
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let states: [LandmarkState] = inputs.states.rows
+    let held_out = filter_states(states, own) { state => state.is_test() }
+    let selected = select_development_builds(hero_id, states, own, effects, inputs.catalog, inputs.development_medians, rule)?
+    let main_sets: Vec<PhaseSet> = if selected.main is .Some(build) { build.phase_sets.clone() } else { [] }
+    let main_test = evaluate_build(states, held_out, main_sets, inputs.catalog)?
+    let tests: Vec<BuildTest> = [
+        BuildTest { hero_id, key_item: .None, evaluation: main_test.evaluation.clone(), influences: main_test.influences.clone() },
+    ]
+    for variant in selected.variants {
+        let result = evaluate_build(states, held_out, variant.build.phase_sets, inputs.catalog)?
+        let contrast = evaluate_contrast(states, held_out, main_sets, variant.build.phase_sets, inputs.catalog)?
+        tests.push(BuildTest {
+            hero_id, key_item: .Some(variant.build.key_item_id), evaluation: result.evaluation.clone(), contrast, influences: result.influences.clone(),
+        })
+    }
+    // The order of the tests sets the order of the pooled sums.
+    tests.sort_by { first, second => (first.key_item ?? 0).cmp(second.key_item ?? 0) }
+    TestedHero { hero_id, variants: selected.variants.clone(), tests: move tests }
+}
+
+priv fn find_test(tests: [BuildTest], hero_id: u64, key_item: Option<u64>) -> u64 fails { deadlock.data.Error } {
+    for index in 0..tests.len() {
+        if tests[index].hero_id == hero_id && tests[index].key_item == key_item { return index }
+    }
+    fail deadlock.data.Error.new("Missing development evaluation")
+}
+
+/// Assembles the installed builds of one hero from all folds.
+priv fn refit_hero(hero: TestedHero, name: str, inputs: AssemblyInputs, own: [u64], effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, tests: [BuildTest], rule: VariantSelection)
+    -> Vec<deadlock.guides.HeroBuild> needs { deadlock.math.Libm, std.sys.Stdio } fails { deadlock.data.Error } {
+    let hero_id = hero.hero_id
+    let assembly = refit_builds(hero_id, inputs.states.rows, own, effects, inputs.catalog, inputs.medians, rule, hero.variants)?
+    for (item, gate) in assembly.dropped {
+        std.sys.Stdio.eprintln("Removed an additional build for $name. Item $item failed the ${gate.name()} check.")
+    }
+    let observations: u64 = 0
+    for phase in PHASES {
+        if effects.get_view((hero_id, phase)) is .Some(phase_effects) { observations = std.num.max(observations, phase_effects.observations) }
+    }
+    let main_test = find_test(tests, hero_id, .None)?
+    let main = create_hero_build(hero_id, name, assembly.main, tests[main_test].evaluation, observations, .None)
+    main.generic = assembly.generic
+    let builds: Vec<deadlock.guides.HeroBuild> = [move main]
+    for variant in assembly.variants {
+        let item = variant.build.key_item_id
+        let position = find_test(tests, hero_id, .Some(item))?
+        let build = create_hero_build(hero_id, name, variant.build, tests[position].evaluation, variant.owners, .Some("item-$item"))
+        build.main_contrast = tests[position].contrast.clone()
+        builds.push(move build)
+    }
+    std.sys.Stdio.eprintln("Selected ${builds.len()} builds for $name")
+    builds
+}
+
+priv fn create_hero_build(hero_id: u64, hero_name: str, build: AssembledBuild, evaluation: deadlock.guides.BuildEvaluation, observations: u64, variant_id: Option<str>)
+    -> deadlock.guides.HeroBuild {
+    let spike: u64 = 0
+    for item in build.core {
+        if item.item_id == build.key_item_id {
+            spike = item.target_net_worth ?? 0
+            break
+        }
+    }
+    deadlock.guides.HeroBuild {
+        generic: false,
+        hero_id,
+        hero_name: hero_name.clone(),
+        variant_id: variant_id.clone(),
+        power_spike_net_worth: spike,
+        title: "",
+        tag_ids: [0, 0, 0],
+        key_ability_name: .None,
+        ability_focus: .None,
+        core: build.core.clone(),
+        situational: build.situational.clone(),
+        key_item_id: build.key_item_id,
+        ability_ids: [],
+        ability_matches: 0,
+        evaluation: evaluation.clone(),
+        observations,
+        counters: [],
+        main_contrast: .None,
+    }
+}

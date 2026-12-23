@@ -1,0 +1,228 @@
+namespace deadlock.analysis
+
+const MAXIMUM_ITERATIONS: u64 = 30
+const CONVERGENCE_STEP: f64 = 1e-7
+
+/// The Hessian and its Cholesky factor of one fit must fit in this size.
+const MATRIX_BUDGET: u64 = 536_870_912
+
+/// One observation with sparse feature values and a binary outcome.
+pub struct FeatureRow {
+    pub features: Vec<(u64, f64)>
+    pub label: f64
+}
+
+/// One fitted coefficient with its match-clustered standard error.
+@derive(Copy)
+pub struct CoefficientEstimate {
+    pub coefficient: f64
+    pub standard_error: f64
+}
+
+/// Coefficients and the penalized Hessian at the solution.
+pub struct RidgeFit {
+    pub coefficients: Vec<f64>
+    priv hessian: Vec<f64>
+}
+
+pub fn check_matrix_budget(width: u64) fails { deadlock.data.Error } {
+    // A width above this value cannot fit, and its square can exceed 64 bits.
+    if width > 65_536 || width * width * 16 > MATRIX_BUDGET {
+        fail deadlock.data.Error.new("Regression matrices exceed the 512 MiB limit")
+    }
+}
+
+/// Returns the standard error of one coefficient when rows in the same cluster are dependent.
+///
+/// Each cluster adds the square of its summed score, projected on one row of the inverse Hessian.
+/// The clusters must be independent of each other. A match is one cluster.
+///
+/// Fails when the cluster count differs from the row count,
+/// or when the Hessian is not positive definite.
+pub fn RidgeFit.clustered_standard_error(fit: RidgeFit, index: u64, rows: [FeatureRow], clusters: [u64]) -> f64
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    influence_error(fit.match_influences(index, rows, clusters)?)
+}
+
+/// The square root of the sum of the squared match influences.
+pub fn influence_error(influences: std.BTreeMap<u64, f64>) -> f64 { std.f64.sqrt(sum_squares(influences)) }
+
+pub fn sum_squares(influences: std.BTreeMap<u64, f64>) -> f64 {
+    let total = -0.0
+    influences.for_each { _, value => total += value * value }
+    total
+}
+
+pub fn RidgeFit.match_influences(fit: RidgeFit, index: u64, rows: [FeatureRow], clusters: [u64]) -> std.BTreeMap<u64, f64>
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    if rows.len() != clusters.len() { fail deadlock.data.Error.new("Each row requires one cluster") }
+    let width = fit.coefficients.len()
+    let unit = std.Vec.filled<f64>(width, 0.0)
+    unit[index] = 1.0
+    let projection = solve_cholesky(fit.hessian, width, unit)?
+    let sums: std.BTreeMap<u64, f64> = std.BTreeMap.new()
+    for row in 0..rows.len() {
+        let residual = rows[row].label - logistic(score_row(rows[row], fit.coefficients))
+        let influence = residual * score_row(rows[row], projection)
+        add_influence(mut sums, clusters[row], influence)
+    }
+    sums
+}
+
+/// Adds a value to the sum of a match.
+pub fn add_influence(mut sums: std.BTreeMap<u64, f64>, key: u64, value: f64) {
+    sums.insert(key, (sums.get_cloned(key) ?? 0.0) + value)
+}
+
+priv fn score_row(row: FeatureRow, coefficients: [f64]) -> f64 {
+    let score = -0.0
+    for (index, value) in row.features { score += coefficients[index] * value }
+    score
+}
+
+/// Fits a logistic regression with the penalty `0.5 * sum(penalty * (b - prior)^2)`.
+///
+/// The penalty pulls each coefficient toward its prior value. A larger penalty pulls harder.
+///
+/// Fails for inconsistent dimensions, a feature index outside the width,
+/// or a Hessian that is not positive definite.
+pub fn fit_ridge_logistic(rows: [FeatureRow], prior: [f64], penalty: [f64]) -> RidgeFit
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let selected: Vec<u64> = []
+    for index in 0..rows.len() { selected.push(index) }
+    fit_selected_rows(rows, selected, prior, penalty)?
+}
+
+/// Fits the selected rows, as `fit_ridge_logistic` does.
+pub fn fit_selected_rows(rows: [FeatureRow], selected: [u64], prior: [f64], penalty: [f64]) -> RidgeFit
+    needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let width = prior.len()
+    let valid = penalty.len() == width && width != 0
+    for value in prior { valid = valid && value.is_finite() }
+    for value in penalty { valid = valid && value.is_finite() && value > 0.0 }
+    if !valid { fail deadlock.data.Error.new("Ridge penalty requires one positive value for each coefficient") }
+    for row in selected {
+        let label = rows[row].label
+        valid = valid && (label == 0.0 || label == 1.0)
+        for (index, value) in rows[row].features { valid = valid && index < width && value.is_finite() }
+    }
+    if !valid { fail deadlock.data.Error.new("Feature index exceeds the coefficient count") }
+    check_matrix_budget(width)?
+    let coefficients: Vec<f64> = prior.to_vec()
+    let hessian = std.Vec.filled<f64>(width * width, 0.0)
+    for _ in 0..MAXIMUM_ITERATIONS {
+        let gradient = accumulate_derivatives(rows, selected, coefficients, prior, penalty, mut hessian)
+        let step = solve_cholesky(hessian, width, gradient)?
+        let largest = 0.0
+        for value in step { largest = std.f64.max(largest, std.f64.abs(value)) }
+        if largest < CONVERGENCE_STEP { return RidgeFit { coefficients: move coefficients, hessian: move hessian } }
+        let loss = penalized_loss(rows, selected, coefficients, prior, penalty)
+        let slope = -0.0
+        for index in 0..width { slope += gradient[index] * step[index] }
+        let scale = 1.0
+        let candidate = std.Vec.filled<f64>(width, 0.0)
+        loop {
+            for index in 0..width { candidate[index] = std.f64.fma(-scale, step[index], coefficients[index]) }
+            let next = penalized_loss(rows, selected, candidate, prior, penalty)
+            let limit = std.f64.fma(8.0 * std.f64.EPSILON, loss, std.f64.fma(0.0001 * scale, -slope, loss))
+            if next.is_finite() && next <= limit {
+                coefficients = move candidate
+                break
+            }
+            scale *= 0.5
+            if scale < 1e-10 { fail deadlock.data.Error.new("Ridge line search failed to decrease loss") }
+        }
+    }
+    fail deadlock.data.Error.new("Ridge logistic regression did not converge")
+}
+
+/// Kahan summation preserves small changes in the total loss near the minimum.
+@derive(Copy)
+priv struct KahanSum {
+    total: f64 = 0.0
+    correction: f64 = 0.0
+}
+
+priv fn KahanSum.add(mut sum: KahanSum, term: f64) {
+    let corrected = term - sum.correction
+    let next = sum.total + corrected
+    sum.correction = (next - sum.total) - corrected
+    sum.total = next
+}
+
+priv fn penalized_loss(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64]) -> f64
+    needs { deadlock.math.Libm } {
+    let sum = KahanSum {}
+    for row in selected {
+        let score = score_row(rows[row], coefficients)
+        let margin = if rows[row].label > 0.5 { -score } else { score }
+        sum.add(std.f64.max(margin, 0.0) + deadlock.math.Libm.ln_1p(deadlock.math.Libm.exp(-std.f64.abs(margin))))
+    }
+    for index in 0..coefficients.len() {
+        let distance = coefficients[index] - prior[index]
+        sum.add(0.5 * penalty[index] * (distance * distance))
+    }
+    sum.total
+}
+
+/// Returns the logistic probability for a linear score.
+pub fn logistic(score: f64) -> f64 needs { deadlock.math.Libm } { 1.0 / (1.0 + deadlock.math.Libm.exp(-score)) }
+
+priv fn accumulate_derivatives(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64], mut hessian: [f64]) -> Vec<f64>
+    needs { deadlock.math.Libm } {
+    let width = coefficients.len()
+    for index in 0..hessian.len() { hessian[index] = 0.0 }
+    let gradient = std.Vec.filled<f64>(width, 0.0)
+    for row in selected {
+        let features: [(u64, f64)] = rows[row].features
+        let probability = logistic(score_row(rows[row], coefficients))
+        let residual = probability - rows[row].label
+        let weight = probability * (1.0 - probability)
+        for (first, first_value) in features {
+            gradient[first] += residual * first_value
+            let line = first * width
+            let factor = weight * first_value
+            for (second, second_value) in features { hessian[line + second] += factor * second_value }
+        }
+    }
+    for index in 0..width {
+        gradient[index] += penalty[index] * (coefficients[index] - prior[index])
+        hessian[index * width + index] += penalty[index]
+    }
+    gradient
+}
+
+priv fn solve_cholesky(matrix: [f64], width: u64, right: [f64]) -> Vec<f64> fails { deadlock.data.Error } {
+    let lower = std.Vec.filled<f64>(width * width, 0.0)
+    for row in 0..width {
+        let start = row * width
+        for column in 0..=row {
+            let other = column * width
+            let sum = -0.0
+            for index in 0..column { sum += lower[start + index] * lower[other + index] }
+            let value = matrix[start + column] - sum
+            if row == column {
+                if value <= 0.0 || !value.is_finite() {
+                    fail deadlock.data.Error.new("Ridge Hessian is not positive definite")
+                }
+                lower[start + column] = std.f64.sqrt(value)
+            } else {
+                lower[start + column] = value / lower[other + column]
+            }
+        }
+    }
+    let forward = std.Vec.filled<f64>(width, 0.0)
+    for row in 0..width {
+        let sum = -0.0
+        for index in 0..row { sum += lower[row * width + index] * forward[index] }
+        forward[row] = (right[row] - sum) / lower[row * width + row]
+    }
+    let solution = std.Vec.filled<f64>(width, 0.0)
+    for offset in 0..width {
+        let row = width - 1 - offset
+        let sum = -0.0
+        for index in row + 1..width { sum += lower[index * width + row] * solution[index] }
+        solution[row] = (forward[row] - sum) / lower[row * width + row]
+    }
+    solution
+}

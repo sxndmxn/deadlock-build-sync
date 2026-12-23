@@ -1,0 +1,135 @@
+namespace deadlock.steam
+
+const LZ4_DICTIONARY_BYTES: u64 = 65_536
+const LZ4_MINIMUM_MATCH: u64 = 4
+
+pub fn decompress(bytes: [u8], expected: u64, method: u32) -> Vec<u8> fails { deadlock.data.Error } {
+    let _ = checked_total([expected])?
+    let output: Vec<u8> = match method {
+        0 => bytes.to_vec(),
+        1 => try { decompress_lz4(bytes, expected, [])? } catch { problem => fail problem.context("Invalid KV3 LZ4 block") },
+        2 => decompress_zstandard(bytes, expected)?,
+        _ => fail deadlock.data.Error.new("Unsupported KV3 compression method"),
+    }
+    if output.len() != expected {
+        fail deadlock.data.Error.new("KV3 decompressed length does not match the header")
+    }
+    output
+}
+
+priv fn zstandard_error(problem: std.compress.zstd.Error) -> deadlock.data.Error {
+    if problem is .OutputTooLarge {
+        return deadlock.data.Error.new("KV3 decompressed length does not match the header")
+    }
+    deadlock.data.Error.new("Invalid KV3 Zstandard frame: ${std.text.show(problem)}")
+}
+
+/// Decodes one complete frame. More data after the frame is an error.
+priv fn decompress_zstandard(bytes: [u8], expected: u64) -> Vec<u8> fails { deadlock.data.Error } {
+    let output: Vec<u8> = []
+    try {
+        let info = std.compress.zstd.inspect_frame_header(bytes)?
+        if info.window > MAX_BINARY_BYTES { fail std.compress.zstd.Error.WindowTooLarge }
+        let (_, length) = std.compress.zstd.scan_frame(bytes)?
+        if length != bytes.len() {
+            fail deadlock.data.Error.new("KV3 Zstandard frame contains trailing data")
+        }
+        let decoder = std.compress.zstd.Decoder.with_options(
+            std.compress.zstd.DecodeOptions.strict_window(expected, MAX_BINARY_BYTES),
+        )
+        decoder.push(bytes, mut output)?
+        let _ = decoder.finish_reuse(mut output)?
+    } catch {
+        deadlock.data.Error { message } => fail deadlock.data.Error.new(message),
+        problem => fail zstandard_error(problem),
+    }
+    output
+}
+
+pub fn decompress_chain(mut input: BinaryCursor, bytes: [u8], lengths: Vec<u64>, encoded: Vec<u64>, frame_size: u64) -> Vec<u8> fails { deadlock.data.Error } {
+    let expected = checked_total(lengths)?
+    let output: Vec<u8> = []
+    for encoded_size in encoded {
+        let source = input.read(bytes, encoded_size)?
+        let start = if output.len() > LZ4_DICTIONARY_BYTES { output.len() - LZ4_DICTIONARY_BYTES } else { 0 }
+        let decoded = try { decompress_lz4(source, frame_size, output.view_of()[start..])? } catch {
+            problem => fail problem.context("Invalid KV3 LZ4 chain")
+        }
+        if decoded.is_empty() || decoded.len() > expected - output.len() {
+            fail deadlock.data.Error.new("KV3 LZ4 frame exceeds the combined blob length")
+        }
+        output.append_copy(decoded)
+    }
+    if output.len() != expected {
+        fail deadlock.data.Error.new("KV3 LZ4 chain does not match the combined blob length")
+    }
+    output
+}
+
+priv fn read_lz4_byte(mut input: BinaryCursor, bytes: [u8]) -> u8 fails { deadlock.data.Error } {
+    if input.remaining() == 0 { fail deadlock.data.Error.new("expected another byte, found none") }
+    input.read_byte(bytes)?
+}
+
+/// Reads the bytes that extend a length of 15. The input limit prevents an overflow.
+priv fn read_lz4_length(mut input: BinaryCursor, bytes: [u8], first: u64) -> u64 fails { deadlock.data.Error } {
+    let length = first
+    while true {
+        let extra = read_lz4_byte(mut input, bytes)?
+        length += extra.to_u64()
+        if extra != 0xff { break }
+    }
+    length
+}
+
+priv fn check_lz4_capacity(length: u64, position: u64, capacity: u64) fails { deadlock.data.Error } {
+    if length > capacity - position {
+        fail deadlock.data.Error.new("provided output is too small for the decompressed data, actual $capacity, expected ${position + length}")
+    }
+}
+
+/// Decodes one LZ4 block. The dictionary holds the data immediately before the block.
+pub fn decompress_lz4(bytes: [u8], capacity: u64, dictionary: [u8]) -> Vec<u8> fails { deadlock.data.Error } {
+    let input = BinaryCursor.new(bytes)
+    let output = std.bytes.Bytes.new()
+    while true {
+        let token = read_lz4_byte(mut input, bytes)?.to_u64()
+        let literal_length = token >> 4
+        if literal_length == 15 { literal_length = read_lz4_length(mut input, bytes, 15)? }
+        if literal_length > input.remaining() {
+            fail deadlock.data.Error.new("literal is out of bounds of the input")
+        }
+        check_lz4_capacity(literal_length, output.len(), capacity)?
+        output.push_bytes(input.read(bytes, literal_length)?)
+        // Only the last sequence of a block has no match.
+        if input.remaining() == 0 { break }
+        if input.remaining() < 2 { fail deadlock.data.Error.new("expected another byte, found none") }
+        let offset = input.read_u16(bytes)?.to_u64()
+        if offset == 0 { fail deadlock.data.Error.new("0 is not a valid match offset") }
+        let match_length = (token & 15) + LZ4_MINIMUM_MATCH
+        if token & 15 == 15 { match_length = read_lz4_length(mut input, bytes, match_length)? }
+        check_lz4_capacity(match_length, output.len(), capacity)?
+        copy_lz4_match(mut output, dictionary, offset, match_length)?
+    }
+    std.bytes.Bytes.into_vec(move output)
+}
+
+/// A match can start in the dictionary and continue in the output. It can also overlap its result.
+priv fn copy_lz4_match(mut output: std.bytes.Bytes, dictionary: [u8], offset: u64, length: u64) fails { deadlock.data.Error } {
+    let remaining = length
+    if offset > output.len() {
+        let distance = offset - output.len()
+        if distance > dictionary.len() {
+            fail deadlock.data.Error.new("the offset to copy is not contained in the decompressed buffer")
+        }
+        let start = dictionary.len() - distance
+        let count = if remaining < distance { remaining } else { distance }
+        output.push_bytes(dictionary[start..start + count])
+        remaining -= count
+    }
+    // The offset is now from one to the output length, so each index is in the output.
+    for _ in 0..remaining {
+        let byte = output.view_of()[output.len() - offset]
+        output.push_byte(byte)
+    }
+}

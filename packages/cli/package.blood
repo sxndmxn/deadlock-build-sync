@@ -1,0 +1,16 @@
+Package {
+    name: "deadlock.cli"
+    version: "0.2.0"
+    entry: "deadlock.cli.main"
+    deps: [
+        Dep { name: "deadlock.data" }
+        Dep { name: "deadlock.guides" }
+        Dep { name: "deadlock.input" }
+        Dep { name: "deadlock.steam", allow_ffi: true }
+        Dep { name: "deadlock.analysis", allow_ffi: true }
+        Dep { name: "deadlock.curl", allow_ffi: true }
+        Dep { name: "deadlock.duckdb", allow_ffi: true }
+        Dep { name: "deadlock.math", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

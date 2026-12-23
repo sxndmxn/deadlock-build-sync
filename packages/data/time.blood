@@ -1,0 +1,76 @@
+namespace deadlock.data
+
+const NANOSECONDS_PER_SECOND: i64 = 1_000_000_000
+const SECONDS_PER_DAY: i64 = 86_400
+/// The last second of the year 9999.
+const MAXIMUM_TIMESTAMP: i64 = 253_402_300_799
+
+priv fn floor_divide(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    if value % divisor < 0 { quotient - 1 } else { quotient }
+}
+
+/// Parses an ISO 8601 timestamp or date in UTC to Unix seconds.
+pub fn parse_timestamp(value: str) -> i64 fails { Error } {
+    let parsed: Option<i64> = match (try std.time.parse_rfc3339(value)) {
+        .Ok(instant) => .Some(floor_divide(instant.ns, NANOSECONDS_PER_SECOND)),
+        .Err(_) => parse_without_zone(value),
+    }
+    let .Some(timestamp) = parsed else { fail Error.new("Invalid ISO 8601 timestamp") }
+    if timestamp < 0 { fail Error.new("Timestamp precedes the Unix epoch") }
+    timestamp
+}
+
+priv fn parse_without_zone(value: str) -> Option<i64> {
+    if value.contains("T") {
+        return match (try std.time.parse_rfc3339("${value}Z")) {
+            .Ok(instant) => .Some(floor_divide(instant.ns, NANOSECONDS_PER_SECOND)),
+            .Err(_) => .None,
+        }
+    }
+    match (try std.time.parse_date(value)) {
+        .Ok(date) => .Some(std.time.days_from_civil(date) * SECONDS_PER_DAY),
+        .Err(_) => .None,
+    }
+}
+
+priv fn pad(value: i64, width: u64) -> str {
+    let digits = "$value"
+    if digits.len() >= width { return digits }
+    "${std.text.repeat("0", width - digits.len())}$digits"
+}
+
+/// Formats Unix seconds as an RFC 3339 timestamp in UTC.
+pub fn format_timestamp(value: i64) -> str fails { Error } {
+    if value < 0 || value > MAXIMUM_TIMESTAMP { fail Error.new("Timestamp is outside the supported range") }
+    "${day_text(value)}T${clock_text(value, ":")}+00:00"
+}
+
+priv fn day_text(value: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(floor_divide(value, SECONDS_PER_DAY)))
+}
+
+priv fn clock_text(value: i64, separator: str) -> str {
+    let second = value - floor_divide(value, SECONDS_PER_DAY) * SECONDS_PER_DAY
+    "${pad(second / 3600, 2)}$separator${pad(second / 60 % 60, 2)}$separator${pad(second % 60, 2)}"
+}
+
+/// Formats Unix seconds as `YYYYMMDDTHHMMSS`.
+pub fn basic_timestamp(value: i64) -> str {
+    "${day_text(value).replace("-", "")}T${clock_text(value, "")}"
+}
+
+/// Returns the UTC calendar date of a timestamp text, as `YYYY-MM-DD`.
+pub fn date_text(value: str) -> str fails { Error } { day_text(parse_timestamp(value)?) }
+
+/// The current time in Unix seconds.
+pub fn current_timestamp() -> i64 needs { std.sys.Clock } {
+    floor_divide(std.sys.Clock.wall().ns, NANOSECONDS_PER_SECOND)
+}
+
+/// The current time as `YYYYMMDDTHHMMSS.ffffffZ`.
+pub fn current_basic_timestamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let seconds = floor_divide(now, NANOSECONDS_PER_SECOND)
+    "${basic_timestamp(seconds)}.${pad((now - seconds * NANOSECONDS_PER_SECOND) / 1000, 6)}Z"
+}

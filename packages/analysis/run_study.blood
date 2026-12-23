@@ -1,0 +1,38 @@
+/// The inputs, folds, and default item effect estimates of one analysis run.
+///
+/// Production and research use these same operations for the default models.
+namespace deadlock.analysis
+
+/// Returns the positions of all states.
+pub fn all_states(states: [LandmarkState]) -> Vec<u64> { select_states(states) { _ => true } }
+
+/// Returns the positions of the held-out test states.
+pub fn test_states(states: [LandmarkState]) -> Vec<u64> { select_states(states) { state => state.is_test() } }
+
+/// Returns the positions of the development states: every state outside the test fold.
+pub fn development_states(states: [LandmarkState]) -> Vec<u64> { select_states(states) { state => !state.is_test() } }
+
+/// Returns the heroes of the selected states.
+pub fn state_heroes(states: [LandmarkState], selected: [u64]) -> ItemSet {
+    let heroes = ItemSet {}
+    for position in selected { heroes.insert(states[position].hero_id) }
+    heroes
+}
+
+/// Estimates the item effects from all folds, as production estimates them for the installed builds.
+///
+/// Fails when a model cannot be fitted.
+pub fn estimate_all_effects(inputs: AssemblyInputs) -> std.BTreeMap<(u64, u64), HeroLandmarkEffects>
+    needs { deadlock.math.Libm, std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
+    std.sys.Stdio.eprintln("Estimating item effects from all matches")
+    estimate_item_effects(inputs.states.rows, all_states(inputs.states.rows), inputs.catalog, PHASES, EffectPenalties {})?
+}
+
+/// Estimates the item effects from the development states, as production estimates them for the held-out test.
+///
+/// Fails when a model cannot be fitted.
+pub fn estimate_development_effects(inputs: AssemblyInputs) -> std.BTreeMap<(u64, u64), HeroLandmarkEffects>
+    needs { deadlock.math.Libm, std.tasks.Tasks, std.sys.Stdio } fails { deadlock.data.Error } {
+    std.sys.Stdio.eprintln("Estimating item effects from development matches")
+    estimate_item_effects(inputs.states.rows, development_states(inputs.states.rows), inputs.catalog, PHASES, EffectPenalties {})?
+}

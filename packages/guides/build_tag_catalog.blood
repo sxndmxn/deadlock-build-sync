@@ -1,0 +1,55 @@
+namespace deadlock.guides
+
+const AXIS_CLASSES: [str; 3] = ["citadel_build_tag_weapon", "citadel_build_tag_spirit", "citadel_build_tag_vitality"]
+/// The function tags, in the order of `classify_function` in `build_tags.blood`.
+pub const FUNCTION_CLASSES: [str; 8] = [
+    "citadel_build_tag_damage",
+    "citadel_build_tag_utility",
+    "citadel_build_tag_healing",
+    "citadel_build_tag_crowd_control",
+    "citadel_build_tag_mobility",
+    "citadel_build_tag_melee",
+    "citadel_build_tag_headshots",
+    "citadel_build_tag_debuff",
+]
+const COMPLEXITY_CLASSES: [str; 3] = [
+    "citadel_build_tag_complexity_1",
+    "citadel_build_tag_complexity_2",
+    "citadel_build_tag_complexity_3",
+]
+
+/// The build tag identifier of each tag class, from the API build tag assets.
+pub struct BuildTagCatalog {
+    priv tags: std.BTreeMap<str, u64>
+}
+
+/// Missing, malformed, or duplicate tags are an error.
+pub fn BuildTagCatalog.from_assets(assets: [deadlock.data.Json]) -> BuildTagCatalog fails { deadlock.data.Error } {
+    let tags: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let ids: std.BTreeSet<u64> = std.BTreeSet.new()
+    for asset in assets {
+        let class_name = trim_text(deadlock.data.text(asset, "class_name")?)
+        let label = trim_text(deadlock.data.text(asset, "label")?)
+        let tag_id = deadlock.data.integer(asset, "id")?
+        if class_name.is_empty() || label.is_empty() || tag_id == 0 {
+            fail deadlock.data.Error.new("Build tag catalog contains a malformed tag")
+        }
+        if tags.contains(class_name) || !ids.insert(tag_id) {
+            fail deadlock.data.Error.new("Build tag catalog repeats a class or identifier")
+        }
+        tags.insert(move class_name, tag_id)
+    }
+    let catalog = BuildTagCatalog { tags: move tags }
+    for class in AXIS_CLASSES { let _ = catalog.require(class)? }
+    for class in FUNCTION_CLASSES { let _ = catalog.require(class)? }
+    for class in COMPLEXITY_CLASSES { let _ = catalog.require(class)? }
+    catalog
+}
+
+/// Returns the tag identifier of a class. A class that is not in the catalog is an error.
+pub fn BuildTagCatalog.require(catalog: BuildTagCatalog, class_name: str) -> u64 fails { deadlock.data.Error } {
+    let .Some(id) = catalog.tags.get_cloned(class_name) else {
+        fail deadlock.data.Error.new("Missing build tag: $class_name")
+    }
+    id
+}

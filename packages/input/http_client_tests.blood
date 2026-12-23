@@ -1,0 +1,172 @@
+namespace deadlock.input
+
+const SECOND: u64 = 1_000_000_000
+const UNSAFE_ADDRESS: str = "Use HTTPS or a loopback URL. Remove credentials and query parameters"
+
+priv fn test_client(seconds: i64, attempts: u32) -> JsonHttpClient fails { deadlock.data.Error } {
+    JsonHttpClient.new("http://127.0.0.1:80", std.time.seconds(seconds), attempts)?
+}
+
+/// Gets one document without parameters and returns the error text, or an empty text.
+priv fn get_error(client: JsonHttpClient) -> str needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } {
+    let parameters: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
+    match (try client.get_json("/", parameters)) {
+        .Ok(_) => "",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+test "reject excessive responses" {
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("\"aaaa\"")]) } {
+        let client = test_client(2, 3)?
+        client.response_limit = 6
+        assert get_error(client) == ""
+        client.response_limit = 5
+        assert get_error(client) == "JSON GET failed: io: Decoded response exceeds the size limit"
+        assert TestServer.requests().len() == 2
+        assert TestServer.requests()[1].maximum_body_bytes == 5
+    }
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Failure(.Size, "x")]) } {
+        assert get_error(test_client(2, 3)?) == "JSON GET failed: io: Decoded response exceeds the size limit"
+        assert TestServer.requests().len() == 1
+    }
+}
+
+test "reject redirects and other final statuses" {
+    for status in [101u16, 199, 300, 302, 304, 400, 401, 403, 404, 409, 501, 505] {
+        provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Response(status, .Some("1"), "1")]) } {
+            assert get_error(test_client(2, 3)?) == "JSON GET failed: HTTP status $status"
+            assert TestServer.requests().len() == 1
+        }
+    }
+}
+
+test "reject excessive retry delays" {
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Response(429, .Some("86400"), "")]) } {
+        let client = test_client(2, 3)?
+        assert get_error(client) == "The request deadline prevents another attempt. Retry later"
+        assert TestServer.requests().len() == 1
+        // The refused delay does not change the schedule.
+        client.wait_for_request_slot(std.sys.Clock.now() + 100_000_000)?
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+test "limit delays" {
+    provide { std.sys.Clock.Test } {
+        for value in ["86400", "Thu, 01 Jan 2099 00:00:00 GMT"] {
+            let .Some(delay) = parse_retry_after(value) else { fail deadlock.data.Error.new("Missing retry delay") }
+            assert (try remaining_time(180 * SECOND, delay)).is_err()
+        }
+        assert remaining_time(180 * SECOND, 179 * SECOND)? == 180 * SECOND
+        assert (try remaining_time(180 * SECOND, 180 * SECOND)).is_err()
+    }
+}
+
+test "read retry delays" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        for (value, expected) in [
+            ("1.5", 1_500_000_000u64), (" 2 ", 2_000_000_000), ("-0", 0),
+            ("Thu, 01 Jan 1970 00:01:45 GMT", 5_000_000_000), ("1 jan 70 00:01:45 +0000 (a (b))", 5_000_000_000),
+            ("Thu, 01 Jan 1970 00:01 GMT", 0), ("Wed, 31 Dec 1969 19:01:41 EST", 1_000_000_000),
+        ] {
+            assert parse_retry_after(value) == .Some(expected)
+        }
+        for value in ["", "-1", "nan", "inf", "1e30", "soon", "Fri, 01 Jan 1970 00:01:45 GMT", "Thu 01 Jan 1970 00:01:45 GMT", "1970-01-01T00:01:45Z", "5\u{e9}"] {
+            assert parse_retry_after(value).is_none()
+        }
+    }
+}
+
+test "temporary faults repeat after a growing delay" {
+    let faults: Vec<TestReply> = [
+        TestReply.Response(503, .Some("50"), ""), TestReply.Failure(.TimeLimit, "timeout: global"), TestReply.Failure(.Connection, "connection failed"),
+        TestReply.Response(408, .None, ""), ok_reply("[1]"),
+    ]
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport(faults) } {
+        assert get_error(test_client(60, 5)?) == ""
+        let times = [request.time for request in TestServer.requests()]
+        // Each delay has a part of a second below 0.25 seconds.
+        for (index, seconds) in [(1u64, 1u64), (2, 2), (3, 4), (4, 8)] {
+            let delay = times[index] - times[index - 1]
+            assert delay >= seconds * SECOND && delay < seconds * SECOND + 250_000_000
+        }
+    }
+}
+
+test "the last attempt reports its fault without a delay" {
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Failure(.Connection, "host not found")]) } {
+        assert get_error(test_client(60, 2)?) == "JSON GET failed after retries: host not found"
+        assert TestServer.requests().len() == 2
+        assert std.sys.Clock.Test.reading() == TestServer.requests()[1].time
+    }
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Failure(.Other, "other: certificate")]) } {
+        assert get_error(test_client(60, 2)?) == "JSON GET failed: other: certificate"
+        assert TestServer.requests().len() == 1
+    }
+}
+
+test "a rate limit delays all requests of the client" {
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([TestReply.Response(429, .Some("7"), ""), ok_reply("1")]) } {
+        let client = test_client(60, 1)?
+        assert get_error(client) == "JSON GET failed after retries: HTTP status 429"
+        assert std.sys.Clock.Test.reading() == 0
+        assert get_error(client) == ""
+        assert TestServer.requests()[1].time == 7 * SECOND
+    }
+}
+
+test "the deadline limits the time of each attempt" {
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("1")]) } {
+        let client = test_client(10, 1)?
+        client.set_request_interval(std.time.seconds(4))
+        assert get_error(client) == "" && get_error(client) == ""
+        let requests = TestServer.requests()
+        assert requests[0].timeout == std.time.seconds(10) && requests[1].timeout == std.time.seconds(6)
+        client.set_request_interval(std.time.seconds(20))
+        assert get_error(client) == ""
+        assert get_error(client) == "The request deadline prevents another attempt. Retry later"
+    }
+}
+
+test "a request has an encoded query and fixed headers" {
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("{\"a\":1}"), ok_reply("{")]) } {
+        let client = JsonHttpClient.new("https://example.org/base//#part", std.time.seconds(1), 1)?
+        let parameters: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
+        parameters.insert("z", .List([.Unsigned(1), .Text("a b&\u{e9}~"), .Null]))
+        parameters.insert("a+", .Bool(true))
+        parameters.insert("n", .Float(1e20))
+        assert client.get_json("/path", parameters)? == deadlock.data.parse_json("{\"a\":1}")?
+        let request = TestServer.requests()[0].clone()
+        assert request.url == "https://example.org/base//?a%2B=true&n=1e%2B20&z=1&z=a%20b%26%C3%A9~&z="
+        assert request.headers == [("Accept", "application/json"), ("User-Agent", "deadlock-build-sync/0.2.0")]
+        assert request.maximum_body_bytes == 536_870_912
+        assert get_error(client).starts_with("JSON GET failed: ")
+        parameters.insert("o", .List([.List([])]))
+        assert (try client.get_json("/path", parameters)).err() == .Some(deadlock.data.Error.new("Invalid query value: o"))
+        assert TestServer.requests().len() == 2
+    }
+}
+
+test "a client needs a safe base address and positive limits" {
+    for value in ["https://example.org", "HTTPS://example.org:8443/a", "http://127.0.0.1:1", "http://[::1]:1/", "https://example.org/a#b"] {
+        let _ = JsonHttpClient.new(value, std.time.seconds(1), 1)?
+    }
+    for (value, expected) in [
+        ("http://example.org", UNSAFE_ADDRESS), ("http://localhost", UNSAFE_ADDRESS), ("ftp://127.0.0.1", UNSAFE_ADDRESS), ("example.org", UNSAFE_ADDRESS),
+        ("https://user@example.org", UNSAFE_ADDRESS), ("https://example.org?a", UNSAFE_ADDRESS), ("https://:80", UNSAFE_ADDRESS), ("/path", UNSAFE_ADDRESS), ("://a", UNSAFE_ADDRESS),
+        ("", "Invalid base URL: empty string"), ("https://", "Invalid base URL: empty string"), ("https:///a", "Invalid base URL: invalid format"),
+        ("https://a b", "Invalid base URL: invalid uri character"), ("https://a:1:2", "Invalid base URL: invalid authority"),
+        ("https://a/ b", "Invalid base URL: invalid uri character"), ("a/b", "Invalid base URL: invalid format"),
+    ] {
+        let result = try JsonHttpClient.new(value, std.time.seconds(1), 1)
+        assert result is .Err(problem) && problem.message == expected
+    }
+    for (timeout, attempts) in [(std.time.seconds(0), 1u32), (std.time.seconds(1), 0u32)] {
+        let result = try JsonHttpClient.new("https://example.org", timeout, attempts)
+        assert result is .Err(problem) && problem.message == "Timeout and maximum attempts must be positive"
+    }
+    let result = try JsonHttpClient.new("https://example.org", std.time.nanos(std.u64.MAX), 3)
+    assert result is .Err(problem) && problem.message == "Request deadline exceeds the clock range"
+}

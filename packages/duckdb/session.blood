@@ -1,0 +1,183 @@
+namespace deadlock.duckdb
+
+/// The C functions of `native/duckdb_session.c`.
+pub shareable extern service Native {
+    fn open(path: [u8], threads: [u8], memory: [u8], temporary: [u8], read_only: i32) -> u64 = "duckdb_session_open";
+    fn clone(session: u64) -> u64 = "duckdb_session_clone";
+    fn ready(session: u64) -> i32 = "duckdb_session_ready";
+    fn close(session: u64) = "duckdb_session_close";
+    fn error_length(session: u64) -> u64 = "duckdb_session_error_length";
+    fn error_copy(session: u64, mut output: [u8]) = "duckdb_session_error_copy";
+    fn run(session: u64, sql: [u8]) -> i32 = "duckdb_session_run";
+    fn prepare(session: u64, sql: [u8]) -> i32 = "duckdb_session_prepare";
+    fn parameter_count(session: u64) -> u64 = "duckdb_session_parameter_count";
+    fn parameter_index(session: u64, name: [u8]) -> u64 = "duckdb_session_parameter_index";
+    fn bind_text(session: u64, index: u64, value: [u8]) -> i32 = "duckdb_session_bind_text";
+    fn bind_unsigned(session: u64, index: u64, value: u64) -> i32 = "duckdb_session_bind_unsigned";
+    fn bind_signed(session: u64, index: u64, value: i64) -> i32 = "duckdb_session_bind_signed";
+    fn bind_boolean(session: u64, index: u64, value: i32) -> i32 = "duckdb_session_bind_boolean";
+    fn bind_timestamp(session: u64, index: u64, microseconds: i64) -> i32 = "duckdb_session_bind_timestamp";
+    fn execute(session: u64) -> i32 = "duckdb_session_execute";
+    fn next(session: u64) -> i32 = "duckdb_session_next";
+    fn read_unsigned(session: u64, column: u64) -> i32 = "duckdb_session_read_unsigned";
+    fn read_signed(session: u64, column: u64) -> i32 = "duckdb_session_read_signed";
+    fn read_float(session: u64, column: u64) -> i32 = "duckdb_session_read_float";
+    fn read_text(session: u64, column: u64) -> i32 = "duckdb_session_read_text";
+    fn read_list(session: u64, column: u64) -> i32 = "duckdb_session_read_list";
+    fn unsigned(session: u64) -> u64 = "duckdb_session_unsigned";
+    fn signed(session: u64) -> i64 = "duckdb_session_signed";
+    fn float(session: u64) -> f64 = "duckdb_session_float";
+    fn text_length(session: u64) -> u64 = "duckdb_session_text_length";
+    fn text_copy(session: u64, mut output: [u8]) = "duckdb_session_text_copy";
+    fn list_copy(session: u64, mut output: [u64]) = "duckdb_session_list_copy";
+}
+
+/// A message from DuckDB.
+@derive(Eq)
+pub struct Error {
+    pub message: str
+}
+
+/// The settings of a database.
+pub struct Options {
+    pub threads: u64
+    pub memory_limit_mb: u64
+    pub read_only: bool = false
+    /// The directory for temporary files. An empty text selects the DuckDB default.
+    pub temporary: str = ""
+}
+
+/// A value of a statement parameter.
+pub enum Value {
+    Text(str)
+    Unsigned(u64)
+    Signed(i64)
+    Boolean(bool)
+    /// Seconds after the Unix epoch.
+    Timestamp(i64)
+}
+
+/// One connection to a database. Use a session on one task at a time.
+pub linear struct Session {
+    priv handle: u64
+}
+
+priv fn session_error(handle: u64) -> Error needs { Native } {
+    let length = Native.error_length(handle)
+    let bytes: Vec<u8> = std.Vec.zeroed_u8(length)
+    Native.error_copy(handle, mut bytes)
+    Error { message: std.text.from_utf8_lossy(bytes) }
+}
+
+priv fn check(handle: u64, status: i32) needs { Native } fails { Error } {
+    if status < 0 { fail session_error(handle) }
+}
+
+priv fn take_session(handle: u64) -> Session needs { Native } fails { Error } {
+    if Native.ready(handle) == 0 {
+        let problem = session_error(handle)
+        Native.close(handle)
+        fail problem
+    }
+    Session { handle }
+}
+
+pub fn Session.open(path: str, options: Options) -> Session needs { Native } fails { Error } {
+    let mode: i32 = if options.read_only { 1 } else { 0 }
+    take_session(Native.open(path, "${options.threads}", "${options.memory_limit_mb}MB", options.temporary, mode))?
+}
+
+/// Opens one more connection to the same database.
+pub fn Session.try_clone(session: Session) -> Session needs { Native } fails { Error } { take_session(Native.clone(session.handle))? }
+
+pub fn Session.close(move session: Session) needs { Native } {
+    let Session { handle } = move session
+    Native.close(handle)
+}
+
+/// Runs all statements of the text without parameters.
+pub fn Session.run(session: Session, sql: str) needs { Native } fails { Error } { check(session.handle, Native.run(session.handle, sql))? }
+
+/// Runs one statement. Each parameter must occur in the statement as `$name`.
+pub fn Session.query(session: Session, sql: str, parameters: std.BTreeMap<str, Value>) needs { Native } fails { Error } {
+    let handle = session.handle
+    check(handle, Native.prepare(handle, sql))?
+    parameters.for_each { name, value =>
+        let index = Native.parameter_index(handle, name)
+        if index == 0 { fail Error { message: "Invalid parameter name: $name" } }
+        bind(handle, index, value)?
+    }
+    check(handle, Native.execute(handle))?
+}
+
+/// Runs one statement for each row. The values have the order of the statement parameters.
+pub fn Session.insert(session: Session, sql: str, rows: [Vec<Value>]) needs { Native } fails { Error } {
+    let handle = session.handle
+    check(handle, Native.prepare(handle, sql))?
+    let expected = Native.parameter_count(handle)
+    for row in rows {
+        if row.len() != expected {
+            fail Error { message: "Invalid number of parameters. Statement needs $expected, got ${row.len()}" }
+        }
+        for index in 0..row.len() { bind(handle, index + 1, row[index])? }
+        check(handle, Native.execute(handle))?
+    }
+}
+
+priv fn bind(handle: u64, index: u64, value: Value) needs { Native } fails { Error } {
+    let status = match value {
+        .Text(text) => Native.bind_text(handle, index, text),
+        .Unsigned(number) => Native.bind_unsigned(handle, index, number),
+        .Signed(number) => Native.bind_signed(handle, index, number),
+        .Boolean(flag) => Native.bind_boolean(handle, index, if flag { 1 } else { 0 }),
+        .Timestamp(seconds) => {
+            if seconds > std.i64.MAX / 1_000_000 || seconds < std.i64.MIN / 1_000_000 {
+                fail Error { message: "Timestamp is outside the supported range" }
+            }
+            Native.bind_timestamp(handle, index, seconds * 1_000_000)
+        }
+    }
+    check(handle, status)?
+}
+
+/// Moves to the next row of the query. The result is false after the last row.
+pub fn Session.next(session: Session) -> bool needs { Native } fails { Error } {
+    let status = Native.next(session.handle)
+    check(session.handle, status)?
+    status == 1
+}
+
+priv fn check_cell(status: i32, column: u64) fails { Error } {
+    if status == 1 { fail Error { message: "Column $column has a null value" } }
+    if status != 0 { fail Error { message: "Column $column has another type or an excessive value" } }
+}
+
+pub fn Session.unsigned(session: Session, column: u64) -> u64 needs { Native } fails { Error } {
+    check_cell(Native.read_unsigned(session.handle, column), column)?
+    Native.unsigned(session.handle)
+}
+
+pub fn Session.signed(session: Session, column: u64) -> i64 needs { Native } fails { Error } {
+    check_cell(Native.read_signed(session.handle, column), column)?
+    Native.signed(session.handle)
+}
+
+pub fn Session.float(session: Session, column: u64) -> f64 needs { Native } fails { Error } {
+    check_cell(Native.read_float(session.handle, column), column)?
+    Native.float(session.handle)
+}
+
+pub fn Session.text(session: Session, column: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
+    check_cell(Native.read_text(session.handle, column), column)?
+    let bytes: Vec<u8> = std.Vec.zeroed_u8(Native.text_length(session.handle))
+    Native.text_copy(session.handle, mut bytes)
+    std.bytes.Bytes.from_vec(move bytes)
+}
+
+/// Reads a list of unsigned 64-bit integers.
+pub fn Session.unsigned_list(session: Session, column: u64) -> Vec<u64> needs { Native } fails { Error } {
+    check_cell(Native.read_list(session.handle, column), column)?
+    let members: Vec<u64> = std.Vec.filled<u64>(Native.unsigned(session.handle), 0)
+    Native.list_copy(session.handle, mut members)
+    members
+}

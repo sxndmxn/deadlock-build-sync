@@ -1,0 +1,271 @@
+namespace deadlock.analysis
+
+/// The smallest share of hero players who own an item at a phase before CORE can use it.
+const MINIMUM_ADOPTION: f64 = 0.03
+/// The effect scale of the key item value. E14 tested only the CORE item score.
+const KEY_ITEM_EFFECT_SCALE: f64 = 0.1
+const MAXIMUM_OWNED: u64 = 12
+const LANE_ITEM_LIMIT: u64 = 9
+const SITUATIONAL_MINIMUM_EFFECT: f64 = 0.02
+const SITUATIONAL_ITEMS_PER_TIER: u64 = 6
+
+/// Median first purchase time and net worth for one hero and item.
+///
+/// The soul window is the middle half of the net worth values at the first purchase.
+@derive(Copy)
+pub struct PurchaseMedian {
+    pub buy_time_s: f64
+    pub net_worth: u64
+    pub soul_window: [u64; 2]
+}
+
+/// The items that a build owns at a phase landmark.
+pub struct PhaseSet {
+    pub phase_s: u64
+    pub items: ItemSet
+}
+
+/// Returns the position of the latest phase set that does not follow the landmark.
+pub fn latest_phase_set(phase_sets: [PhaseSet], landmark_s: u64) -> Option<u64> {
+    let latest: Option<u64> = .None
+    for index in 0..phase_sets.len() {
+        if phase_sets[index].phase_s <= landmark_s { latest = .Some(index) }
+    }
+    latest
+}
+
+/// The CORE purchase order and the items the build owns at each phase.
+pub struct AssembledBuild {
+    pub core: Vec<deadlock.guides.BuildItem>
+    /// The phase sets in ascending phase order.
+    pub phase_sets: Vec<PhaseSet>
+    pub situational: Vec<deadlock.guides.BuildItem>
+    pub key_item_id: u64
+}
+
+/// The item score rule: `ln(adoption / 0.03) + effect / effect_scale`.
+///
+/// A smaller effect scale moves the choice more toward items that win more.
+/// An infinite effect scale removes the effect term and selects by adoption only.
+/// Items with an adoption below the adoption floor cannot enter the build.
+/// The default values are the rule of installed builds. One effect step of the default scale
+/// equals a factor of e in adoption in the item score.
+@derive(Copy)
+pub struct ItemScoring {
+    pub effect_scale: f64 = 0.025
+    pub adoption_floor: f64 = 0.03
+}
+
+/// Reads `SCALE` or `SCALE:FLOOR`. The scale is positive, and `inf` selects by adoption only.
+pub fn ItemScoring.parse(text: str) -> ItemScoring fails { deadlock.data.Error } {
+    let scale = text.clone()
+    let floor = "0"
+    if (try text.find(":")).ok() is .Some(split) {
+        scale = text[..split].clone()
+        floor = text[split + 1..].clone()
+    }
+    let effect_scale = if scale == "inf" { std.f64.from_bits(std.f64.INF) } else { (try std.num.parse_f64(scale)).ok() ?? 0.0 }
+    let adoption_floor = (try std.num.parse_f64(floor)).ok() ?? 1.0
+    if !(effect_scale > 0.0) || !(adoption_floor >= 0.0 && adoption_floor < 1.0) {
+        fail deadlock.data.Error.new("Score rule must be SCALE or SCALE:FLOOR with a positive scale: $text")
+    }
+    ItemScoring { effect_scale, adoption_floor }
+}
+
+/// Scores an item by adoption, tilted toward items with a positive win effect.
+///
+/// The logarithm keeps the build close to items that players at this rank use.
+/// The effect term moves the choice toward items that win more in similar states.
+priv fn ItemScoring.score_item(scoring: ItemScoring, effects: HeroLandmarkEffects, column: u64) -> f64
+    needs { deadlock.math.Libm } {
+    if effects.adoption[column] < scoring.adoption_floor { return -std.f64.from_bits(std.f64.INF) }
+    deadlock.math.Libm.ln(effects.adoption[column] / MINIMUM_ADOPTION) + effects.effects[column] / scoring.effect_scale
+}
+
+/// Assembles a generic build for a hero without its own item effects.
+///
+/// A hero with fewer than 100 rows at every phase has no hero model. The build then uses
+/// the effects and the adoption of all heroes, and its evidence label is `limited`.
+pub fn assemble_fallback_build(hero_id: u64, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>)
+    -> Option<AssembledBuild> needs { deadlock.math.Libm } {
+    let generic: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
+    for phase in PHASES {
+        if table.get_cloned((ALL_HEROES, phase)) is .Some(effects) { generic.insert((hero_id, phase), effects) }
+    }
+    assemble_build(hero_id, generic, catalog, medians, ItemScoring {})
+}
+
+/// Assembles a build phase by phase within the hero's median item spend.
+pub fn assemble_build(hero_id: u64, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, scoring: ItemScoring)
+    -> Option<AssembledBuild> needs { deadlock.math.Libm } {
+    let owned = ItemSet {}
+    let added: Vec<(u64, u64)> = []
+    for phase in PHASES {
+        if table.get_view((hero_id, phase)) is .Some(effects) {
+            owned = advance_phase(owned, effects, catalog, scoring, mut added, hero_id, phase)
+        }
+    }
+    if added.is_empty() { return .None }
+    let candidates: Vec<deadlock.guides.BuildItem> = []
+    for (phase, item) in added {
+        if describe_item(hero_id, item, phase, table, catalog, medians) is .Some(candidate) { candidates.push(candidate) }
+    }
+    let plan = plan_purchases(hero_id, move candidates, table, catalog, medians)
+    let .Some(key_item_id) = select_key_item(plan.core, table, catalog) else { return .None }
+    let situational = select_situational(hero_id, plan.core, table, catalog, medians)
+    let PurchasePlan { core, phase_sets } = move plan
+    .Some(AssembledBuild { core: move core, phase_sets: move phase_sets, situational: move situational, key_item_id })
+}
+
+pub fn is_legal_inventory(owned: ItemSet, phase: u64, catalog: ItemCatalog) -> bool {
+    let limit = if phase == PHASES[0] { LANE_ITEM_LIMIT } else { MAXIMUM_OWNED }
+    if owned.len() > limit { return false }
+    let active: u64 = 0
+    for id in owned.ids {
+        if catalog.asset(id) is .Some(asset) && asset.is_active { active += 1 }
+    }
+    active <= 4
+}
+
+/// Returns true when an owned item is an upgrade of the item.
+pub fn has_owned_upgrade(owned: ItemSet, item_id: u64, catalog: ItemCatalog) -> bool {
+    for owner in owned.ids {
+        if catalog.has_component(owner, item_id) { return true }
+    }
+    false
+}
+
+priv fn advance_phase(previous: ItemSet, effects: HeroLandmarkEffects, catalog: ItemCatalog, scoring: ItemScoring, mut added: Vec<(u64, u64)>, hero: u64, phase: u64)
+    -> ItemSet needs { deadlock.math.Libm } {
+    let owned = previous.clone()
+    let purchased = ItemSet {}
+    for (_, item) in added { purchased.insert(item) }
+    loop {
+        let best: Option<u64> = .None
+        let best_set = ItemSet {}
+        let best_score: f64 = 0.0
+        let baseline = effects.inventory.score(hero, phase, owned, catalog)
+        for column in 0..catalog.items.len() {
+            let id = catalog.items[column].item_id
+            if purchased.contains(id) || has_owned_upgrade(owned, id, catalog) { continue }
+            let next = owned.difference(catalog.components[column])
+            next.insert(id)
+            if !is_legal_inventory(next, phase, catalog) || catalog.cost(next) > effects.median_spend { continue }
+            let consumed_effect = -0.0
+            for component in owned.ids {
+                if !next.contains(component) && catalog.column(component) is .Some(index) {
+                    consumed_effect += effects.effects[index]
+                }
+            }
+            let inventory_change = effects.inventory.score(hero, phase, next, catalog) - baseline
+            let score = scoring.score_item(effects, column) + (inventory_change - consumed_effect) / scoring.effect_scale
+            if score > best_score {
+                best_score = score
+                best = .Some(id)
+                best_set = move next
+            }
+        }
+        let .Some(id) = best else { return owned }
+        owned = move best_set
+        purchased.insert(id)
+        added.push((phase, id))
+    }
+}
+
+/// Describes one item with the hero's adoption and effect at one phase and its purchase medians.
+pub fn describe_item(hero_id: u64, item: u64, phase: u64, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>)
+    -> Option<deadlock.guides.BuildItem> {
+    let .Some(column) = catalog.column(item) else { return .None }
+    let .Some(effects) = table.get_view((hero_id, phase)) else { return .None }
+    let median = medians.get_cloned((hero_id, item)) ?? PurchaseMedian { buy_time_s: 0.0, net_worth: 0, soul_window: [0, 0] }
+    .Some(deadlock.guides.BuildItem {
+        item_id: item,
+        name: catalog.items[column].item_name.clone(),
+        tier: catalog.items[column].tier,
+        cost: catalog.items[column].cost,
+        phase_s: phase,
+        adoption: effects.adoption[column],
+        win_rate: effects.owner_win_rates[column],
+        statistics: .None,
+        effect: effects.effects[column],
+        median_net_worth: median.net_worth,
+        target_net_worth: .None,
+        soul_window: median.soul_window,
+        imbue_target: .None,
+    })
+}
+
+/// Selects the Tier 3 or Tier 4 CORE item that defines the build.
+///
+/// The value combines the item effect with its lift: the hero's adoption divided by
+/// the adoption across all heroes. Lift prefers items that this hero uses more than
+/// other heroes over items that every hero buys.
+priv fn select_key_item(core: [deadlock.guides.BuildItem], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog)
+    -> Option<u64> needs { deadlock.math.Libm } {
+    let has_late = false
+    for item in core { has_late = has_late || item.tier >= EXPENSIVE_TIER }
+    let best: Option<u64> = .None
+    let best_value: f64 = 0.0
+    for item in core {
+        if has_late && item.tier < EXPENSIVE_TIER { continue }
+        let common = item.adoption
+        if catalog.column(item.item_id) is .Some(column) && table.get_view((ALL_HEROES, item.phase_s)) is .Some(effects) {
+            common = effects.adoption[column]
+        }
+        let value = item.effect / KEY_ITEM_EFFECT_SCALE
+            + deadlock.math.Libm.ln(item.adoption / std.f64.max(common, 1e-6))
+        // The last of equal values is the result.
+        if best is .None || !(compare_floats(value, best_value) is .Less) {
+            best = .Some(item.item_id)
+            best_value = value
+        }
+    }
+    best
+}
+
+/// Selects positive-effect items outside CORE, at the phase where each item is most common.
+priv fn select_situational(hero_id: u64, core: [deadlock.guides.BuildItem], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>)
+    -> Vec<deadlock.guides.BuildItem> {
+    let excluded = ItemSet {}
+    for item in core {
+        excluded.insert(item.item_id)
+        if catalog.column(item.item_id) is .Some(column) { excluded = excluded.union(catalog.components[column]) }
+    }
+    let supported: Vec<deadlock.guides.BuildItem> = []
+    for asset in catalog.items {
+        if excluded.contains(asset.item_id) { continue }
+        let .Some(phase) = select_common_phase(hero_id, asset.item_id, table, catalog) else { continue }
+        if describe_item(hero_id, asset.item_id, phase, table, catalog, medians) is .Some(item)
+            && item.adoption >= MINIMUM_ADOPTION / 2.0 && item.effect > SITUATIONAL_MINIMUM_EFFECT {
+            supported.push(item)
+        }
+    }
+    supported.sort_by { first, second =>
+        if first.tier != second.tier { first.tier.cmp(second.tier) } else { compare_floats(second.effect, first.effect) }
+    }
+    let selected: Vec<deadlock.guides.BuildItem> = []
+    let tier: u64 = 0
+    let count: u64 = 0
+    for item in supported {
+        if item.tier != tier { count = 0 }
+        tier = item.tier
+        count += 1
+        if count <= SITUATIONAL_ITEMS_PER_TIER { selected.push(item.clone()) }
+    }
+    selected
+}
+
+priv fn select_common_phase(hero_id: u64, item: u64, table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog) -> Option<u64> {
+    let .Some(column) = catalog.column(item) else { return .None }
+    let best: Option<u64> = .None
+    let best_adoption: f64 = 0.0
+    for phase in PHASES {
+        let .Some(effects) = table.get_view((hero_id, phase)) else { continue }
+        let adoption = effects.adoption[column]
+        if best is .None || !(compare_floats(adoption, best_adoption) is .Less) {
+            best = .Some(phase)
+            best_adoption = adoption
+        }
+    }
+    best
+}

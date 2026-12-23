@@ -1,0 +1,96 @@
+namespace deadlock.steam
+
+// One classification of the `Unpublished` section, shared by the installer and `status`.
+
+/// One value of the `Unpublished` section.
+pub enum ScanEntry {
+    /// A build of another author, another tool, or a value that is not a build.
+    Unrelated
+    /// A blob that this tool cannot parse. It is user data and stays in place.
+    Unreadable
+    /// A build that this tool wrote for the account.
+    Managed(ManagedEntry)
+}
+
+/// A managed build of the account.
+pub struct ManagedEntry {
+    pub hero_id: u64
+    pub build_id: Option<u64>
+    /// The trailer with the build path. A build with the legacy marker has none.
+    pub trailer: Option<deadlock.guides.ManagedTrailer>
+}
+
+/// Returns the identity of the build in Steam, when the build has a path.
+pub fn ManagedEntry.key(entry: ManagedEntry) -> Option<BuildKey> {
+    match entry.trailer {
+        .Some(trailer) => .Some(BuildKey { hero_id: entry.hero_id, path_id: trailer.path_id.clone() }),
+        .None => .None,
+    }
+}
+
+/// The classified values of the `Unpublished` section, in section order.
+pub struct ManagedScan {
+    pub entries: Vec<ScanEntry>
+}
+
+/// Classifies every value of the `Unpublished` section.
+///
+/// Fails when the section is missing or is not an array.
+pub fn ManagedScan.scan(cache: SteamCache, account_id: u32) -> ManagedScan fails { deadlock.data.Error } {
+    let values = cache.document.root.field(UNPUBLISHED)?.array()?
+    let reserved: std.BTreeSet<u64> = std.BTreeSet.new()
+    for value in values {
+        if !(value.kind is .Blob(_)) { continue }
+        let metadata = parse_identity(value.blob()?)?
+        let is_private = (metadata.author_account_id ?? account_id.to_u64()) == account_id.to_u64()
+            && (metadata.publish_timestamp ?? 0) == 0
+        if !is_private { continue }
+        let .Some(identifier) = metadata.private_build_id(account_id) else {
+            fail deadlock.data.Error.new("Invalid private build ID")
+        }
+        if reserved.contains(identifier) { fail deadlock.data.Error.new("Private builds share one local build ID") }
+        let _ = reserved.insert(identifier)
+    }
+    ManagedScan { entries: [classify(value, account_id) for value in values] }
+}
+
+/// Returns the position of each managed build with a path.
+///
+/// Fails when two builds share one path.
+pub fn ManagedScan.positions(scan: ManagedScan) -> std.BTreeMap<BuildKey, u64> fails { deadlock.data.Error } {
+    let positions: std.BTreeMap<BuildKey, u64> = std.BTreeMap.new()
+    for index in 0..scan.entries.len() {
+        let .Managed(entry) = scan.entries[index] else { continue }
+        if entry.key() is .Some(key) {
+            if positions.contains(key) { fail deadlock.data.Error.new("Steam cache contains duplicate managed build paths") }
+            positions.insert(key, index)
+        }
+    }
+    positions
+}
+
+/// Returns the number of blobs that this tool cannot parse.
+pub fn ManagedScan.unreadable(scan: ManagedScan) -> u64 {
+    let count: u64 = 0
+    for entry in scan.entries { if entry is .Unreadable { count += 1 } }
+    count
+}
+
+/// Returns true when the entry is a managed build of one of the heroes.
+pub fn ManagedScan.is_managed_hero(scan: ManagedScan, index: u64, hero_ids: std.BTreeSet<u64>) -> bool {
+    match scan.entries.get_view(index) {
+        .Some(entry) => match entry {
+            .Managed(managed) => hero_ids.contains(managed.hero_id),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn classify(value: Kv3Value, account_id: u32) -> ScanEntry {
+    let .Blob(bytes) = value.kind else { return .Unrelated }
+    let .Some(metadata) = (try parse_hero_build_metadata(bytes)).ok() else { return .Unreadable }
+    let .Some(hero_id) = metadata.hero_id else { return .Unrelated }
+    if !metadata.is_managed(hero_id, account_id) { return .Unrelated }
+    .Managed(ManagedEntry { hero_id, build_id: metadata.build_id, trailer: metadata.trailer() })
+}

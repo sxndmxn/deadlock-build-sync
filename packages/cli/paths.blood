@@ -1,0 +1,46 @@
+namespace deadlock.cli
+
+priv fn expand_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    let expanded = path.clone()
+    if path == "~" {
+        expanded = deadlock.data.home_directory()?
+    } else if path.starts_with("~/") {
+        expanded = std.path.join(deadlock.data.home_directory()?, path[2..path.len()].clone())
+    }
+    if expanded.is_empty() { fail deadlock.data.Error.new("cannot make an empty path absolute") }
+    if expanded.starts_with("/") { return expanded }
+    let current = try { std.sys.Fs.resolve(".")? } catch { problem => fail deadlock.data.io_error(problem) }
+    std.path.join(current, expanded)
+}
+
+/// Returns the absolute path. An existing path has no symbolic links.
+pub fn absolute_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    let expanded = expand_path(path)?
+    try { if std.sys.Fs.exists(expanded)? { std.sys.Fs.resolve(expanded)? } else { expanded.clone() } } catch {
+        problem => fail deadlock.data.io_error(problem)
+    }
+}
+
+pub fn artifact_directory(configured: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    let directory = if configured is .Some(path) { expand_path(path)? } else { std.path.join(deadlock.data.state_directory()?, "artifacts") }
+    // Preserve the final component so the transaction can reject links, including broken links.
+    check_destination(directory)?
+    directory
+}
+
+priv fn cache_search(account_id: Option<u32>, cache_path: Option<str>) -> deadlock.steam.CacheSearch
+    needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    let path: Option<str> = .None
+    if cache_path is .Some(configured) { path = .Some(absolute_path(configured)?) }
+    deadlock.steam.CacheSearch { account_id, cache_path: move path }
+}
+
+pub fn cache_location(location: LocationArguments) -> deadlock.steam.CacheLocation
+    needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    deadlock.steam.discover_cache(cache_search(location.account_id, location.cache_path)?, deadlock.data.home_directory()?)?
+}
+
+pub fn restore_location(location: LocationArguments) -> deadlock.steam.CacheLocation
+    needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    deadlock.steam.discover_restore_location(cache_search(location.account_id, location.cache_path)?, deadlock.data.home_directory()?)?
+}

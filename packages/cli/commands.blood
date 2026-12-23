@@ -1,0 +1,265 @@
+namespace deadlock.cli
+
+/// The options that select a Steam cache.
+pub struct LocationArguments {
+    pub account_id: Option<u32> = .None
+    pub cache_path: Option<str> = .None
+}
+
+/// The commands with their checked option values.
+pub enum Command {
+    Sync(SyncArguments)
+    Build(BuildRequestArguments)
+    Install(InstallArguments)
+    Status(StatusArguments)
+    Restore(RestoreArguments)
+    TraceSummary(TraceSummaryArguments)
+}
+
+pub struct BuildRequestArguments {
+    pub api_base_url: str
+    pub artifacts: Option<str>
+    pub ranks: deadlock.data.RankRange
+    pub run_id: Option<str>
+    pub resume: bool
+    pub since: Option<str>
+    pub as_of: Option<str>
+    pub resources: deadlock.analysis.ExtractionResources
+    pub rules: deadlock.guides.BuildRules
+}
+
+pub struct SyncArguments {
+    pub build: BuildRequestArguments
+    pub location: LocationArguments
+    pub persona: Option<str>
+}
+
+pub struct InstallArguments {
+    pub api_base_url: str
+    pub location: LocationArguments
+    pub artifacts: Option<str>
+    pub persona: Option<str>
+}
+
+pub struct StatusArguments {
+    pub api_base_url: str
+    pub location: LocationArguments
+    pub artifacts: Option<str>
+    pub json: bool
+}
+
+pub struct RestoreArguments {
+    pub location: LocationArguments
+    pub backup_id: Option<str>
+}
+
+pub struct TraceSummaryArguments {
+    pub path: str
+    pub maximum_nodes: u64
+}
+
+/// Checks the option values of a parsed command.
+pub fn Command.from_parsed(parsed: ParsedCommand) -> Command fails { InvalidValue } {
+    let api_base_url = parsed.text("api-base-url") ?? deadlock.input.DEFAULT_API_BASE_URL
+    let location = LocationArguments { cache_path: parsed.text("cache-path") }
+    if parsed.has("account-id") { location.account_id = .Some(parsed.number("account-id", 0, 1, 4_294_967_295)?.to_u32()) }
+    let artifacts = parsed.text("artifacts")
+    let persona = parsed.text("persona")
+    match parsed.name {
+        "sync" => .Sync(SyncArguments { build: read_build_arguments(parsed, api_base_url)?, location: move location, persona: move persona }),
+        "build" => .Build(read_build_arguments(parsed, api_base_url)?),
+        "install" => .Install(InstallArguments { api_base_url, location: move location, artifacts: move artifacts, persona: move persona }),
+        "status" => .Status(StatusArguments { api_base_url, location: move location, artifacts: move artifacts, json: parsed.has("json") }),
+        "restore" => .Restore(RestoreArguments { location: move location, backup_id: parsed.text("backup-id") }),
+        _ => .TraceSummary(TraceSummaryArguments { path: parsed.positional.clone() ?? "", maximum_nodes: parsed.number("max-nodes", 200, 1, 4_294_967_295)? }),
+    }
+}
+
+priv fn read_build_arguments(parsed: ParsedCommand, api_base_url: str) -> BuildRequestArguments fails { InvalidValue } {
+    let ranks = deadlock.data.RankRange {}
+    let resources = deadlock.analysis.ExtractionResources {}
+    let rules = deadlock.guides.BuildRules {}
+    BuildRequestArguments {
+        api_base_url: api_base_url.clone(),
+        artifacts: parsed.text("artifacts"),
+        ranks: deadlock.data.RankRange { minimum: parsed.rank("min-rank", ranks.minimum)?, maximum: parsed.rank("max-rank", ranks.maximum)? },
+        run_id: parsed.text("run-id"),
+        resume: parsed.has("resume"),
+        since: parsed.text("since"),
+        as_of: parsed.text("as-of"),
+        resources: deadlock.analysis.ExtractionResources {
+            memory_limit_mb: parsed.number("extraction-memory-mb", resources.memory_limit_mb, 1, 4_294_967_295)?,
+            threads: parsed.number("extraction-threads", resources.threads, 1, 65_535)?,
+        },
+        rules: deadlock.guides.BuildRules {
+            variant_distinct_items: parsed.number("variant-distinct-items", rules.variant_distinct_items, 0, std.u64.MAX)?,
+            variant_separation: parsed.decimal("variant-separation", rules.variant_separation)?,
+        },
+    }
+}
+
+/// Runs a command and returns the exit code.
+///
+/// Fails when command inputs, generation, validation, or storage fails.
+pub fn run_command(command: Command) -> u8
+    needs {
+        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.steam.ProcessInspection, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks
+    } fails { deadlock.data.Error } {
+    match command {
+        .Sync(arguments) => run_sync(arguments)?,
+        .Build(arguments) => run_build(arguments)?,
+        .Install(arguments) => run_install(arguments)?,
+        .Status(arguments) => run_status(arguments)?,
+        .Restore(arguments) => run_restore(arguments)?,
+        .TraceSummary(arguments) => {
+            print_text(deadlock.data.render_trace_summary(absolute_path(arguments.path)?, arguments.maximum_nodes)?)?
+            0
+        }
+    }
+}
+
+priv fn run_sync(arguments: SyncArguments) -> u8
+    needs {
+        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.steam.ProcessInspection, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks
+    } fails { deadlock.data.Error } {
+    let location = cache_location(arguments.location)?
+    deadlock.steam.ProcessInspection.require_stopped()?
+    let persona = resolve_persona(location, arguments.persona)?
+    let request = create_build_request(arguments.build)?
+    let generated = generate_builds(request)?
+    report_generation(generated)
+    deadlock.steam.ProcessInspection.require_stopped()?
+    let result = install_catalog(request.artifacts, location, generated.catalog, persona, arguments.build.api_base_url)?
+    print_installation(result, request.artifacts, generated.catalog)?
+    0
+}
+
+priv fn run_build(arguments: BuildRequestArguments) -> u8
+    needs {
+        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport,
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks
+    } fails { deadlock.data.Error } {
+    let request = create_build_request(arguments)?
+    let generated = generate_builds(request)?
+    report_generation(generated)
+    let builds: Vec<deadlock.data.Json> = []
+    for build in generated.catalog.heroes {
+        let summary = summarize_build(build)
+        summary.set("core", deadlock.data.Json.texts([item.name.clone() for item in build.core]))
+        builds.push(move summary)
+    }
+    print_json(deadlock.data.Json.object([
+        ("artifacts", deadlock.data.Json.text(request.artifacts)),
+        ("builds", deadlock.data.Json.List(move builds)),
+    ]))?
+    0
+}
+
+/// Converts the command line arguments to a build request.
+priv fn create_build_request(arguments: BuildRequestArguments) -> BuildRequest needs { std.sys.Fs, std.sys.Env } fails { deadlock.data.Error } {
+    arguments.rules.validate()?
+    BuildRequest {
+        refresh: deadlock.analysis.RefreshRequest {
+            root: std.path.join(deadlock.data.state_directory()?, "offline"),
+            run_id: arguments.run_id.clone(),
+            since: parse_optional_timestamp(arguments.since)?,
+            as_of: parse_optional_timestamp(arguments.as_of)?,
+            ranks: arguments.ranks.validate()?,
+            extraction_resources: arguments.resources,
+            resume: arguments.resume,
+            api_base_url: arguments.api_base_url.clone(),
+        },
+        rules: arguments.rules,
+        artifacts: artifact_directory(arguments.artifacts)?,
+    }
+}
+
+priv fn parse_optional_timestamp(value: Option<str>) -> Option<i64> fails { deadlock.data.Error } {
+    if value is .Some(text) { .Some(deadlock.data.parse_timestamp(text)?) } else { .None }
+}
+
+priv fn report_generation(generated: GeneratedBuilds) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Analysis run: ${generated.run}")
+    if generated.removed_runs > 0 { std.sys.Stdio.eprintln("Removed ${generated.removed_runs} other automatic analysis runs") }
+}
+
+priv fn run_install(arguments: InstallArguments) -> u8
+    needs {
+        deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata, deadlock.steam.ProcessInspection,
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random
+    } fails { deadlock.data.Error } {
+    let location = cache_location(arguments.location)?
+    deadlock.steam.ProcessInspection.require_stopped()?
+    let directory = artifact_directory(arguments.artifacts)?
+    recover_artifacts(directory)?
+    let catalog = read_catalog(directory)?
+    let persona = resolve_persona(location, arguments.persona)?
+    let result = install_catalog(directory, location, catalog, persona, arguments.api_base_url)?
+    print_installation(result, directory, catalog)?
+    0
+}
+
+priv fn summarize_build(build: deadlock.guides.HeroBuild) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("hero", deadlock.data.Json.text(build.hero_name)),
+        ("title", deadlock.data.Json.text(build.title)),
+        ("confidence", deadlock.data.Json.text(build.evaluation.confidence.label())),
+    ])
+}
+
+priv fn optional_text(value: Option<str>) -> deadlock.data.Json { if value is .Some(text) { deadlock.data.Json.text(text) } else { .Null } }
+
+/// Prints the installation result with the information needed for recovery.
+priv fn print_installation(result: deadlock.steam.InstallResult, artifacts: str, catalog: deadlock.guides.HeroBuildCatalog)
+    needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    print_json(deadlock.data.Json.object([
+        ("cache_path", deadlock.data.Json.text(result.cache_path)),
+        ("backup_path", optional_text(result.backup_directory)),
+        ("artifacts", deadlock.data.Json.text(artifacts)),
+        ("created", deadlock.data.Json.Unsigned(result.created)),
+        ("updated", deadlock.data.Json.Unsigned(result.updated)),
+        ("removed", deadlock.data.Json.Unsigned(result.removed)),
+        ("changed", deadlock.data.Json.Bool(result.changed)),
+        ("builds", deadlock.data.Json.List([summarize_build(build) for build in catalog.heroes])),
+    ]))?
+}
+
+priv fn run_status(arguments: StatusArguments) -> u8
+    needs { deadlock.input.HttpTransport, deadlock.data.Trace, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let directory = artifact_directory(arguments.artifacts)?
+    let report = build_freshness_report(directory, arguments.api_base_url, try cache_location(arguments.location))
+    if arguments.json {
+        print_json(report.to_json())?
+        return report.exit_code
+    }
+    for stage in report.stages { print_text("${stage.name}: ${stage.state.name()} — ${stage.detail}")? }
+    if report.exit_code == 2 { print_text("Run deadlock-build-sync sync to update the builds.")? }
+    report.exit_code
+}
+
+priv fn run_restore(arguments: RestoreArguments) -> u8
+    needs { deadlock.steam.FileMetadata, deadlock.steam.ProcessInspection, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { deadlock.data.Error } {
+    let location = restore_location(arguments.location)?
+    let result = deadlock.steam.restore_backup(location, deadlock.data.state_directory()?, arguments.backup_id)?
+    print_json(deadlock.data.Json.object([
+        ("cache_path", deadlock.data.Json.text(result.cache_path)),
+        ("source_backup", deadlock.data.Json.text(result.source_directory)),
+        ("recovery_backup", optional_text(result.recovery_backup_directory)),
+    ]))?
+    0
+}
+
+priv fn write_output(bytes: [u8]) needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    try { std.sys.Stdio.write_out(bytes)? } catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+priv fn print_json(value: deadlock.data.Json) needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    let bytes = deadlock.data.pretty_json(value)
+    bytes.push_byte('\n')
+    write_output(bytes)?
+}
+
+priv fn print_text(value: str) needs { std.sys.Stdio } fails { deadlock.data.Error } { write_output("$value\n")? }

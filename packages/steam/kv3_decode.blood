@@ -1,0 +1,213 @@
+namespace deadlock.steam
+
+/// The buffers of one document. Each cursor belongs to one buffer.
+/// The primary, type, and object cursors use `primary_data`.
+pub struct DecodeBuffers {
+    pub primary_data: Vec<u8>
+    pub primary: Streams
+    pub types: BinaryCursor
+    pub objects: Option<BinaryCursor> = .None
+    pub alternate_data: Vec<u8> = []
+    pub alternate: Option<Streams> = .None
+    pub blobs: Vec<u8> = []
+    pub blob_lengths: Vec<u64> = []
+    pub strings: Vec<str>
+}
+
+priv struct Decoder {
+    buffers: DecodeBuffers
+    blobs: BinaryCursor
+    version: u8
+    alternate_active: bool = false
+    next_blob: u64 = 0
+    remaining_values: u64 = MAX_VALUE_COUNT
+    value_bytes: u64 = 0
+}
+
+pub fn read_root(move buffers: DecodeBuffers, version: u8) -> Kv3Value fails { deadlock.data.Error } {
+    let blobs = BinaryCursor.new(buffers.blobs)
+    let decoder = Decoder { buffers: move buffers, blobs, version }
+    let root = read_value(mut decoder, 0)?
+    finish_decoder(decoder)?
+    root
+}
+
+/// Counts one value against the value limit.
+priv fn take_value(mut remaining: u64) fails { deadlock.data.Error } {
+    if remaining == 0 { fail deadlock.data.Error.new("KV3 value count exceeds 1,000,000") }
+    remaining -= 1
+}
+
+priv fn check_children(count: u64, remaining: u64) fails { deadlock.data.Error } {
+    check_count(count)?
+    if count > remaining { fail deadlock.data.Error.new("KV3 children exceed the remaining value limit") }
+}
+
+priv fn read_boolean(byte: u8) -> Kv3Kind fails { deadlock.data.Error } {
+    match byte {
+        0 => .Boolean(false),
+        1 => .Boolean(true),
+        _ => fail deadlock.data.Error.new("KV3 boolean must be zero or one"),
+    }
+}
+
+/// The value of a type that has no data.
+priv fn read_constant(tag: u8) -> Option<Kv3Kind> {
+    match tag {
+        13 => .Some(.Boolean(true)),
+        14 => .Some(.Boolean(false)),
+        15 => .Some(.Signed(0)),
+        16 => .Some(.Signed(1)),
+        17 => .Some(.Float64(0)),
+        18 => .Some(.Float64(0x3ff0_0000_0000_0000)),
+        _ => .None,
+    }
+}
+
+/// Reads a scalar from the active data buffer.
+priv fn read_scalar(mut decoder: Decoder, width: u64) -> u64 fails { deadlock.data.Error } {
+    if !decoder.alternate_active {
+        return decoder.buffers.primary.read_scalar(decoder.buffers.primary_data, width)?
+    }
+    let .Some(streams) = decoder.buffers.alternate else {
+        fail deadlock.data.Error.new("KV3 array requires a second data buffer")
+    }
+    let next = streams
+    let value = next.read_scalar(decoder.buffers.alternate_data, width)?
+    decoder.buffers.alternate = .Some(next)
+    value
+}
+
+priv fn read_value_type(mut decoder: Decoder) -> (u8, Kv3Flag) fails { deadlock.data.Error } {
+    read_type(mut decoder.buffers.types, decoder.buffers.primary_data, decoder.version)?
+}
+
+priv fn read_value(mut decoder: Decoder, depth: u64) -> Kv3Value fails { deadlock.data.Error } {
+    let (tag, flag) = read_value_type(mut decoder)?
+    read_typed_value(mut decoder, tag, flag, depth)?
+}
+
+priv fn read_typed_value(mut decoder: Decoder, tag: u8, flag: Kv3Flag, depth: u64) -> Kv3Value fails { deadlock.data.Error } {
+    check_depth(depth)?
+    take_value(mut decoder.remaining_values)?
+    let element_type: Option<(u8, Kv3Flag)> = .None
+    let kind: Kv3Kind = match tag {
+        1 => .Null,
+        2 => read_boolean(read_scalar(mut decoder, 1)?.to_u8())?,
+        3 => .Signed(read_scalar(mut decoder, 8)?.to_i64()),
+        4 => .Unsigned(read_scalar(mut decoder, 8)?),
+        5 => .Float64(read_scalar(mut decoder, 8)?),
+        6 => .String(read_string_value(mut decoder)?),
+        7 => .Blob(read_blob(mut decoder)?),
+        8 | 10 | 24 | 25 => read_array(mut decoder, tag, depth, mut element_type)?,
+        9 => read_object(mut decoder, depth)?,
+        11 => .Signed(read_scalar(mut decoder, 4)?.to_i32().to_i64()),
+        12 => .Unsigned(read_scalar(mut decoder, 4)?),
+        19 => .Float32(read_scalar(mut decoder, 4)?.to_u32()),
+        20 => .Signed(read_scalar(mut decoder, 2)?.to_i16().to_i64()),
+        21 => .Unsigned(read_scalar(mut decoder, 2)?),
+        22 => .Signed(read_scalar(mut decoder, 1)?.to_i8().to_i64()),
+        23 => .Unsigned(read_scalar(mut decoder, 1)?),
+        _ => read_constant(tag) ?? fail deadlock.data.Error.new("Unsupported KV3 type $tag"),
+    }
+    Kv3Value { flag, kind: move kind, tag, element_type }
+}
+
+/// Reads a scalar that is always in the primary data buffer.
+priv fn read_primary_integer(mut decoder: Decoder) -> i32 fails { deadlock.data.Error } {
+    decoder.buffers.primary.integers.read_i32(decoder.buffers.primary_data)?
+}
+
+priv fn read_string_value(mut decoder: Decoder) -> str fails { deadlock.data.Error } {
+    let identifier = read_primary_integer(mut decoder)?
+    find_string(decoder.buffers.strings, identifier, mut decoder.value_bytes)?
+}
+
+priv fn read_blob(mut decoder: Decoder) -> Vec<u8> fails { deadlock.data.Error } {
+    if decoder.version == 1 {
+        let length = decoder.buffers.primary.integers.read_length(decoder.buffers.primary_data)?
+        decoder.value_bytes = checked_total([decoder.value_bytes, length])?
+        return decoder.buffers.primary.bytes.read(decoder.buffers.primary_data, length)?.to_vec()
+    }
+    let .Some(length) = decoder.buffers.blob_lengths.get_cloned(decoder.next_blob) else {
+        fail deadlock.data.Error.new("KV3 blob has no length entry")
+    }
+    decoder.next_blob += 1
+    decoder.value_bytes = checked_total([decoder.value_bytes, length])?
+    decoder.blobs.read(decoder.buffers.blobs, length)?.to_vec()
+}
+
+priv fn read_array(mut decoder: Decoder, tag: u8, depth: u64, mut array_type: Option<(u8, Kv3Flag)>) -> Kv3Kind fails { deadlock.data.Error } {
+    let count = if tag >= 24 {
+        decoder.buffers.primary.bytes.read_byte(decoder.buffers.primary_data)?.to_u64()
+    } else {
+        decoder.buffers.primary.integers.read_count(decoder.buffers.primary_data)?
+    }
+    check_children(count, decoder.remaining_values)?
+    let previous_buffer = decoder.alternate_active
+    let values: Vec<Kv3Value> = []
+    if tag == 8 {
+        decoder.alternate_active = false
+        for _ in 0..count { values.push(read_value(mut decoder, depth + 1)?) }
+    } else {
+        if tag == 25 && decoder.version != 5 {
+            fail deadlock.data.Error.new("KV3 type 25 requires version 5")
+        }
+        decoder.alternate_active = tag == 25
+        let (element_tag, element_flag) = read_value_type(mut decoder)?
+        array_type = .Some((element_tag, element_flag))
+        for _ in 0..count {
+            values.push(read_typed_value(mut decoder, element_tag, element_flag, depth + 1)?)
+        }
+    }
+    decoder.alternate_active = previous_buffer
+    .Array(move values)
+}
+
+priv fn read_object_count(mut decoder: Decoder) -> u64 fails { deadlock.data.Error } {
+    let .Some(objects) = decoder.buffers.objects else {
+        let count = read_scalar(mut decoder, 4)?
+        if count > MAX_BINARY_BYTES { fail deadlock.data.Error.new("Binary length exceeds 128 MiB") }
+        check_count(count)?
+        return count
+    }
+    let next = objects
+    let count = next.read_count(decoder.buffers.primary_data)?
+    decoder.buffers.objects = .Some(next)
+    count
+}
+
+priv fn read_object(mut decoder: Decoder, depth: u64) -> Kv3Kind fails { deadlock.data.Error } {
+    let count = read_object_count(mut decoder)?
+    check_children(count, decoder.remaining_values)?
+    let previous_buffer = decoder.alternate_active
+    decoder.alternate_active = false
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let members: Vec<(str, Kv3Value)> = []
+    for index in 0..count {
+        let identifier = read_primary_integer(mut decoder)?
+        let name: str = if identifier == -1 {
+            "$index"
+        } else {
+            find_string(decoder.buffers.strings, identifier, mut decoder.value_bytes)?
+        }
+        if !names.insert(name.clone()) {
+            fail deadlock.data.Error.new("KV3 object contains duplicate field $name")
+        }
+        let value = read_value(mut decoder, depth + 1)?
+        members.push((move name, move value))
+    }
+    decoder.alternate_active = previous_buffer
+    .Object(move members)
+}
+
+priv fn finish_decoder(decoder: Decoder) fails { deadlock.data.Error } {
+    decoder.buffers.primary.finish()?
+    if decoder.buffers.alternate is .Some(alternate) { alternate.finish()? }
+    decoder.buffers.types.finish("KV3 type stream")?
+    if decoder.buffers.objects is .Some(objects) { objects.finish("KV3 object count stream")? }
+    decoder.blobs.finish("KV3 blob stream")?
+    if decoder.next_blob != decoder.buffers.blob_lengths.len() {
+        fail deadlock.data.Error.new("KV3 blob length table contains unused entries")
+    }
+}

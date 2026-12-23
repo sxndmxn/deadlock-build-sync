@@ -1,0 +1,105 @@
+namespace deadlock.steam
+
+test "Rust account numbers can have a plus sign and zeros" {
+    assert parse_account("7") == .Some(7) && parse_account("+007") == .Some(7) && parse_account("0") == .Some(0)
+    assert parse_account("4294967295") == .Some(std.u32.MAX)
+    for name in ["", "+", "-1", "4294967296", "99999999999999999999999", " 7", "7a", "++7"] { assert parse_account(name).is_none() }
+}
+
+priv fn create_account(home: str, account: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = std.path.join(home, ".local/share/Steam/userdata/$account/$APPLICATION_ID/remote/cfg")
+    std.sys.Fs.make_dir_all(directory)?
+    std.path.join(directory, CACHE_FILENAME)
+}
+
+test "a search finds one cache and resolves links" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let home = root.path()
+        assert steam_roots(home)? == []
+        assert message_of(try discover_cache(CacheSearch {}, home)) == "No Deadlock Steam cache matches the request"
+        let cache = create_account(home, "7")?
+        std.sys.Fs.make_dir_all(std.path.join(home, ".steam"))?
+        std.sys.Fs.symlink("../.local/share/Steam", std.path.join(home, ".steam/steam"))?
+        std.sys.Fs.symlink("missing", std.path.join(home, ".steam/root"))?
+        assert steam_roots(home)? == [std.path.join(home, ".local/share/Steam")]
+        assert (try discover_cache(CacheSearch {}, home)).is_err()
+        let expected = CacheLocation {
+            account_id: 7, cache_path: cache.clone(), app_directory: std.path.join(home, ".local/share/Steam/userdata/7/$APPLICATION_ID"),
+        }
+        assert discover_restore_location(CacheSearch {}, home)? == expected
+        std.sys.Fs.write(cache, [1])?
+        assert discover_cache(CacheSearch {}, home)? == expected
+        let _ = create_account(home, "0")?
+        let _ = create_account(home, "text")?
+        assert discover_restore_location(CacheSearch {}, home)? == expected
+        let second = create_account(home, "12")?
+        std.sys.Fs.write(second, [1])?
+        assert message_of(try discover_cache(CacheSearch {}, home))
+            == "Multiple Steam caches match: 7 at $cache, 12 at $second. Set --account-id or --cache-path"
+        assert discover_cache(CacheSearch { account_id: .Some(12) }, home)?.cache_path == second
+        assert message_of(try discover_cache(CacheSearch { account_id: .Some(0) }, home)) == "Steam account ID must be positive"
+        assert (try discover_cache(CacheSearch { account_id: .Some(8) }, home)).is_err()
+    }
+}
+
+test "an explicit path gives the account" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let home = root.path()
+        let cache = create_account(home, "7")?
+        let search = CacheSearch { cache_path: .Some(cache.clone()) }
+        assert message_of(try discover_cache(search, home)) == "Steam cache path must be a regular file"
+        assert discover_restore_location(search, home)?.account_id == 7
+        std.sys.Fs.write(cache, [1])?
+        assert discover_cache(search, home)?.app_directory == std.path.join(home, ".local/share/Steam/userdata/7/$APPLICATION_ID")
+        search.account_id = .Some(8)
+        assert message_of(try discover_cache(search, home)) == "Steam cache account does not match --account-id"
+        let plain = std.path.join(home, "plain.kv3")
+        std.sys.Fs.write(plain, [1])?
+        assert message_of(try discover_cache(CacheSearch { cache_path: .Some(plain.clone()) }, home))
+            == "A nonstandard cache path requires --account-id"
+        assert discover_cache(CacheSearch { cache_path: .Some(plain.clone()), account_id: .Some(9) }, home)?.account_id == 9
+        assert message_of(try discover_cache(CacheSearch { cache_path: .Some(home.clone()) }, home)) == "Steam cache path must be a regular file"
+        let missing = std.path.join(home, "none/cache.kv3")
+        assert message_of(try discover_cache(CacheSearch { cache_path: .Some(missing.clone()) }, home))
+            == "Cannot resolve cache $missing: No such file or directory (os error 2)"
+    }
+}
+
+priv fn find_name(document: str) -> str {
+    let .Some((start, end)) = find_user(document, 76_561_197_960_265_735) else { return "no user" }
+    let .Some((first, last)) = find_persona(document, start, end) else { return "no persona" }
+    decode_name(document[first..last])
+}
+
+test "the persona name comes from the block of the account" {
+    let id = "\"76561197960265735\""
+    assert find_name("\"users\"\n{\n\t$id\n\t{\n\t\t\"PersonaName\"\t\t\"Name\"\n\t}\n}") == "Name"
+    assert find_name("\"76561197960265736\"\n{\n\"PersonaName\" \"Other\"\n}\n$id\n{\n\"PersonaName\" \"Name\"\n}") == "Name"
+    // A brace after other text on its line does not end the block.
+    assert find_name("$id {\n\"A\" \"}\"\n\"PersonaName\" \"a}b\"\n \t}") == "a}b"
+    assert find_name("$id { \"PersonaName\" \"Name\" }") == "no user"
+    assert find_name("$id\n{\n}\n\"PersonaName\" \"Name\"\n}") == "no persona"
+    assert find_name("$id\n{\n\"PersonaName\" \"a\\\"b\\\\c\\n\u{a0}\"\n}") == "a\"b\\c\\n"
+    assert find_name("$id x $id\n{\n\"PersonaName\" \"PersonaName\" \"Name\"\n}") == "PersonaName"
+    assert find_name("$id\n{\n\"PersonaName\" \"open\n}") == "no persona"
+    assert find_name("$id\n{\n\"PersonaName\" \"a\\\nb\"\n\"PersonaName\" \"Name\"\n}") == "Name"
+    assert find_name("") == "no user" && find_name(id) == "no user" && find_name("$id {") == "no user"
+}
+
+test "a persona search skips unusable files" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        for name in ["a", "b", "c"] { std.sys.Fs.make_dir_all(root.join("$name/config")?)? }
+        std.sys.Fs.write(root.join("b/config/loginusers.vdf")?, [0xff])?
+        let text = "\"76561197960265735\"\n{\n\"PersonaName\" \"Größe\"\n}\n"
+        std.sys.Fs.write(root.join("c/config/loginusers.vdf")?, std.bytes.of_str(text))?
+        let roots: Vec<str> = [root.join("a")?, root.join("b")?, root.join("c")?]
+        assert local_steam_persona(7, roots) == .Some("Größe")
+        assert local_steam_persona(8, roots) == .None
+    }
+}

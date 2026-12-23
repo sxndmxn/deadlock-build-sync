@@ -1,0 +1,379 @@
+namespace deadlock.guides
+
+priv fn optional_json<T>(value: Option<T>, encode: T -> deadlock.data.Json) -> deadlock.data.Json {
+    if value is .Some(content) { encode(content) } else { .Null }
+}
+
+pub fn HeroBuildCatalog.to_json(catalog: HeroBuildCatalog) -> deadlock.data.Json {
+    let value = deadlock.data.Json.object([
+        ("schema_version", .Unsigned(catalog.schema_version)),
+        ("method", .Text(catalog.method.clone())),
+        ("client_version", .Unsigned(catalog.client_version)),
+        ("patch", catalog.patch.to_json()),
+        ("cohort", catalog.cohort.to_json()),
+        ("heroes", .List([hero.to_json() for hero in catalog.heroes])),
+    ])
+    if catalog.rules is .Some(content) { value.set("rules", content.to_json()) }
+    if !catalog.counter_evidence.is_empty() { value.set("counter_evidence", .List([evidence.to_json() for evidence in catalog.counter_evidence])) }
+    value
+}
+
+pub fn HeroBuildCatalog.from_json(value: deadlock.data.Json) -> HeroBuildCatalog fails { deadlock.data.Error } {
+    check_fields(value, "HeroBuildCatalog", [
+        "schema_version", "method", "rules", "client_version", "patch", "cohort", "counter_evidence", "heroes",
+    ])?
+    HeroBuildCatalog {
+        schema_version: decode_u32(required(value, "schema_version")?)?,
+        method: decode_text(required(value, "method")?)?,
+        rules: if optional(value, "rules") is .Some(content) { .Some(BuildRules.from_json(content)?) } else { .None },
+        client_version: decode_u64(required(value, "client_version")?)?,
+        patch: patch_from_json(required(value, "patch")?)?,
+        cohort: BuildCohort.from_json(required(value, "cohort")?)?,
+        counter_evidence: if value.get("counter_evidence") is .Some(content) { [CounterEvidence.from_json(evidence)? for evidence in decode_list(content)?] } else { [] },
+        heroes: [HeroBuild.from_json(hero)? for hero in decode_list(required(value, "heroes")?)?],
+    }
+}
+
+pub fn BuildRules.to_json(rules: BuildRules) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("variant_distinct_items", .Unsigned(rules.variant_distinct_items)),
+        ("variant_separation", deadlock.data.Json.float(rules.variant_separation)),
+    ])
+}
+
+pub fn BuildRules.from_json(value: deadlock.data.Json) -> BuildRules fails { deadlock.data.Error } {
+    check_fields(value, "BuildRules", ["variant_distinct_items", "variant_separation"])?
+    BuildRules {
+        variant_distinct_items: decode_unsigned(required(value, "variant_distinct_items")?, std.u64.MAX, "usize")?,
+        variant_separation: decode_f64(required(value, "variant_separation")?)?,
+    }
+}
+
+pub fn CounterEvidence.to_json(evidence: CounterEvidence) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("target", .Text(evidence.target.label())),
+        ("phases", .List([phase.to_json() for phase in evidence.phases])),
+    ])
+}
+
+pub fn CounterEvidence.from_json(value: deadlock.data.Json) -> CounterEvidence fails { deadlock.data.Error } {
+    check_fields(value, "CounterEvidence", ["target", "phases"])?
+    CounterEvidence {
+        target: CounterTarget.from_json(required(value, "target")?)?,
+        phases: [CounterPhase.from_json(phase)? for phase in decode_list(required(value, "phases")?)?],
+    }
+}
+
+pub fn CounterPhase.to_json(phase: CounterPhase) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("phase_s", .Unsigned(phase.phase_s)),
+        ("coefficient", deadlock.data.Json.float(phase.coefficient)),
+        ("standard_error", deadlock.data.Json.float(phase.standard_error)),
+        ("observations", .Unsigned(phase.observations)),
+    ])
+}
+
+pub fn CounterPhase.from_json(value: deadlock.data.Json) -> CounterPhase fails { deadlock.data.Error } {
+    check_fields(value, "CounterPhase", ["phase_s", "coefficient", "standard_error", "observations"])?
+    CounterPhase {
+        phase_s: decode_u32(required(value, "phase_s")?)?,
+        coefficient: decode_f64(required(value, "coefficient")?)?,
+        standard_error: decode_f64(required(value, "standard_error")?)?,
+        observations: decode_u64(required(value, "observations")?)?,
+    }
+}
+
+pub fn CounterPanel.to_json(panel: CounterPanel) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("target", .Text(panel.target.label())),
+        ("items", .List([item.to_json() for item in panel.items])),
+    ])
+}
+
+pub fn CounterPanel.from_json(value: deadlock.data.Json) -> CounterPanel fails { deadlock.data.Error } {
+    check_fields(value, "CounterPanel", ["target", "items"])?
+    CounterPanel {
+        target: CounterTarget.from_json(required(value, "target")?)?,
+        items: [BuildItem.from_json(item)? for item in decode_list(required(value, "items")?)?],
+    }
+}
+
+pub fn BuildCohort.to_json(cohort: BuildCohort) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("minimum_badge", .Unsigned(cohort.minimum_badge)),
+        ("maximum_badge", .Unsigned(cohort.maximum_badge)),
+        ("since", .Text(cohort.since.clone())),
+        ("as_of", .Text(cohort.as_of.clone())),
+        ("player_matches", .Unsigned(cohort.player_matches)),
+    ])
+}
+
+pub fn BuildCohort.from_json(value: deadlock.data.Json) -> BuildCohort fails { deadlock.data.Error } {
+    check_fields(value, "BuildCohort", ["minimum_badge", "maximum_badge", "since", "as_of", "player_matches"])?
+    BuildCohort {
+        minimum_badge: decode_unsigned(required(value, "minimum_badge")?, 65_535, "u16")?,
+        maximum_badge: decode_unsigned(required(value, "maximum_badge")?, 65_535, "u16")?,
+        since: decode_text(required(value, "since")?)?,
+        as_of: decode_text(required(value, "as_of")?)?,
+        player_matches: decode_u64(required(value, "player_matches")?)?,
+    }
+}
+
+pub fn HeroBuild.to_json(build: HeroBuild) -> deadlock.data.Json {
+    let value = deadlock.data.Json.object([
+        ("hero_id", .Unsigned(build.hero_id)),
+        ("hero_name", .Text(build.hero_name.clone())),
+        ("title", .Text(build.title.clone())),
+        ("tag_ids", .List([deadlock.data.Json.Unsigned(number) for number in build.tag_ids])),
+        ("key_ability_name", optional_json(build.key_ability_name) { content => .Text(content.clone()) }),
+        ("ability_focus", optional_json(build.ability_focus) { content => content.to_json() }),
+        ("core", .List([item.to_json() for item in build.core])),
+        ("situational", .List([item.to_json() for item in build.situational])),
+        ("key_item_id", .Unsigned(build.key_item_id)),
+        ("power_spike_net_worth", .Unsigned(build.power_spike_net_worth)),
+        ("ability_ids", deadlock.data.Json.unsigned_list(build.ability_ids)),
+        ("ability_matches", .Unsigned(build.ability_matches)),
+        ("evaluation", build.evaluation.to_json()),
+        ("observations", .Unsigned(build.observations)),
+    ])
+    if build.generic { value.set("generic", .Bool(true)) }
+    if build.variant_id is .Some(content) { value.set("variant_id", .Text(content.clone())) }
+    if !build.counters.is_empty() { value.set("counters", .List([panel.to_json() for panel in build.counters])) }
+    if build.main_contrast is .Some(content) { value.set("main_contrast", content.to_json()) }
+    value
+}
+
+pub fn HeroBuild.from_json(value: deadlock.data.Json) -> HeroBuild fails { deadlock.data.Error } {
+    check_fields(value, "HeroBuild", [
+        "generic", "hero_id", "hero_name", "variant_id", "title", "tag_ids", "key_ability_name",
+        "ability_focus", "core", "situational", "key_item_id", "power_spike_net_worth", "ability_ids",
+        "ability_matches", "evaluation", "observations", "counters", "main_contrast",
+    ])?
+    HeroBuild {
+        generic: if value.get("generic") is .Some(content) { decode_bool(content)? } else { false },
+        hero_id: decode_u64(required(value, "hero_id")?)?,
+        hero_name: decode_text(required(value, "hero_name")?)?,
+        variant_id: if optional(value, "variant_id") is .Some(content) { .Some(decode_text(content)?) } else { .None },
+        title: decode_text(required(value, "title")?)?,
+        tag_ids: decode_tags(required(value, "tag_ids")?)?,
+        key_ability_name: if optional(value, "key_ability_name") is .Some(content) { .Some(decode_text(content)?) } else { .None },
+        ability_focus: if optional(value, "ability_focus") is .Some(content) { .Some(AbilityFocus.from_json(content)?) } else { .None },
+        core: [BuildItem.from_json(item)? for item in decode_list(required(value, "core")?)?],
+        situational: [BuildItem.from_json(item)? for item in decode_list(required(value, "situational")?)?],
+        key_item_id: decode_u64(required(value, "key_item_id")?)?,
+        power_spike_net_worth: decode_u32(required(value, "power_spike_net_worth")?)?,
+        ability_ids: [decode_u64(id)? for id in decode_list(required(value, "ability_ids")?)?],
+        ability_matches: decode_u64(required(value, "ability_matches")?)?,
+        evaluation: BuildEvaluation.from_json(required(value, "evaluation")?)?,
+        observations: decode_u64(required(value, "observations")?)?,
+        counters: if value.get("counters") is .Some(content) { [CounterPanel.from_json(panel)? for panel in decode_list(content)?] } else { [] },
+        main_contrast: if optional(value, "main_contrast") is .Some(content) { .Some(BuildContrast.from_json(content)?) } else { .None },
+    }
+}
+
+pub fn BuildContrast.to_json(contrast: BuildContrast) -> deadlock.data.Json {
+    let value = deadlock.data.Json.object([
+        ("coefficient", deadlock.data.Json.float(contrast.coefficient)),
+        ("standard_error", deadlock.data.Json.float(contrast.standard_error)),
+        ("observations", .Unsigned(contrast.observations)),
+    ])
+    if contrast.support is .Some(content) { value.set("support", content.to_json()) }
+    value
+}
+
+pub fn BuildContrast.from_json(value: deadlock.data.Json) -> BuildContrast fails { deadlock.data.Error } {
+    check_fields(value, "BuildContrast", ["coefficient", "standard_error", "observations", "support"])?
+    BuildContrast {
+        coefficient: decode_f64(required(value, "coefficient")?)?,
+        standard_error: decode_f64(required(value, "standard_error")?)?,
+        observations: decode_u64(required(value, "observations")?)?,
+        support: if optional(value, "support") is .Some(content) { .Some(ContrastSupport.from_json(content)?) } else { .None },
+    }
+}
+
+pub fn ContrastSupport.to_json(support: ContrastSupport) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("main_matches", .Unsigned(support.main_matches)),
+        ("variant_matches", .Unsigned(support.variant_matches)),
+    ])
+}
+
+pub fn ContrastSupport.from_json(value: deadlock.data.Json) -> ContrastSupport fails { deadlock.data.Error } {
+    check_fields(value, "ContrastSupport", ["main_matches", "variant_matches"])?
+    ContrastSupport {
+        main_matches: decode_u64(required(value, "main_matches")?)?,
+        variant_matches: decode_u64(required(value, "variant_matches")?)?,
+    }
+}
+
+pub fn BuildItem.to_json(item: BuildItem) -> deadlock.data.Json {
+    let value = deadlock.data.Json.object([
+        ("item_id", .Unsigned(item.item_id)),
+        ("name", .Text(item.name.clone())),
+        ("tier", .Unsigned(item.tier)),
+        ("cost", .Unsigned(item.cost)),
+        ("phase_s", .Unsigned(item.phase_s)),
+        ("adoption", deadlock.data.Json.float(item.adoption)),
+        ("win_rate", deadlock.data.Json.float(item.win_rate)),
+        ("effect", deadlock.data.Json.float(item.effect)),
+        ("median_net_worth", .Unsigned(item.median_net_worth)),
+        ("soul_window", .List([deadlock.data.Json.Unsigned(number) for number in item.soul_window])),
+        ("imbue_target", optional_json(item.imbue_target) { content => content.to_json() }),
+    ])
+    if item.statistics is .Some(content) { value.set("statistics", content.to_json()) }
+    if item.target_net_worth is .Some(content) { value.set("target_net_worth", .Unsigned(content)) }
+    value
+}
+
+pub fn BuildItem.from_json(value: deadlock.data.Json) -> BuildItem fails { deadlock.data.Error } {
+    check_fields(value, "BuildItem", [
+        "item_id", "name", "tier", "cost", "phase_s", "adoption", "win_rate", "statistics", "effect",
+        "median_net_worth", "target_net_worth", "soul_window", "imbue_target",
+    ])?
+    BuildItem {
+        item_id: decode_u64(required(value, "item_id")?)?,
+        name: decode_text(required(value, "name")?)?,
+        tier: decode_unsigned(required(value, "tier")?, 255, "u8")?,
+        cost: decode_u32(required(value, "cost")?)?,
+        phase_s: decode_u32(required(value, "phase_s")?)?,
+        adoption: decode_f64(required(value, "adoption")?)?,
+        win_rate: decode_f64(required(value, "win_rate")?)?,
+        statistics: if optional(value, "statistics") is .Some(content) { .Some(ItemStatistics.from_json(content)?) } else { .None },
+        effect: decode_f64(required(value, "effect")?)?,
+        median_net_worth: decode_u32(required(value, "median_net_worth")?)?,
+        target_net_worth: if optional(value, "target_net_worth") is .Some(content) { .Some(decode_u32(content)?) } else { .None },
+        soul_window: decode_window(required(value, "soul_window")?)?,
+        imbue_target: if optional(value, "imbue_target") is .Some(content) { .Some(ImbueTarget.from_json(content)?) } else { .None },
+    }
+}
+
+pub fn ItemStatistics.to_json(statistics: ItemStatistics) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("hero_matches", .Unsigned(statistics.hero_matches)),
+        ("buyer_matches", .Unsigned(statistics.buyer_matches)),
+        ("buyer_wins", .Unsigned(statistics.buyer_wins)),
+    ])
+}
+
+pub fn ItemStatistics.from_json(value: deadlock.data.Json) -> ItemStatistics fails { deadlock.data.Error } {
+    check_fields(value, "ItemStatistics", ["hero_matches", "buyer_matches", "buyer_wins"])?
+    ItemStatistics {
+        hero_matches: decode_u64(required(value, "hero_matches")?)?,
+        buyer_matches: decode_u64(required(value, "buyer_matches")?)?,
+        buyer_wins: decode_u64(required(value, "buyer_wins")?)?,
+    }
+}
+
+pub fn ImbueTarget.to_json(target: ImbueTarget) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("ability_id", .Unsigned(target.ability_id)),
+        ("matches", .Unsigned(target.matches)),
+        ("observations", .Unsigned(target.observations)),
+    ])
+}
+
+pub fn ImbueTarget.from_json(value: deadlock.data.Json) -> ImbueTarget fails { deadlock.data.Error } {
+    check_fields(value, "ImbueTarget", ["ability_id", "matches", "observations"])?
+    ImbueTarget {
+        ability_id: decode_u64(required(value, "ability_id")?)?,
+        matches: decode_u64(required(value, "matches")?)?,
+        observations: decode_u64(required(value, "observations")?)?,
+    }
+}
+
+pub fn AbilityFocus.to_json(focus: AbilityFocus) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("ability_id", .Unsigned(focus.ability_id)),
+        ("name", .Text(focus.name.clone())),
+        ("supporting_item_ids", deadlock.data.Json.unsigned_list(focus.supporting_item_ids)),
+    ])
+}
+
+pub fn AbilityFocus.from_json(value: deadlock.data.Json) -> AbilityFocus fails { deadlock.data.Error } {
+    check_fields(value, "AbilityFocus", ["ability_id", "name", "supporting_item_ids"])?
+    AbilityFocus {
+        ability_id: decode_u64(required(value, "ability_id")?)?,
+        name: decode_text(required(value, "name")?)?,
+        supporting_item_ids: [decode_u64(id)? for id in decode_list(required(value, "supporting_item_ids")?)?],
+    }
+}
+
+pub fn BuildEvaluation.to_json(evaluation: BuildEvaluation) -> deadlock.data.Json {
+    let value = deadlock.data.Json.object([
+        ("agreement_coefficient", deadlock.data.Json.float(evaluation.agreement_coefficient)),
+        ("standard_error", deadlock.data.Json.float(evaluation.standard_error)),
+        ("observations", .Unsigned(evaluation.observations)),
+        ("confidence", .Text(evaluation.confidence.label())),
+    ])
+    if evaluation.hero_estimate is .Some(content) { value.set("hero_estimate", content.to_json()) }
+    value
+}
+
+pub fn BuildEvaluation.from_json(value: deadlock.data.Json) -> BuildEvaluation fails { deadlock.data.Error } {
+    check_fields(value, "BuildEvaluation", ["agreement_coefficient", "standard_error", "observations", "confidence", "hero_estimate"])?
+    BuildEvaluation {
+        agreement_coefficient: decode_f64(required(value, "agreement_coefficient")?)?,
+        standard_error: decode_f64(required(value, "standard_error")?)?,
+        observations: decode_u64(required(value, "observations")?)?,
+        confidence: Confidence.from_json(required(value, "confidence")?)?,
+        hero_estimate: if optional(value, "hero_estimate") is .Some(content) { .Some(HeroEstimate.from_json(content)?) } else { .None },
+    }
+}
+
+pub fn HeroEstimate.to_json(estimate: HeroEstimate) -> deadlock.data.Json {
+    deadlock.data.Json.object([
+        ("agreement_coefficient", deadlock.data.Json.float(estimate.agreement_coefficient)),
+        ("standard_error", deadlock.data.Json.float(estimate.standard_error)),
+    ])
+}
+
+pub fn HeroEstimate.from_json(value: deadlock.data.Json) -> HeroEstimate fails { deadlock.data.Error } {
+    check_fields(value, "HeroEstimate", ["agreement_coefficient", "standard_error"])?
+    HeroEstimate {
+        agreement_coefficient: decode_f64(required(value, "agreement_coefficient")?)?,
+        standard_error: decode_f64(required(value, "standard_error")?)?,
+    }
+}
+
+pub fn CounterTarget.from_json(value: deadlock.data.Json) -> CounterTarget fails { deadlock.data.Error } {
+    match decode_variant(value, ["weapon", "spirit", "sustain"])? {
+        0 => .Weapon,
+        1 => .Spirit,
+        _ => .Sustain,
+    }
+}
+
+pub fn Confidence.from_json(value: deadlock.data.Json) -> Confidence fails { deadlock.data.Error } {
+    match decode_variant(value, ["strong", "moderate", "limited"])? {
+        0 => .Strong,
+        1 => .Moderate,
+        _ => .Limited,
+    }
+}
+
+priv fn decode_tags(value: deadlock.data.Json) -> [u64; 3] fails { deadlock.data.Error } {
+    let items = decode_array(value, 3)?
+    [decode_u64(items[0])?, decode_u64(items[1])?, decode_u64(items[2])?]
+}
+
+priv fn decode_window(value: deadlock.data.Json) -> [u64; 2] fails { deadlock.data.Error } {
+    let items = decode_array(value, 2)?
+    [decode_u32(items[0])?, decode_u32(items[1])?]
+}
+
+/// Decodes a patch with the same error text as the other catalog values.
+priv fn patch_from_json(value: deadlock.data.Json) -> deadlock.data.Patch fails { deadlock.data.Error } {
+    check_fields(value, "Patch", [
+        "identity", "title", "start_timestamp", "published_at", "source", "guid", "link", "content_sha256",
+    ])?
+    deadlock.data.Patch {
+        identity: decode_text(required(value, "identity")?)?,
+        title: decode_text(required(value, "title")?)?,
+        start_timestamp: decode_i64(required(value, "start_timestamp")?)?,
+        published_at: decode_text(required(value, "published_at")?)?,
+        source: decode_text(required(value, "source")?)?,
+        guid: decode_text(required(value, "guid")?)?,
+        link: decode_text(required(value, "link")?)?,
+        content_sha256: decode_text(required(value, "content_sha256")?)?,
+    }
+}

@@ -1,0 +1,94 @@
+namespace deadlock.guides
+
+/// Assigns an inferred ability focus, its icon, and a title without the hero name.
+///
+/// A key item that is absent from CORE is an error.
+pub fn assign_build_focus(mut build: HeroBuild, assets: [deadlock.data.Json]) fails { deadlock.data.Error } {
+    let upgrade_ability = (try first_fully_upgraded_ability(build.ability_ids)).ok()
+    if upgrade_ability is .Some(ability) { build.tag_ids[0] = ability }
+    let focus = select_ability_focus(build, assets)
+    let item_name: str = if build.key_item() is .Some(item) {
+        item.name.clone()
+    } else {
+        fail deadlock.data.Error.new("Build key item is not in CORE")
+    }
+    let ability_name: Option<str> = .None
+    if focus is .Some(content) {
+        ability_name = .Some(content.name.clone())
+        build.tag_ids[0] = content.ability_id
+    } else if upgrade_ability.is_some() && has_key_ability_name(build) {
+        ability_name = build.key_ability_name.clone()
+    }
+    build.title = format_build_title(ability_name, item_name)
+    build.ability_focus = move focus
+}
+
+priv fn select_ability_focus(build: HeroBuild, assets: [deadlock.data.Json]) -> Option<AbilityFocus> {
+    let ability_id: u64 = 0
+    let supporting_item_ids: Vec<u64> = []
+    for item in build.core {
+        let .Some(target) = select_focus_target(item, assets) else { continue }
+        if supporting_item_ids.is_empty() { ability_id = target }
+        if target != ability_id { return .None }
+        supporting_item_ids.push(item.item_id)
+    }
+    if supporting_item_ids.is_empty() || !supports_ability_focus(build, ability_id, supporting_item_ids) {
+        return .None
+    }
+    let .Some(ability) = find_asset(assets, ability_id) else { return .None }
+    let .Some(text) = member_text(ability, "name") else { return .None }
+    let name = trim_text(text)
+    if !member_is(ability, "type", "ability") || !belongs_to_hero(ability, build.hero_id) || name.is_empty()
+        || !build.ability_ids.contains(ability_id) {
+        return .None
+    }
+    .Some(AbilityFocus { ability_id, name, supporting_item_ids })
+}
+
+priv fn select_focus_target(item: BuildItem, assets: [deadlock.data.Json]) -> Option<u64> {
+    let .Some(target) = item.imbue_target else { return .None }
+    if (try target.validate()).is_err() { return .None }
+    let .Some(asset) = find_asset(assets, item.item_id) else { return .None }
+    if can_support_ability_focus(asset) { .Some(target.ability_id) } else { .None }
+}
+
+priv fn can_support_ability_focus(asset: deadlock.data.Json) -> bool {
+    if !member_is(asset, "type", "upgrade")
+        || has_positive_property(asset, ["AmmoReloadPercent", "WeaponPowerPerStack", "BulletsBonusMagicDamage"]) {
+        return false
+    }
+    let .Some(imbue) = member_text(asset, "imbue") else { return false }
+    match imbue {
+        "imbue_modifier_value" => has_positive_property(asset, [
+            "TechRadiusMultiplier",
+            "TechRangeMultiplier",
+            "CooldownReduction",
+            "BonusAbilityDurationPercent",
+            "ImbuedCooldownReduction",
+            "ImbuedTechPower",
+            "ImbuedBonusDamage",
+            "ImbuedBonusDuration",
+        ]),
+        "imbue_active" | "imbue_active_non_ult" => has_positive_property(asset, [
+            "ImbuedTechPower",
+            "ImbueAbilityLifesteal",
+            "TechDamagePercent",
+            "BonusAbilityCharges",
+            "BonusAbilityChargesNonCharge",
+            "ImbuedCooldownMultiplier",
+        ]),
+        _ => false,
+    }
+}
+
+/// Returns true when one of the named properties has a positive finite value.
+priv fn has_positive_property(asset: deadlock.data.Json, names: Vec<str>) -> bool {
+    let .Some(properties) = asset.get("properties") else { return false }
+    for name in names {
+        let .Some(property) = properties.get(name) else { continue }
+        let .Some(value) = property.get("value") else { continue }
+        let number: f64 = value.as_f64() ?? std.num.parse_f64(value.as_text() ?? "") ?? 0.0
+        if number.is_finite() && number > 0.0 { return true }
+    }
+    false
+}

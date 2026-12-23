@@ -1,0 +1,8 @@
+Package {
+    name: "deadlock.math"
+    version: "0.2.0"
+    ffi: Ffi {
+        symbols: ["exp", "log", "log1p", "tanh"]
+        linux: Link { libs: ["m"] }
+    }
+}

@@ -1,0 +1,65 @@
+/// The builds of one hero: the main build, the additional builds, and the dropped candidates.
+///
+/// Production and the experiments call these functions, so an experiment cannot test a
+/// selection that production does not make.
+namespace deadlock.analysis
+
+/// The builds that the selector chose from the development fold. The held-out test uses them.
+pub struct DevelopmentBuilds {
+    /// The main build, when the hero has development effects.
+    pub main: Option<AssembledBuild>
+    pub variants: Vec<ItemVariant>
+}
+
+/// The assembled builds of one hero.
+pub struct HeroAssembly {
+    pub main: AssembledBuild
+    /// True when the hero has no item effects of its own and the main build is generic.
+    pub generic: bool
+    /// The installed additional builds, from all folds. The owners are the distinct player matches of all folds.
+    pub variants: Vec<ItemVariant> = []
+    /// Key items that the development selection chose and that production dropped.
+    pub dropped: Vec<(u64, VariantGate)> = []
+}
+
+/// Selects the builds of a hero from its development states and effects.
+///
+/// Fails when the owner statistics are invalid.
+pub fn select_development_builds(hero_id: u64, states: [LandmarkState], selected: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, rule: VariantSelection)
+    -> DevelopmentBuilds needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let main = assemble_build(hero_id, table, catalog, medians, ItemScoring {})
+    let development = filter_states(states, selected) { state => !state.is_test() }
+    let variants: Vec<ItemVariant> = []
+    if main is .Some(build) {
+        variants = select_item_variants(hero_id, states, development, table, catalog, medians, build, rule)?.selected
+    }
+    DevelopmentBuilds { main: move main, variants: move variants }
+}
+
+/// Assembles the installed builds of a hero from its landmark states.
+///
+/// The main build uses all folds. A hero without its own item effects gets the generic
+/// build of all heroes. The selector chooses additional builds from the development fold,
+/// and this function re-assembles each one from all folds and checks that it is distinct.
+///
+/// Fails when the run has no item effects at all, or when assembly fails.
+pub fn refit_builds(hero_id: u64, states: [LandmarkState], selected: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog, medians: std.BTreeMap<(u64, u64), PurchaseMedian>, rule: VariantSelection, chosen: [ItemVariant])
+    -> HeroAssembly needs { deadlock.math.Libm } fails { deadlock.data.Error } {
+    let own = assemble_build(hero_id, table, catalog, medians, ItemScoring {})
+    let generic = own.is_none()
+    if generic { own = assemble_fallback_build(hero_id, table, catalog, medians) }
+    let .Some(main) = move own else { fail deadlock.data.Error.new("The run has no item effects") }
+    let assembly = HeroAssembly { main: move main, generic }
+    for choice in chosen {
+        let item_id = choice.build.key_item_id
+        let (_, variant) = describe_item_variant(hero_id, item_id, states, selected, table, catalog, medians)?
+        let .Some(production) = move variant else {
+            assembly.dropped.push((item_id, .NoBuild))
+            continue
+        }
+        let distinct = rule.is_distinct(assembly.main, production.build, catalog)
+        for other in assembly.variants { distinct = distinct && rule.is_distinct(other.build, production.build, catalog) }
+        if distinct { assembly.variants.push(production) } else { assembly.dropped.push((item_id, .Similar)) }
+    }
+    assembly
+}

@@ -1,0 +1,15 @@
+namespace deadlock.input
+
+priv fn request_ability_order_stats(
+    session: ApiSession, hero_id: u64, minimum_timestamp: i64, minimum_matches: u32, item_ids: [u64],
+) -> Vec<deadlock.data.Json> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let parameters = session.analytic_parameters(minimum_timestamp)?
+    parameters.push(("hero_id", deadlock.data.Json.Unsigned(hero_id)))
+    parameters.push(("min_matches", deadlock.data.Json.Unsigned(minimum_matches.to_u64())))
+    parameters.push(("min_ability_upgrades", deadlock.data.Json.Unsigned(1)))
+    parameters.push(("max_ability_upgrades", deadlock.data.Json.Unsigned(16)))
+    if !item_ids.is_empty() {
+        parameters.push(("include_item_ids", deadlock.data.Json.List([deadlock.data.Json.Unsigned(id) for id in item_ids])))
+    }
+    object_rows(session.get("/v1/analytics/ability-order-stats", parameters)?, "Ability order statistics")?
+}

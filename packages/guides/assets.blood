@@ -1,0 +1,44 @@
+namespace deadlock.guides
+
+/// Reads a text member. An absent member or another type gives `None`.
+priv fn member_text(value: deadlock.data.Json, name: str) -> Option<view str> from { value } {
+    let .Some(member) = value.get(name) else { return .None }
+    member.as_text()
+}
+
+priv fn member_u64(value: deadlock.data.Json, name: str) -> Option<u64> {
+    let .Some(member) = value.get(name) else { return .None }
+    member.as_u64()
+}
+
+priv fn member_is(value: deadlock.data.Json, name: str, expected: str) -> bool {
+    if member_text(value, name) is .Some(text) { text == expected } else { false }
+}
+
+/// Returns the first asset with the identifier.
+priv fn find_asset(assets: [deadlock.data.Json], id: u64) -> Option<view deadlock.data.Json> from { assets } {
+    for index in 0..assets.len() {
+        if member_u64(assets[index], "id") == .Some(id) { return .Some(assets[index]) }
+    }
+    .None
+}
+
+/// Returns the last asset with the identifier.
+priv fn find_last_asset(assets: [deadlock.data.Json], id: u64) -> Option<view deadlock.data.Json> from { assets } {
+    for index in 0..assets.len() {
+        let last = assets.len() - 1 - index
+        if member_u64(assets[last], "id") == .Some(id) { return .Some(assets[last]) }
+    }
+    .None
+}
+
+/// Returns true when the `hero` field or the `heroes` list of the asset has the hero.
+priv fn belongs_to_hero(asset: deadlock.data.Json, hero_id: u64) -> bool {
+    if member_u64(asset, "hero") == .Some(hero_id) { return true }
+    if asset.get("heroes") is .Some(heroes) && heroes is .List(ids) {
+        for id in ids {
+            if id.as_u64() == .Some(hero_id) { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,144 @@
+namespace deadlock.data
+
+priv struct SummarySpan {
+    label: str
+    depth: u64
+    elapsed: Option<u64> = .None
+    status: str = "incomplete"
+}
+
+priv struct Summary {
+    metadata: Json = .Null
+    spans: std.BTreeMap<u64, SummarySpan> = std.BTreeMap.new()
+    order: Vec<u64> = []
+    truncated: bool = false
+}
+
+priv fn optional_text(value: Json, name: str) -> Option<str> {
+    let .Some(member) = value.get(name) else { return .None }
+    if member.as_text() is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn optional_integer(value: Json, name: str) -> Option<u64> {
+    let .Some(member) = value.get(name) else { return .None }
+    member.as_u64()
+}
+
+priv fn record_event(mut summary: Summary, event: Json) fails { Error } {
+    object(event)?
+    match optional_text(event, "event") ?? "" {
+        "trace_start" => { summary.metadata = event.clone() }
+        "call" => add_span(mut summary, event, "call_id", "function")?,
+        "stage_start" => add_span(mut summary, event, "stage_id", "stage")?,
+        "return" | "stage_end" => {
+            let identifier = optional_integer(event, "call_id") ?? optional_integer(event, "stage_id") ?? 0
+            if summary.spans.get_cloned(identifier) is .Some(span) {
+                summary.spans.insert(identifier, SummarySpan {
+                    label: span.label.clone(),
+                    depth: span.depth,
+                    elapsed: optional_integer(event, "elapsed_ns"),
+                    status: optional_text(event, "status") ?? "incomplete",
+                })
+            }
+        }
+        "trace_complete" => {
+            if !summary.metadata.is_object() { fail Error.new("Trace completion has no start event") }
+            let status = event.get("status")
+            summary.metadata.set("status", if status is .Some(value) { value.to_owned() } else { .Null })
+            summary.metadata.set("elapsed_ns", optional_number(optional_integer(event, "elapsed_ns")))
+        }
+        "trace_truncated" => { summary.truncated = true }
+        _ => {}
+    }
+}
+
+priv fn add_span(mut summary: Summary, event: Json, identifier_name: str, label_name: str) fails { Error } {
+    let identifier = integer(event, identifier_name)?
+    let label = text(event, label_name)?.to_owned()
+    let depth: u64 = match optional_integer(event, "depth") {
+        .Some(depth) => depth,
+        .None => {
+            let parent = optional_integer(event, "parent_call_id") ?? optional_integer(event, "parent_stage_id") ?? 0
+            if summary.spans.get_view(parent) is .Some(span) { span.depth + 1 } else { 0 }
+        }
+    }
+    if depth > 1024 || summary.spans.contains(identifier) {
+        fail Error.new("Trace has excessive depth or repeated span identifiers")
+    }
+    summary.spans.insert(identifier, SummarySpan { label, depth })
+    summary.order.push(identifier)
+}
+
+/// Reads a trace file or directory and renders its operation times.
+pub fn render_trace_summary(path: str, maximum_nodes: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let is_directory = match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+    let file = if is_directory { std.path.join(path, TRACE_FILE) } else { path.clone() }
+    let bytes = read_limited(file, MAXIMUM_TRACE_READ_BYTES, "Execution trace exceeds the size limit")?
+    let content = try { bytes.to_str()? } catch { std.Malformed { .. } => fail Error.new("Execution trace is not UTF-8 text") }
+    let summary = Summary {}
+    let lines = content.lines()
+    for index in 0..lines.len() {
+        let event = try { parse_json(lines[index])? } catch {
+            problem => fail Error.new("Trace line ${index + 1} is invalid: ${problem.message}")
+        }
+        record_event(mut summary, event)?
+    }
+    render_summary(file, summary, maximum_nodes)?
+}
+
+priv fn duration_text(nanoseconds: Option<u64>) -> str {
+    let .Some(value) = nanoseconds else { return "incomplete" }
+    let fraction = "${value % 1_000_000 / 1000}"
+    "${value / 1_000_000}.${std.text.repeat("0", 3 - fraction.len())}$fraction ms"
+}
+
+priv fn render_summary(path: str, summary: Summary, maximum_nodes: u64) -> str fails { Error } {
+    let metadata: view Json = summary.metadata
+    let mode = optional_text(metadata, "mode") ?? "unknown"
+    let output = "Trace: $path\nMode: $mode | Command: ${optional_text(metadata, "command") ?? "unknown"} | Status: ${optional_text(metadata, "status") ?? "incomplete"} | Elapsed: ${duration_text(optional_integer(metadata, "elapsed_ns"))}\n${if mode == "calls" { "Call" } else { "Stage" }} tree:\n"
+    for index in 0..std.num.min(maximum_nodes, summary.order.len()) {
+        if summary.spans.get_view(summary.order[index]) is .Some(span) {
+            output.push("${std.text.repeat("  ", span.depth)}${span.label} [${duration_text(span.elapsed)}, ${span.status}]\n")
+        }
+    }
+    if summary.order.len() > maximum_nodes {
+        output.push("${summary.order.len() - maximum_nodes} additional spans omitted\n")
+    }
+    if summary.truncated { output.push("The trace file reached its size limit. Later events are unavailable.\n") }
+    output.push(render_totals(summary)?)
+    output
+}
+
+priv struct LabelTotal {
+    label: str
+    count: u64 = 0
+    total: u64 = 0
+    maximum: u64 = 0
+}
+
+priv fn render_totals(summary: Summary) -> str fails { Error } {
+    let by_label: std.BTreeMap<str, LabelTotal> = std.BTreeMap.new()
+    for identifier in summary.order {
+        let .Some(span) = summary.spans.get_view(identifier) else { continue }
+        let elapsed = span.elapsed ?? 0
+        let current = by_label.get_cloned(span.label) ?? LabelTotal { label: span.label.clone() }
+        if elapsed > std.u64.MAX - current.total { fail Error.new("Trace duration total exceeds 64 bits") }
+        by_label.insert(span.label.clone(), LabelTotal {
+            label: span.label.clone(),
+            count: current.count + 1,
+            total: current.total + elapsed,
+            maximum: std.num.max(current.maximum, elapsed),
+        })
+    }
+    let totals: Vec<LabelTotal> = []
+    by_label.for_each { label, total => totals.push(total.clone()) }
+    totals.sort_by { first, second => second.total.cmp(first.total) }
+    let output = "Per-function inclusive time:\n"
+    for total in totals {
+        output.push("${duration_text(.Some(total.total))} total | ${duration_text(.Some(total.maximum))} maximum | ${total.count} calls | ${total.label}\n")
+    }
+    output
+}

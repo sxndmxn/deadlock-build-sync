@@ -1,0 +1,43 @@
+namespace deadlock.input
+
+const SOURCE_TIMEOUT_SECONDS: i64 = 120
+const SOURCE_ATTEMPTS: u32 = 5
+
+/// The API responses for a new analysis run.
+pub struct SourceResponses {
+    pub client_version: u64
+    pub client_versions: deadlock.data.Json
+    pub heroes: deadlock.data.Json
+    pub items: deadlock.data.Json
+    pub patches: deadlock.data.Json
+}
+
+/// Requests the source data and uses one client version for all versioned assets.
+///
+/// A request that fails, or a response without a numeric client version, is an error.
+pub fn request_source_responses(
+    base_url: str,
+) -> SourceResponses needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let client = JsonHttpClient.new(base_url, std.time.seconds(SOURCE_TIMEOUT_SECONDS), SOURCE_ATTEMPTS)?
+    client.set_request_interval(request_interval())
+    let no_parameters: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
+    let client_versions = client.get_json(CLIENT_VERSIONS_PATH, no_parameters)?
+    let latest: Option<u64> = .None
+    for row in deadlock.data.array(client_versions)? {
+        if row.as_u64() is .Some(version) && version >= (latest ?? 0) { latest = .Some(version) }
+    }
+    let .Some(client_version) = latest else {
+        fail deadlock.data.Error.new("Client version response has no numeric version")
+    }
+    let parameters: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
+    parameters.insert("client_version", .Unsigned(client_version))
+    let hero_parameters = parameters.clone()
+    hero_parameters.insert("only_active", .Bool(true))
+    SourceResponses {
+        client_version,
+        client_versions,
+        heroes: client.get_json("/v1/assets/heroes", hero_parameters)?,
+        items: client.get_json("/v1/assets/items", parameters)?,
+        patches: client.get_json(PATCH_FEED_PATH, no_parameters)?,
+    }
+}

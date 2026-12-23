@@ -1,0 +1,258 @@
+namespace deadlock.input
+
+const MAXIMUM_RESPONSE_BYTES: u64 = 536_870_912
+const USER_AGENT: str = "deadlock-build-sync/0.2.0"
+const MAXIMUM_RETRY_DELAY_SECONDS: u64 = 30
+const RETRY_JITTER_NANOSECONDS: i64 = 250_000_000
+
+/// A client that gets JSON from one server. Several tasks can use it at the same time.
+///
+/// All tasks share one request schedule. All times are in nanoseconds.
+pub struct JsonHttpClient {
+    priv base_url: str
+    priv timeout: u64
+    priv budget: u64
+    priv response_limit: u64 = MAXIMUM_RESPONSE_BYTES
+    priv maximum_attempts: u32
+    priv minimum_interval: u64 = 0
+    /// The earliest clock time of the next request.
+    priv next_request: std.sync.Atomic<u64>
+}
+
+priv enum RequestOutcome {
+    Complete(deadlock.data.Json)
+    Retry(RetryPlan)
+    Failed(deadlock.data.Error)
+}
+
+priv struct RetryPlan {
+    error: deadlock.data.Error
+    delay: u64
+    rate_limited: bool
+}
+
+/// An invalid URL, timeout, or attempt count is an error.
+pub fn JsonHttpClient.new(base_url: str, timeout: std.time.Duration, maximum_attempts: u32) -> JsonHttpClient fails { deadlock.data.Error } {
+    let url = try { parse_url(base_url)? } catch { problem =>
+        fail deadlock.data.Error.new("Invalid base URL: ${problem.message}")
+    }
+    let host = url_host(url)
+    let is_loopback = host == "127.0.0.1" || host == "[::1]"
+    if !(url.scheme == "https" || is_loopback && url.scheme == "http") || host.is_empty() || url.has_query
+        || url.authority.contains("@") {
+        fail deadlock.data.Error.new("Use HTTPS or a loopback URL. Remove credentials and query parameters")
+    }
+    if timeout.ns <= 0 || maximum_attempts == 0 {
+        fail deadlock.data.Error.new("Timeout and maximum attempts must be positive")
+    }
+    let limit = timeout.ns.to_u64()
+    if limit > std.u64.MAX / maximum_attempts.to_u64() {
+        fail deadlock.data.Error.new("Request deadline exceeds the clock range")
+    }
+    JsonHttpClient {
+        base_url: trim_end_slashes(base_url),
+        timeout: limit,
+        budget: limit * maximum_attempts.to_u64(),
+        maximum_attempts,
+        next_request: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Sets the minimum time between the starts of two requests.
+pub fn JsonHttpClient.set_request_interval(mut client: JsonHttpClient, minimum_interval: std.time.Duration) {
+    client.minimum_interval = std.num.max(minimum_interval.ns, 0).to_u64()
+}
+
+priv fn trim_end_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn trim_start_slashes(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == '/' { start += 1 }
+    text[start..text.len()].clone()
+}
+
+/// Gets one JSON document and repeats the request after a temporary fault.
+///
+/// An invalid parameter, response, or request schedule is an error.
+pub fn JsonHttpClient.get_json(
+    client: JsonHttpClient, path: str, parameters: std.BTreeMap<str, deadlock.data.Json>,
+) -> deadlock.data.Json needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    deadlock.data.trace_operation("input.http.get_json", .None) { => client.request_json(path, parameters)? }
+}
+
+priv fn checked_time(base: u64, delay: u64, message: str) -> u64 fails { deadlock.data.Error } {
+    if delay > std.u64.MAX - base { fail deadlock.data.Error.new(message) }
+    base + delay
+}
+
+priv fn JsonHttpClient.request_json(
+    client: JsonHttpClient, path: str, parameters: std.BTreeMap<str, deadlock.data.Json>,
+) -> deadlock.data.Json needs { HttpTransport, std.sys.Clock } fails { deadlock.data.Error } {
+    let deadline = checked_time(std.sys.Clock.now(), client.budget, "Request deadline exceeds the clock range")?
+    let query = encode_query(parameters)?
+    // The server does not receive a fragment, and the query must precede it.
+    let address = "${client.base_url}/${trim_start_slashes(path)}".split("#")[0].clone()
+    let url = if query.is_empty() { address } else { "$address?$query" }
+    for attempt in 0..client.maximum_attempts {
+        client.wait_for_request_slot(deadline)?
+        let remaining = remaining_time(deadline, 0)?
+        match client.send_request(url, attempt, std.num.min(client.timeout, remaining)) {
+            .Complete(response) => return response,
+            .Failed(error) => fail error.context("JSON GET failed"),
+            .Retry(plan) => {
+                let _ = remaining_time(deadline, plan.delay)?
+                if plan.rate_limited { client.postpone_requests(plan.delay)? }
+                if attempt + 1 == client.maximum_attempts { fail plan.error.context("JSON GET failed after retries") }
+                std.sys.Clock.sleep(std.time.nanos(plan.delay))
+            }
+        }
+    }
+    fail deadlock.data.Error.new("JSON GET has no permitted attempts")
+}
+
+/// Waits until the shared schedule permits a request, and reserves the time for this request.
+fn JsonHttpClient.wait_for_request_slot(client: JsonHttpClient, deadline: u64) needs { std.sys.Clock } fails { deadlock.data.Error } {
+    loop {
+        let next = client.next_request.load(.Acquire)
+        let now = std.sys.Clock.now()
+        if now >= next {
+            let following = checked_time(now, client.minimum_interval, "Request interval exceeds the clock range")?
+            // Another task can reserve the time first. This task then reads the schedule again.
+            if client.next_request.compare_exchange(next, following, .AcqRel, .Acquire).1 { return }
+            continue
+        }
+        let delay = next - now
+        let _ = remaining_time(deadline, delay)?
+        std.sys.Clock.sleep(std.time.nanos(delay))
+    }
+}
+
+/// Moves the next request of all tasks to the end of the delay, or keeps a later time.
+priv fn JsonHttpClient.postpone_requests(client: JsonHttpClient, delay: u64) needs { std.sys.Clock } fails { deadlock.data.Error } {
+    let earliest = checked_time(std.sys.Clock.now(), delay, "Retry delay exceeds the clock range")?
+    let next = client.next_request.load(.Acquire)
+    while next < earliest {
+        let (found, changed) = client.next_request.compare_exchange(next, earliest, .AcqRel, .Acquire)
+        if changed { return }
+        next = found
+    }
+}
+
+priv fn JsonHttpClient.send_request(client: JsonHttpClient, url: str, attempt: u32, timeout: u64) -> RequestOutcome needs { HttpTransport, std.sys.Clock } {
+    let request = HttpRequest {
+        url: url.clone(),
+        headers: [("Accept", "application/json"), ("User-Agent", USER_AGENT)],
+        connect_timeout: std.time.nanos(timeout),
+        total_timeout: std.time.nanos(timeout),
+        maximum_body_bytes: client.response_limit,
+    }
+    let response = try { HttpTransport.get(request)? } catch { problem => return classify_transport_error(problem, attempt) }
+    if response.status < 200 || response.status > 299 {
+        let error = deadlock.data.Error.new("HTTP status ${response.status}")
+        if response.status == 429 {
+            let requested: Option<u64> = if response.retry_after is .Some(value) { parse_retry_after(value) } else { .None }
+            let delay = if requested is .Some(found) { found } else { calculate_retry_delay(attempt) }
+            return .Retry(RetryPlan { error, delay, rate_limited: true })
+        }
+        return match response.status {
+            408 | 500 | 502 | 503 | 504 => .Retry(RetryPlan { error, delay: calculate_retry_delay(attempt), rate_limited: false }),
+            _ => .Failed(error),
+        }
+    }
+    if response.body.len() > client.response_limit { return .Failed(size_error()) }
+    match (try deadlock.data.parse_json(response.body)) {
+        .Ok(data) => .Complete(data),
+        .Err(error) => .Failed(error),
+    }
+}
+
+/// Returns the time to the deadline. A delay that reaches the deadline is an error.
+priv fn remaining_time(deadline: u64, delay: u64) -> u64 needs { std.sys.Clock } fails { deadlock.data.Error } {
+    let now = std.sys.Clock.now()
+    let remaining = if deadline > now { deadline - now } else { 0 }
+    if delay >= remaining {
+        fail deadlock.data.Error.new("The request deadline prevents another attempt. Retry later")
+    }
+    remaining
+}
+
+priv fn size_error() -> deadlock.data.Error { deadlock.data.Error.new("io: Decoded response exceeds the size limit") }
+
+/// Encodes the parameters in key order. A list gives one pair for each value.
+priv fn encode_query(parameters: std.BTreeMap<str, deadlock.data.Json>) -> str fails { deadlock.data.Error } {
+    let pairs: Vec<str> = []
+    for (key, value) in parameters.entries_cloned() {
+        if value is .List(values) {
+            for item in values { pairs.push("${percent_encode(key)}=${percent_encode(query_scalar(key, item)?)}") }
+        } else {
+            pairs.push("${percent_encode(key)}=${percent_encode(query_scalar(key, value)?)}")
+        }
+    }
+    std.text.join(pairs, "&")
+}
+
+priv fn query_scalar(key: str, value: deadlock.data.Json) -> str fails { deadlock.data.Error } {
+    match value {
+        .Null => "",
+        .Text(text) => text.clone(),
+        .Bool(flag) => "$flag",
+        .Unsigned(number) => "$number",
+        .Signed(number) => "$number",
+        .Float(number) => number_text(number),
+        .List(_) | .Object(_) => fail deadlock.data.Error.new("Invalid query value: $key"),
+    }
+}
+
+priv fn classify_transport_error(problem: TransportError, attempt: u32) -> RequestOutcome needs { std.sys.Clock } {
+    let error = deadlock.data.Error.new(problem.message)
+    match problem.failure {
+        .TimeLimit | .Connection => .Retry(RetryPlan { error, delay: calculate_retry_delay(attempt), rate_limited: false }),
+        .Size => .Failed(size_error()),
+        .Other => .Failed(error),
+    }
+}
+
+/// Reads a `Retry-After` value as seconds or as a date. A date in the past gives no delay.
+priv fn parse_retry_after(value: str) -> Option<u64> needs { std.sys.Clock } {
+    // The Rust client ignores a header value with other bytes.
+    for byte in std.bytes.of_str(value) {
+        if byte != '\t' && (byte < ' ' || byte > '~') { return .None }
+    }
+    if (try std.num.parse_f64(value.trim())) is .Ok(seconds) { return duration_from_seconds(seconds) }
+    let deadline = parse_rfc2822(value)?
+    let now = std.sys.Clock.wall().ns
+    let now_seconds = std.num.max(now, 0) / NANOSECONDS_PER_SECOND
+    let seconds = deadline.seconds - now_seconds
+    let nanoseconds = deadline.nanoseconds - std.num.max(now, 0) % NANOSECONDS_PER_SECOND
+    // A delay of centuries always exceeds the request deadline.
+    if seconds > std.i64.MAX / NANOSECONDS_PER_SECOND - 2 { return .Some(std.u64.MAX) }
+    if seconds < -1 { return .Some(0) }
+    .Some(std.num.max(seconds * NANOSECONDS_PER_SECOND + nanoseconds, 0).to_u64())
+}
+
+/// Returns nothing for a value that is negative, not a number, or larger than the Rust duration.
+priv fn duration_from_seconds(seconds: f64) -> Option<u64> {
+    if !(seconds >= 0.0) || seconds >= 18_446_744_073_709_551_616.0 { return .None }
+    // A delay of centuries always exceeds the request deadline.
+    if seconds >= 18_000_000_000.0 { return .Some(std.u64.MAX) }
+    let whole = seconds.to_u64()
+    let fraction = std.f64.round_ties_even((seconds - whole.to_f64()) * 1_000_000_000.0)
+    .Some(whole * 1_000_000_000 + fraction.to_u64())
+}
+
+/// Doubles the delay for each attempt and adds a part of a second that differs between clients.
+priv fn calculate_retry_delay(attempt: u32) -> u64 needs { std.sys.Clock } {
+    let seconds = if attempt >= 5 { MAXIMUM_RETRY_DELAY_SECONDS } else { 1u64 << attempt.to_u64() }
+    let jitter = std.num.max(std.sys.Clock.wall().ns, 0) % NANOSECONDS_PER_SECOND % RETRY_JITTER_NANOSECONDS
+    seconds * 1_000_000_000 + jitter.to_u64()
+}
+
+/// Formats a number as `serde_json` does. `float_text` omits the `+` of a positive exponent.
+priv fn number_text(value: f64) -> str {
+    let text = deadlock.data.float_text(value)
+    if text.contains("e+") || text.contains("e-") { text } else { text.replace("e", "e+") }
+}

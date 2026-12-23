@@ -1,0 +1,214 @@
+// The sentences and number formats that describe a build.
+//
+// Steam and Markdown use the same purchase guidance and evidence.
+namespace deadlock.guides
+
+/// The sentence that names the ability focus, the key item, and the power spike.
+///
+/// A key item that is not in CORE is an error.
+pub fn play_around(build: HeroBuild) -> str fails { deadlock.data.Error } {
+    let item_name = key_item_name(build)?
+    let ability: Option<str> = if build.ability_focus is .Some(focus) {
+        .Some(focus.name.clone())
+    } else {
+        build.key_ability_name.clone()
+    }
+    let focus = if ability is .Some(name) { "$name with $item_name" } else { item_name }
+    if build.power_spike_net_worth > 0 {
+        "Play around $focus at about ${format_souls(build.power_spike_net_worth)} net worth."
+    } else {
+        "Play around $focus when the key item is ready. Purchase timing is unknown."
+    }
+}
+
+priv fn key_item_name(build: HeroBuild) -> str fails { deadlock.data.Error } {
+    let .Some(item) = build.key_item() else { fail deadlock.data.Error.new("Build key item is not in CORE") }
+    item.name.clone()
+}
+
+/// The sentence that names the first ability to upgrade to the maximum, when known.
+pub fn ability_order(build: HeroBuild) -> Option<str> {
+    if build.key_ability_name is .Some(ability) && !build.ability_ids.is_empty() {
+        .Some("Ability order: max $ability first.")
+    } else {
+        .None
+    }
+}
+
+/// The sentence that states the owner matches of an additional build.
+///
+/// A key item that is not in CORE is an error.
+pub fn variant_note(build: HeroBuild) -> Option<str> fails { deadlock.data.Error } {
+    if build.variant_id.is_none() { return .None }
+    .Some("Item choices use ${build.observations} player matches with ${key_item_name(build)?} at 20 or 30 minutes.")
+}
+
+/// Only the ownership check needs the earlier evidence text and BEST rule.
+@derive(Copy, Eq)
+pub enum GuideFormat {
+    Current
+    Legacy
+}
+
+pub fn GuideFormat.win_points(format: GuideFormat, coefficient: f64) -> f64 {
+    match format {
+        .Current => log_odds_to_win_points(coefficient),
+        .Legacy => 25.0 * coefficient,
+    }
+}
+
+pub fn GuideFormat.contrast(format: GuideFormat, build: HeroBuild) -> Option<BuildContrast> {
+    match format {
+        .Current => supported_contrast(build),
+        .Legacy => build.main_contrast,
+    }
+}
+
+pub fn GuideFormat.is_better(format: GuideFormat, contrast: BuildContrast) -> bool {
+    match format {
+        .Current => contrast.is_better(),
+        .Legacy => contrast.z() >= CONTRAST_BETTER_Z,
+    }
+}
+
+pub fn GuideFormat.is_best(format: GuideFormat, build: HeroBuild, catalog: HeroBuildCatalog) -> bool {
+    is_best_with_rule(build, catalog) { contrast => format.is_better(contrast) }
+}
+
+/// The start of the title of the BEST build of a hero with several builds.
+const BEST_TITLE_PREFIX: str = "BEST "
+
+/// Returns the build title, with the BEST mark when the build is the BEST build of its hero.
+///
+/// When the mark and the title exceed the title limit, the marked title names the key item only.
+pub fn display_title(build: HeroBuild, catalog: HeroBuildCatalog) -> str {
+    format_title(build, catalog, .Current)
+}
+
+pub fn format_title(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat) -> str {
+    if format.is_best(build, catalog) {
+        let marked = "$BEST_TITLE_PREFIX${build.title}"
+        if marked.char_count() <= MAX_BUILD_NAME_CHARACTERS { return marked }
+        if build.key_item() is .Some(item) {
+            let short = "$BEST_TITLE_PREFIX${item.name}"
+            if short.char_count() <= MAX_BUILD_NAME_CHARACTERS { return short }
+        }
+    }
+    build.title.clone()
+}
+
+/// The sentence that states the result of the held-out test against the main build of the hero.
+///
+/// The Markdown export states this sentence before the numbers. A hero with one build has no
+/// sentence.
+pub fn main_comparison(build: HeroBuild, catalog: HeroBuildCatalog, format: GuideFormat) -> Option<str> {
+    if build.variant_id.is_none() {
+        let count: u64 = 0
+        for other in catalog.heroes {
+            if other.hero_id == build.hero_id { count += 1 }
+        }
+        if count < 2 { return .None }
+        return .Some(if format.is_best(build, catalog) {
+            "BEST: no additional build of this hero tested better than this main build."
+        } else {
+            "An additional build of this hero tested better than this main build."
+        })
+    }
+    let .Some(contrast) = format.contrast(build) else {
+        return .Some(if format is .Legacy && catalog.schema_version < 13 {
+            "Not tested against the main build: too few test matches."
+        } else {
+            "Comparison unavailable."
+        })
+    }
+    .Some(if !format.is_better(contrast) {
+        "Tested against the main build: no clear difference."
+    } else if format.is_best(build, catalog) {
+        "BEST: tested better than the main build."
+    } else {
+        "Tested better than the main build."
+    })
+}
+
+/// The sentence that states the approximate win rate difference of players with the build,
+/// against players without it, at equal net worth.
+///
+/// The value uses the label estimate of the held-out test. It is an association, not a cause.
+/// An untested build has no sentence.
+pub fn win_rate(build: HeroBuild, format: GuideFormat) -> Option<str> {
+    if !(build.evaluation.standard_error > 0.0) { return .None }
+    let points = format.win_points(build.evaluation.agreement_coefficient)
+    .Some("Win rate difference at equal net worth: about ${signed_fixed(points, 1)} points.")
+}
+
+/// The stat lines of the Steam description: labels and numbers, without sentences.
+///
+/// Each win rate label names its baseline. The values and their rounding equal the Markdown
+/// export, which explains them.
+/// A key item that is not in CORE, or a cohort with an invalid badge or timestamp, is an error.
+pub fn build_stats(build: HeroBuild, catalog: HeroBuildCatalog) -> Vec<str> fails { deadlock.data.Error } {
+    let item_name = key_item_name(build)?
+    let (since, as_of) = catalog.cohort.dates()?
+    let lines: Vec<str> = []
+    if build.evaluation.standard_error > 0.0 {
+        let points = log_odds_to_win_points(build.evaluation.agreement_coefficient)
+        lines.push("WIN RATE VS NO CORE: ${signed_fixed(points, 1)} pts at equal net worth")
+    }
+    if build.variant_id.is_some() {
+        lines.push(if supported_contrast(build) is .Some(contrast) {
+            let points = log_odds_to_win_points(contrast.coefficient)
+            "WIN RATE VS MAIN BUILD: ${signed_fixed(points, 1)} pts, z=${fixed(contrast.z(), 1)}"
+        } else {
+            "WIN RATE VS MAIN BUILD: Comparison unavailable"
+        })
+    }
+    lines.push(if build.power_spike_net_worth == 0 {
+        "POWER SPIKE: buy $item_name (net worth unavailable)"
+    } else {
+        "POWER SPIKE: $item_name at ${format_souls(build.power_spike_net_worth)}"
+    })
+    lines.push("CONFIDENCE: ${build.evaluation.confidence.label()}, n=${build.evaluation.observations}")
+    lines.push("DATA: ${rank_label(catalog)?}, $since to $as_of")
+    lines
+}
+
+/// The evidence sentence: the confidence label, the test, the rank range, and the match window.
+///
+/// A cohort with an invalid badge or timestamp is an error.
+pub fn evidence(build: HeroBuild, catalog: HeroBuildCatalog) -> str fails { deadlock.data.Error } {
+    let (since, as_of) = catalog.cohort.dates()?
+    let method = if build.evaluation.hero_estimate.is_some() {
+        "held-out test pooled with all heroes"
+    } else {
+        "held-out test"
+    }
+    "Evidence: ${build.evaluation.confidence.label()} ($method, n=${build.evaluation.observations}). Ranked • ${rank_label(catalog)?} • $since to $as_of."
+}
+
+/// The rank range of the catalog as text, for example `Ritualist I–Eternus V`.
+///
+/// A badge that is not a rank is an error.
+pub fn rank_label(catalog: HeroBuildCatalog) -> str fails { deadlock.data.Error } {
+    let ranks = deadlock.data.RankRange {
+        minimum: deadlock.data.Rank.from_badge(catalog.cohort.minimum_badge)?,
+        maximum: deadlock.data.Rank.from_badge(catalog.cohort.maximum_badge)?,
+    }
+    ranks.label()
+}
+
+/// The game phase of a landmark time: early game to 10 minutes, mid game to 25 minutes.
+pub fn phase_label(phase_s: u64) -> str {
+    if phase_s <= 600 { "EARLY GAME" } else if phase_s <= 1500 { "MID GAME" } else { "LATE GAME" }
+}
+
+/// Souls in thousands, for example `18k`. Values below 1000 stay exact.
+priv fn format_souls(value: u64) -> str { if value >= 1000 { "${(value + 500) / 1000}k" } else { "$value" } }
+
+/// Shows both measured net worth limits in souls.
+pub fn format_soul_window(window: [u64; 2]) -> str {
+    let lower = window[0]
+    let upper = window[1]
+    if upper == 0 && lower == 0 { return "unavailable" }
+    if lower % 1000 == 0 && upper % 1000 == 0 { return "${lower / 1000}k-${upper / 1000}k" }
+    "$lower-$upper"
+}

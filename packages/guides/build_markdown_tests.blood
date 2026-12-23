@@ -1,0 +1,20 @@
+namespace deadlock.guides
+
+test "markdown equals the reference guides" {
+    let catalog = sample_catalog()?
+    assert render_build_markdown(catalog.heroes[0], catalog)? == MAIN_MARKDOWN
+    assert render_build_markdown(catalog.heroes[1], catalog)? == VARIANT_MARKDOWN
+    assert catalog.render_legacy_build_markdown(catalog.heroes[1])? == VARIANT_LEGACY_MARKDOWN
+}
+
+test "a build without an evaluation states missing values" {
+    let catalog = sample_catalog()?
+    let build = catalog.heroes[1].clone()
+    build.evaluation = BuildEvaluation { agreement_coefficient: 0.0, standard_error: 0.0, observations: 7, confidence: .Limited }
+    build.main_contrast = .None
+    let text = render_build_markdown(build, catalog)?
+    assert text.contains("\nAgreement coefficient unavailable for 7 held-out observations.\n")
+    assert text.contains("\nComparison unavailable.\n")
+    assert !text.contains("Win rate difference") && !text.contains("50% baseline")
+    assert catalog.render_legacy_build_markdown(build)?.contains("Agreement coefficient +0.00 ± 0.00 on 7")
+}

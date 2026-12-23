@@ -1,0 +1,179 @@
+namespace deadlock.steam
+
+// Shared values and layers for the Steam tests.
+
+priv fn repository_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = "tests/fixtures"
+    for _ in 0..6 {
+        if std.sys.Fs.exists(std.path.join(directory, name))? { break }
+        directory = "../$directory"
+    }
+    std.path.join(directory, name)
+}
+
+/// Decodes a base64 fixture of the repository.
+priv fn read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let encoded = std.sys.Fs.read_text(repository_fixture(name)?)?.replace("\n", "").replace("\r", "")
+    std.enc.base64_decode_vec(encoded, .Standard)?
+}
+
+/// Rejects one numbered process inspection. Zero rejects none.
+priv layer ReferenceProcesses(move reject_at: u64): ProcessInspection {
+    let inspections: std.cell.Cell<u64> = std.cell.Cell.new(0)
+    fn require_stopped() fails { deadlock.data.Error } {
+        inspections.set(inspections.get() + 1)
+        if inspections.get() == reject_at {
+            fail deadlock.data.Error.new("Reference process inspection rejected the write")
+        }
+    }
+}
+
+/// Replaces or removes the cache during one numbered process inspection.
+priv layer ConcurrentWriter(move cache: str, move version: Option<Vec<u8>>, move write_at: u64): ProcessInspection needs { std.sys.Fs } {
+    let inspections: std.cell.Cell<u64> = std.cell.Cell.new(0)
+    fn require_stopped() fails { deadlock.data.Error } {
+        inspections.set(inspections.get() + 1)
+        if inspections.get() != write_at { return }
+        try {
+            if version is .Some(bytes) {
+                std.sys.Fs.write("$cache.concurrent", bytes)?
+                std.sys.Fs.rename("$cache.concurrent", cache)?
+            } else {
+                std.sys.Fs.remove(cache)?
+            }
+        } catch { problem => fail system_error(problem) }
+    }
+}
+
+priv fn create_snapshot() -> BuildSnapshot { create_labeled_snapshot("reference snapshot") }
+
+priv fn create_labeled_snapshot(label: str) -> BuildSnapshot {
+    BuildSnapshot {
+        snapshot_id: deadlock.data.sha256(label),
+        document: deadlock.data.Json.object([("method", .Text("reference"))]),
+    }
+}
+
+priv fn create_content(hero_id: u64, path_id: str, snapshot: BuildSnapshot) -> deadlock.guides.PresentationContent {
+    let categories: Vec<deadlock.guides.PresentationCategory> = []
+    for name in ["MAIN CORE", "TIER 1", "TIER 2", "TIER 3", "TIER 4"] {
+        let items: Vec<deadlock.guides.PresentationItem> = []
+        if categories.is_empty() {
+            items.push(deadlock.guides.PresentationItem {
+                item_id: 1, name: "Reference item", annotation: "",
+                required_flex_slots: .None, sell_priority: .None, imbue_target_ability_id: .None,
+            })
+        }
+        categories.push(deadlock.guides.PresentationCategory {
+            name: name.clone(), description: "", width: 100.0, height: 100.0, optional: !categories.is_empty(), items: move items,
+        })
+    }
+    let trailer = deadlock.guides.ManagedTrailer {
+        path_id: path_id.clone(), patch_title: "Reference patch", snapshot_id: snapshot.snapshot_id.clone(),
+    }
+    deadlock.guides.PresentationContent {
+        hero_id, name: "Reference build", tag_ids: [1, 2, 3], categories: move categories, description: trailer.render(), abilities: .None,
+    }
+}
+
+priv fn create_presentation(hero_id: u64, snapshot: BuildSnapshot) -> deadlock.guides.BuildPresentation fails { deadlock.data.Error } {
+    deadlock.guides.BuildPresentation.new(create_content(hero_id, "reference", snapshot))?
+}
+
+priv fn manage(move presentation: deadlock.guides.BuildPresentation, snapshot: BuildSnapshot) -> ManagedBuild fails { deadlock.data.Error } {
+    ManagedBuild.new(move presentation, BuildIdentity {
+        snapshot_id: snapshot.snapshot_id.clone(), build_fingerprint: deadlock.data.sha256("reference build"),
+    })?
+}
+
+/// Requests one build for hero 1.
+priv fn create_request(snapshot: BuildSnapshot) -> CacheUpdateRequest fails { deadlock.data.Error } {
+    let heroes: std.BTreeSet<u64> = std.BTreeSet.new()
+    let _ = heroes.insert(1)
+    CacheUpdateRequest {
+        builds: [manage(create_presentation(1, snapshot)?, snapshot)?],
+        account_id: 7, timestamp: 1, snapshot: snapshot.clone(), expected_hero_ids: heroes,
+    }
+}
+
+/// Encodes a build of another tool. It has no marker.
+priv fn create_user_build(snapshot: BuildSnapshot) -> Vec<u8> fails { deadlock.data.Error } {
+    let bytes = wrap_hero_build(encode_hero_build(create_presentation(1, snapshot)?, 17, 7, 1)?)?
+    let marker: [u8] = deadlock.guides.MANAGED_MARKER
+    for start in 0..bytes.len() - marker.len() {
+        if bytes.view_of()[start..start + marker.len()] != marker { continue }
+        for at in start..start + marker.len() { bytes[at] = ' ' }
+        break
+    }
+    bytes
+}
+
+priv fn create_cache_document(snapshot: BuildSnapshot) -> Kv3Document fails { deadlock.data.Error } {
+    let user_value = Kv3Value.new(.Blob(create_user_build(snapshot)?))
+    let unrelated = wrap_hero_build(encode_hero_build(create_presentation(2, snapshot)?, 18, 7, 1)?)?
+    Kv3Document.generic(Kv3Value.new(.Object([
+        ("Favorites", Kv3Value.new(.Array([user_value.clone()]))),
+        ("SavedLastUsed", Kv3Value.new(.Array([user_value.clone()]))),
+        ("LastUsedBuilds", Kv3Value.new(.Unsigned(1000))),
+        ("Unpublished", Kv3Value.new(.Array([user_value.clone(), Kv3Value.new(.Blob(move unrelated))]))),
+    ])))
+}
+
+/// Writes a reference cache in the directory.
+priv fn create_location(root: str) -> CacheLocation needs { std.sys.Fs } fails { deadlock.data.Error, std.sys.IoError } {
+    let cache_path = std.path.join(root, "cache.kv3")
+    std.sys.Fs.write(cache_path, encode_kv3(create_cache_document(create_snapshot())?)?)?
+    CacheLocation { account_id: 7, cache_path, app_directory: std.path.join(root, "app") }
+}
+
+/// Prepares an update of the current cache. The label selects the snapshot.
+priv fn prepare_reference_update(location: CacheLocation, label: str) -> CacheUpdate needs { std.sys.Fs, std.sys.Stdio } fails { deadlock.data.Error } {
+    prepare_cache_update(read_cache(location.cache_path)?, create_request(create_labeled_snapshot(label))?)?
+}
+
+/// Prepares and installs an update. Returns the backup directory.
+priv fn install_reference(location: CacheLocation, label: str, state: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
+    let update = prepare_reference_update(location, label)?
+    let result = provide { ReferenceProcesses(0) } { install_cache_update(location, update, state)? }
+    let .Some(backup) = result.backup_directory else { fail deadlock.data.Error.new("Missing backup") }
+    backup.clone()
+}
+
+priv fn manifest_path(backup: str) -> str { std.path.join(backup, "manifest.json") }
+
+/// Reads a text field of a manifest. A missing field gives an empty text.
+priv fn recorded(backup: str, name: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let record = deadlock.data.read_json(manifest_path(backup))?
+    let output = ""
+    if record.get(name) is .Some(member) { if member.as_text() is .Some(text) { output = text.to_owned() } }
+    output
+}
+
+priv fn directory_name(path: str) -> Option<str> { .Some(std.path.file_name(path) ?? "") }
+
+priv fn message_of<T>(move result: Result<T, deadlock.data.Error>) -> str {
+    match move result {
+        .Ok(_) => "",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+/// Creates a directory for one case of a test.
+priv fn create_directory(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, name)
+    std.sys.Fs.create_dir_mode(path, 0o755)?
+    path
+}
+
+priv fn change_mode(path: str, mode: u32) needs { std.sys.Fs, FileMetadata } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    FileMetadata.set_mode(file, mode)?
+}
+
+/// Restores the latest installation while the game is stopped.
+priv fn restore_reference(location: CacheLocation, state: str) -> RestoreResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata } fails { deadlock.data.Error } {
+    provide { ReferenceProcesses(0) } { restore_latest(location, state)? }
+}

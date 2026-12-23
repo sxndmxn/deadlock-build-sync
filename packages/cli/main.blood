@@ -1,0 +1,63 @@
+namespace deadlock.cli
+
+priv fn run_command_stage(command: Command) -> u8
+    needs {
+        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.steam.ProcessInspection, std.sys.Host, std.tasks.Tasks
+    } fails { deadlock.data.Error } {
+    deadlock.data.trace_operation("cli.run_command", .Some("command")) { => run_command(command)? }
+}
+
+/// Runs a command, with an execution trace when the command line requests it.
+priv fn run_traced(parsed: ParsedCommand, command: Command) -> u8
+    needs {
+        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.steam.ProcessInspection, std.sys.Host, std.tasks.Tasks
+    } fails { deadlock.data.Error } {
+    let .Some(mode) = parsed.trace else { return run_command(command)? }
+    let session = deadlock.data.TraceSession.start(std.path.join(deadlock.data.state_directory()?, "traces"), parsed.name, mode == "calls")?
+    let result = try run_command_stage(command)
+    let code: u8 = if result is .Ok(value) { value } else { 1 }
+    if (try session.finish(code)) is .Err(problem) { std.sys.Stdio.eprintln("Trace output failed: ${problem.message}") }
+    std.sys.Stdio.eprintln("Trace: ${session.directory}")
+    (move result)?
+}
+
+priv fn run_program(arguments: [str]) -> u8
+    needs {
+        deadlock.duckdb.Native, deadlock.math.Libm, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
+        deadlock.steam.ProcessInspection, std.sys.Host, std.tasks.Tasks
+    } fails { deadlock.data.Error } {
+    let parsed = match parse_arguments(arguments, std.sys.Env.var(TRACE_VARIABLE)) {
+        .Information(text) => {
+            write_output(text)?
+            return 0
+        }
+        .Refusal(text) => {
+            std.sys.Stdio.eprintln(text.trim_end())
+            return 2
+        }
+        .Run(parsed) => parsed
+    }
+    let command = try { Command.from_parsed(parsed)? } catch { problem => {
+        std.sys.Stdio.eprintln(problem.message.trim_end())
+        return 2
+    } }
+    run_traced(parsed, command)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { deadlock.duckdb.Native, deadlock.math.Libm, deadlock.curl.Native, deadlock.data.Trace.File, deadlock.steam.SystemFileMetadata, std.tasks.PoolTasks } {
+            provide { deadlock.curl.CurlTransport, deadlock.steam.LinuxProcesses } {
+                match (try run_program(std.os.args())) {
+                    .Ok(code) => code,
+                    .Err(problem) => {
+                        std.sys.Stdio.eprintln("Error: ${problem.message}")
+                        1
+                    }
+                }
+            }
+        }
+    }
+}

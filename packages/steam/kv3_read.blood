@@ -1,0 +1,161 @@
+namespace deadlock.steam
+
+/// Reads binary KV3 data without access to Steam files.
+///
+/// Fails for unsupported formats, malformed data, or exceeded resource limits.
+pub fn decode_kv3(bytes: [u8]) -> Kv3Document fails { deadlock.data.Error } {
+    let _ = checked_total([bytes.len()])?
+    let input = BinaryCursor.new(bytes)
+    if starts_with(bytes, b"VKV\x03") {
+        let _ = input.split(4)?
+        return read_legacy(mut input, bytes)?
+    }
+    if starts_with(bytes, b"\x013VK") {
+        let _ = input.split(4)?
+        return read_v1(mut input, bytes)?
+    }
+    let header = read_header(mut input, bytes)?
+    let root = if header.version == 5 {
+        read_v5(mut input, bytes, header)?
+    } else {
+        read_v2_v4(mut input, bytes, header)?
+    }
+    let trailing_zero_bytes = input.trailing_padding(bytes)?
+    if !(root.kind is .Object(_)) { fail deadlock.data.Error.new("KV3 root must be an object") }
+    Kv3Document { version: header.version, format: header.format, root: move root, trailing_zero_bytes }
+}
+
+priv fn starts_with(bytes: [u8], prefix: [u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()] == prefix
+}
+
+priv fn read_v1(mut input: BinaryCursor, bytes: [u8]) -> Kv3Document fails { deadlock.data.Error } {
+    let format = input.read_format(bytes)?
+    let compression = input.read_u32(bytes)?
+    if compression > 1 { fail deadlock.data.Error.new("KV3 version 1 requires raw or LZ4 data") }
+    let byte_count = input.read_length(bytes)?
+    let integers = input.read_count(bytes)?
+    let doubles = input.read_count(bytes)?
+    let expected = input.read_length(bytes)?
+    let encoded = if compression == 0 { expected } else { input.remaining() }
+    let data = decompress(input.read(bytes, encoded)?, expected, compression)?
+    let payload = BinaryCursor.new(data)
+    let primary = read_streams(mut payload, Counts { bytes: byte_count, integers, doubles }, true)?
+    let string_count = primary.integers.read_count(data)?
+    let strings = read_strings(mut payload, data, string_count)?
+    if payload.remaining() < 4 { fail deadlock.data.Error.new("KV3 version 1 trailer is missing") }
+    let types = payload.split(payload.remaining() - 4)?
+    read_trailer(mut payload, data)?
+    let root = read_root(DecodeBuffers { primary_data: move data, primary, types, strings: move strings }, 1)?
+    let _ = root.object()?
+    Kv3Document { version: 1, format, root: move root, trailing_zero_bytes: input.trailing_padding(bytes)? }
+}
+
+priv fn read_v2_v4(mut input: BinaryCursor, bytes: [u8], header: Header) -> Kv3Value fails { deadlock.data.Error } {
+    let expected = if header.compression == 2 {
+        checked_total([header.decoded_size, header.blob_size])?
+    } else {
+        header.decoded_size
+    }
+    let data = decompress(input.read(bytes, header.encoded_size)?, expected, header.compression)?
+    let payload = BinaryCursor.new(data)
+    let primary = read_streams(mut payload, header.counts, true)?
+    let types = payload.split(header.type_size)?
+    let string_count = primary.integers.read_count(data)?
+    let strings = read_strings(mut types, data, string_count)?
+    let blob_lengths = read_blob_lengths(mut payload, data, header)?
+    let blobs = read_older_blobs(mut input, bytes, mut payload, data, header, blob_lengths)?
+    payload.finish("KV3 data buffer")?
+    if header.blob_count > 0 { read_trailer(mut input, bytes)? }
+    let buffers = DecodeBuffers {
+        primary_data: move data, primary, types, blobs: move blobs, blob_lengths: move blob_lengths, strings: move strings,
+    }
+    read_root(move buffers, header.version)?
+}
+
+priv fn read_older_blobs(mut input: BinaryCursor, bytes: [u8], mut payload: BinaryCursor, data: [u8], header: Header, lengths: Vec<u64>) -> Vec<u8> fails { deadlock.data.Error } {
+    match header.compression {
+        0 if payload.remaining() == header.blob_size => payload.read(data, header.blob_size)?.to_vec(),
+        0 => input.read(bytes, header.blob_size)?.to_vec(),
+        1 => {
+            let frame_count = if header.version >= 4 { header.blob_frame_count } else { payload.remaining() / 2 }
+            let frames = read_frame_lengths(mut payload, data, frame_count)?
+            decompress_chain(mut input, bytes, lengths, frames, header.frame_size)?
+        }
+        2 => payload.read(data, header.blob_size)?.to_vec(),
+        _ => fail deadlock.data.Error.new("Unsupported KV3 blob compression"),
+    }
+}
+
+priv fn read_v5(mut input: BinaryCursor, bytes: [u8], header: Header) -> Kv3Value fails { deadlock.data.Error } {
+    let .Some(version5) = header.version5 else {
+        fail deadlock.data.Error.new("KV3 version 5 header is missing")
+    }
+    if checked_total([version5.decoded0, version5.decoded1])? != header.decoded_size {
+        fail deadlock.data.Error.new("KV3 data buffer lengths do not match the header")
+    }
+    let is_raw = header.compression == 0
+    let size0 = if is_raw { version5.decoded0 } else { version5.encoded0 }
+    let size1 = if is_raw { version5.decoded1 } else { version5.encoded1 }
+    let data0 = decompress(input.read(bytes, size0)?, version5.decoded0, header.compression)?
+    let data1 = decompress(input.read(bytes, size1)?, version5.decoded1, header.compression)?
+    let payload0 = BinaryCursor.new(data0)
+    let alternate = read_streams(mut payload0, header.counts, false)?
+    let string_count = alternate.integers.read_count(data0)?
+    let strings = read_strings(mut alternate.bytes, data0, string_count)?
+    payload0.finish("KV3 first data buffer")?
+    let payload1 = BinaryCursor.new(data1)
+    let objects = payload1.split(version5.object_count * 4)?
+    let primary = read_streams(mut payload1, version5.counts, false)?
+    let types = payload1.split(header.type_size)?
+    let blob_lengths = read_blob_lengths(mut payload1, data1, header)?
+    let frames = read_frame_lengths(mut payload1, data1, header.blob_frame_count)?
+    payload1.finish("KV3 second data buffer")?
+    let blobs = read_v5_blobs(mut input, bytes, header, version5, blob_lengths, frames)?
+    if header.blob_count > 0 { read_trailer(mut input, bytes)? }
+    let buffers = DecodeBuffers {
+        primary_data: move data1, primary, types, objects: .Some(objects),
+        alternate_data: move data0, alternate: .Some(alternate),
+        blobs: move blobs, blob_lengths: move blob_lengths, strings: move strings,
+    }
+    read_root(move buffers, header.version)?
+}
+
+priv fn read_v5_blobs(mut input: BinaryCursor, bytes: [u8], header: Header, version5: Version5, lengths: Vec<u64>, frames: Vec<u64>) -> Vec<u8> fails { deadlock.data.Error } {
+    if header.blob_size == 0 {
+        if !frames.is_empty() { fail deadlock.data.Error.new("Empty KV3 blobs have compressed frames") }
+        return []
+    }
+    match header.compression {
+        0 => input.read(bytes, header.blob_size)?.to_vec(),
+        1 => decompress_chain(mut input, bytes, lengths, frames, header.frame_size)?,
+        2 => {
+            let data_size = checked_total([version5.encoded0, version5.encoded1])?
+            if data_size > header.encoded_size {
+                fail deadlock.data.Error.new("KV3 compressed blob length is negative")
+            }
+            decompress(input.read(bytes, header.encoded_size - data_size)?, header.blob_size, 2)?
+        }
+        _ => fail deadlock.data.Error.new("Unsupported KV3 blob compression"),
+    }
+}
+
+priv fn read_blob_lengths(mut payload: BinaryCursor, data: [u8], header: Header) -> Vec<u64> fails { deadlock.data.Error } {
+    let lengths: Vec<u64> = []
+    for _ in 0..header.blob_count { lengths.push(payload.read_length(data)?) }
+    if checked_total(lengths)? != header.blob_size {
+        fail deadlock.data.Error.new("KV3 blob lengths do not match the header")
+    }
+    read_trailer(mut payload, data)?
+    lengths
+}
+
+priv fn read_frame_lengths(mut payload: BinaryCursor, data: [u8], count: u64) -> Vec<u64> fails { deadlock.data.Error } {
+    let lengths: Vec<u64> = []
+    for _ in 0..count { lengths.push(payload.read_u16(data)?.to_u64()) }
+    lengths
+}
+
+priv fn read_trailer(mut input: BinaryCursor, bytes: [u8]) fails { deadlock.data.Error } {
+    if input.read_u32(bytes)? != TRAILER { fail deadlock.data.Error.new("KV3 trailer is invalid") }
+}

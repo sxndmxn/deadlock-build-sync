@@ -1,0 +1,311 @@
+namespace deadlock.analysis
+
+/// 64 threads read one day of remote rows 3.8 times faster than 8 threads, at equal bytes.
+const REMOTE_READ_THREADS: u64 = 64
+/// The server sends one file at about 10 to 15 MB/s, so the download reads 16 files at a time.
+const REMOTE_DOWNLOAD_CONNECTIONS: u64 = 16
+
+/// One remote file that the cache does not have.
+pub struct RemoteFile {
+    pub data_file: str
+    pub visibility: str
+}
+
+priv fn file_error(problem: std.sys.IoError) -> deadlock.data.Error { deadlock.data.io_error(problem) }
+
+/// Extracts the cohort into the run database, and returns the row counts.
+///
+/// One extraction at a time uses the shared cache.
+pub fn extract_cohort(paths: RunPaths, cohort: Cohort, resources: ExtractionResources) -> ExtractionRecord
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    deadlock.data.trace_operation("analysis.extract_cohort", .Some("extract_cohort")) { => extract_with_lock(paths, cohort, resources)? }
+}
+
+priv fn extract_with_lock(paths: RunPaths, cohort: Cohort, resources: ExtractionResources) -> ExtractionRecord
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    cohort.validate()?
+    let lock = try {
+        std.sys.Fs.make_dir_all(paths.cache)?
+        std.sys.Fs.open(std.path.join(paths.cache, "extraction.lock"), .ReadWriteCreate)?
+    } catch { problem => fail file_error(problem) }
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .Exclusive)? } catch { problem => fail file_error(problem) }
+    let counts = extract_tables(paths, cohort, resources)?
+    let temporary = paths.raw_file("duckdb-tmp")
+    try {
+        if std.sys.Fs.exists(temporary)? { std.sys.Fs.remove_tree(temporary)? }
+    } catch { problem => fail file_error(problem) }
+    counts
+}
+
+priv fn extract_tables(paths: RunPaths, cohort: Cohort, resources: ExtractionResources) -> ExtractionRecord
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    let database = AnalysisDatabase.open(paths.database(), resources)?
+    defer AnalysisDatabase.close(move database)
+    attach_source(database, paths)?
+    load_item_assets(database, paths)?
+    extract_source_players(database, paths, cohort, resources)?
+    std.sys.Stdio.eprintln("Preparing match tables")
+    database.execute(CREATE_ELIGIBLE_MATCHES, bind_parameters([("as_of_epoch_s", .Signed(cohort.as_of))]))?
+    database.run(CREATE_PLAYER_MATCHES)?
+    let query = "SELECT count(DISTINCT match_id) FROM source_players ANTI JOIN eligible_matches USING (match_id)"
+    let rejected = database.count(query, bind_parameters([]))?
+    std.sys.Stdio.eprintln("Rejected matches: $rejected")
+    create_match_folds(database, cohort)?
+    database.run(CREATE_PLAYER_SNAPSHOTS)?
+    database.run(CREATE_TEAM_SNAPSHOTS)?
+    database.run(CREATE_PURCHASES)?
+    collect_extraction_counts(database)?
+}
+
+/// Attaches one fixed snapshot of the remote lake.
+priv fn attach_source(database: AnalysisDatabase, paths: RunPaths)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    database.execute(SET_TEMP_DIRECTORY, bind_parameters([("directory", .Text(paths.raw_file("duckdb-tmp")))]))?
+    database.run(LOAD_EXTENSIONS)?
+    database.run(CREATE_S3_SECRET)?
+    database.execute(CREATE_DUCKLAKE_SECRET, bind_parameters([("metadata_path", .Text(DUCKLAKE_URL))]))?
+    database.run(ATTACH_REMOTE)?
+    let version = bind_parameters([("version", .Unsigned(database.count(SELECT_CURRENT_SNAPSHOT, bind_parameters([]))?))])
+    database.run(DETACH_REMOTE)?
+    database.execute(ATTACH_REMOTE_SNAPSHOT, version)?
+    database.execute(CREATE_SOURCE_SNAPSHOT, version)?
+}
+
+priv fn count_rows(database: AnalysisDatabase, table: str) -> u64 needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    database.count(COUNT_TABLE_ROWS, bind_parameters([("table", .Text(table.clone()))]))?
+}
+
+/// Copies the cohort rows from the remote lake once, keeping the newest
+/// version of each player row. Later extraction steps read only this table.
+///
+/// The cache keeps the rows of each remote file, so a run downloads only new files.
+/// Remote reads wait on HTTP requests, so this step uses more threads than local steps.
+priv fn extract_source_players(database: AnalysisDatabase, paths: RunPaths, cohort: Cohort, resources: ExtractionResources)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    let start = deadlock.data.format_timestamp(cohort.since)?
+    let end = deadlock.data.format_timestamp(cohort.as_of)?
+    std.sys.Stdio.eprintln("Downloading ranked matches from $start to $end")
+    set_threads(database, std.num.max(resources.threads, REMOTE_READ_THREADS))?
+    attach_cache(database, paths.cache, cohort)?
+    let version = database.count(SELECT_SOURCE_SNAPSHOT, bind_parameters([]))?
+    let metadata = try database.execute(CREATE_REMOTE_FILES, bind_parameters([("version", .Unsigned(version))]))
+    let read_all = metadata.is_err()
+    if metadata is .Err(problem) {
+        std.sys.Stdio.eprintln("Cannot verify the file list. Read the complete snapshot. ${problem.message}")
+        database.run("CREATE OR REPLACE TEMP TABLE remote_files (data_file VARCHAR, data_file_size_bytes UBIGINT, visibility VARCHAR)")?
+    }
+    refresh_cache_visibility(database, version)?
+    let missing = select_missing_files(database)?
+    let files = count_rows(database, "remote_files")?
+    let cached = if files > missing.len() { files - missing.len() } else { 0 }
+    std.sys.Stdio.eprintln("Remote files: ${missing.len()} new, $cached from the cache")
+    let parameters = bind_parameters([
+        ("match_mode", .Text(MATCH_MODE)),
+        ("game_mode", .Text(GAME_MODE)),
+        ("since", .Timestamp(cohort.since)),
+        ("minimum_badge", .Unsigned(cohort.ranks.minimum.badge())),
+        ("maximum_badge", .Unsigned(cohort.ranks.maximum.badge())),
+    ])
+    download_files(database, missing, parameters)?
+    parameters.insert("read_all", .Boolean(read_all))
+    database.execute_remote(CREATE_CATALOG_PLAYERS, parameters)?
+    database.execute(CREATE_SOURCE_PLAYERS, bind_parameters([("as_of", .Timestamp(cohort.as_of))]))?
+    set_threads(database, resources.threads)?
+}
+
+pub fn select_missing_files(database: AnalysisDatabase) -> Vec<RemoteFile>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let files: Vec<RemoteFile> = []
+    for row in database.query_rows(SELECT_MISSING_FILES, bind_parameters([]))? {
+        files.push(RemoteFile {
+            data_file: deadlock.data.text(row, "data_file")?.to_owned(),
+            visibility: deadlock.data.text(row, "visibility")?.to_owned(),
+        })
+    }
+    files
+}
+
+/// Removes cached rows that the source snapshot does not confirm.
+pub fn refresh_cache_visibility(database: AnalysisDatabase, version: u64)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    let parameters = bind_parameters([("version", .Unsigned(version))])
+    let verified = (database.count(VERIFY_SNAPSHOT_HISTORY, parameters) ?? 0) == 1
+    database.retry_transaction { => try delete_stale_rows(database, verified) }?
+    // A missing checkpoint forces a full download on the next run.
+    let checkpoint = "INSERT INTO remote_cache.snapshot_identity SELECT snapshot_id, snapshot_time, schema_version FROM remote.snapshots() WHERE snapshot_id = $$version"
+    if (try database.execute(checkpoint, parameters)) is .Err(problem) {
+        std.sys.Stdio.eprintln("Cannot record the cache snapshot. ${problem.message}")
+    }
+}
+
+priv fn delete_stale_rows(database: AnalysisDatabase, verified: bool)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    if !verified {
+        std.sys.Stdio.eprintln("The snapshot history does not confirm the cached rows. Download the cohort again.")
+        database.run("DELETE FROM remote_cache.files")?
+    }
+    database.run(DELETE_STALE_CACHE_ROWS)?
+    database.run("DELETE FROM remote_cache.snapshot_identity")?
+}
+
+/// Returns true for the cache file of another cohort, or for its write-ahead log.
+priv fn is_other_cache(file: str, name: str) -> bool {
+    let stem = if file.ends_with(".wal") { file[..file.len() - 4].clone() } else { file.clone() }
+    let prefix = "remote-players-"
+    let suffix = ".duckdb"
+    if stem == name || stem.len() != prefix.len() + 64 + suffix.len() || !stem.starts_with(prefix) || !stem.ends_with(suffix) {
+        return false
+    }
+    for index in prefix.len()..prefix.len() + 64 {
+        if !std.text.is_ascii_hexdigit(stem.byte(index)) { return false }
+    }
+    true
+}
+
+/// Attaches the cache of remote rows and removes the caches of other cohorts.
+///
+/// The file name contains a fingerprint of the cohort filters and of the cache SQL,
+/// so a change of either one starts a new cache.
+priv fn attach_cache(database: AnalysisDatabase, directory: str, cohort: Cohort)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Fs } fails { deadlock.data.Error } {
+    let key = deadlock.data.fingerprint(deadlock.data.Json.object([
+        ("catalog", deadlock.data.Json.text(DUCKLAKE_URL)),
+        ("extraction", .Text(extraction_sql_sha256())),
+        ("filters", cohort.cache_filters()?),
+        ("sql", deadlock.data.Json.texts([CREATE_CACHE_TABLES, INSERT_CACHE_PLAYERS])),
+    ]))
+    let name = "remote-players-$key.duckdb"
+    try {
+        for entry in std.sys.Fs.list(directory)? {
+            if is_other_cache(entry.name, name) { std.sys.Fs.remove(std.path.join(directory, entry.name))? }
+        }
+    } catch { problem => fail file_error(problem) }
+    database.execute(ATTACH_CACHE, bind_parameters([("path", .Text(std.path.join(directory, name)))]))?
+    database.run(CREATE_CACHE_TABLES)?
+}
+
+/// The result of one download.
+priv enum DownloadOutcome {
+    Complete
+    /// The file stopped at the memory limit.
+    Deferred
+    Failed(deadlock.data.Error)
+}
+
+/// Downloads the cohort rows of the files into the cache, on several connections at a time.
+///
+/// The largest files start first. Several large files at the same time can exceed the memory
+/// limit, so a file that stops at the memory limit is tried again alone after the other files.
+/// Each transaction records the file and its rows together. A failed transaction leaves the cache unchanged.
+/// Another error stops all connections at their next file, and a second failure stops the run.
+priv fn download_files(database: AnalysisDatabase, files: [RemoteFile], parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let stopped = std.sync.Atomic.new<u64>(0)
+    let outcomes = std.tasks.for_n_bounded(files.len(), REMOTE_DOWNLOAD_CONNECTIONS) { index =>
+        if stopped.load(.SeqCst) != 0 { return DownloadOutcome.Complete }
+        let outcome = download_on_connection(database, files[index], parameters)
+        if outcome is .Failed(_) { stopped.store(1, .SeqCst) }
+        outcome
+    }
+    let deferred: Vec<u64> = []
+    for index in 0..outcomes.len() {
+        match outcomes[index] {
+            .Complete => {},
+            .Deferred => deferred.push(index),
+            .Failed(problem) => fail problem.clone(),
+        }
+    }
+    if !deferred.is_empty() {
+        std.sys.Stdio.eprintln("Retrying ${deferred.len()} remote files one at a time after the memory limit stopped them")
+    }
+    for index in deferred { download_file(database, files[index], parameters)? }
+}
+
+priv fn download_on_connection(database: AnalysisDatabase, file: RemoteFile, parameters: std.BTreeMap<str, deadlock.duckdb.Value>) -> DownloadOutcome
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } {
+    if (try download_with_clone(database, file, parameters)) is .Err(problem) {
+        // The database stopped the statement at its memory limit.
+        if problem.message.contains("Out of Memory Error") { .Deferred } else { .Failed(problem.clone()) }
+    } else {
+        .Complete
+    }
+}
+
+priv fn download_with_clone(database: AnalysisDatabase, file: RemoteFile, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let connection = database.try_clone()?
+    defer AnalysisDatabase.close(move connection)
+    download_file(connection, file, parameters)?
+}
+
+/// Copies the cohort rows of one file into the cache, and then records the file.
+///
+/// The file row follows the rows of the file, so an interrupted copy does not count.
+priv fn download_file(connection: AnalysisDatabase, file: RemoteFile, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let players = parameters.clone()
+    players.insert("data_file", .Text(file.data_file.clone()))
+    let record = bind_parameters([("data_file", .Text(file.data_file.clone())), ("visibility", .Text(file.visibility.clone()))])
+    connection.retry_transaction { => try insert_cache_rows(connection, players, record) }?
+}
+
+priv fn insert_cache_rows(connection: AnalysisDatabase, players: std.BTreeMap<str, deadlock.duckdb.Value>, record: std.BTreeMap<str, deadlock.duckdb.Value>)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    connection.execute(INSERT_CACHE_PLAYERS, players)?
+    connection.execute(INSERT_CACHE_FILE, record)?
+}
+
+priv fn set_threads(database: AnalysisDatabase, threads: u64)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    database.execute(SET_THREADS, bind_parameters([("threads", .Unsigned(threads))]))?
+}
+
+priv fn load_item_assets(database: AnalysisDatabase, paths: RunPaths)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Fs } fails { deadlock.data.Error } {
+    let document = deadlock.data.read_json(paths.raw_file(SHOP_ITEMS_FILE))?
+    let items = deadlock.data.array(document)?
+    validate_shop(items)?
+    let rows: Vec<Vec<deadlock.duckdb.Value>> = []
+    for item in items {
+        let asset = ItemAsset.from_shop_row(item)?
+        rows.push([
+            .Unsigned(asset.item_id),
+            .Text(asset.item_name.clone()),
+            .Text(asset.class_name.clone()),
+            .Unsigned(asset.tier),
+            .Unsigned(asset.cost),
+            .Text(asset.slot.clone()),
+            .Text(asset.component_items_json.clone()),
+        ])
+    }
+    database.run(CREATE_ITEM_ASSETS)?
+    database.insert_rows(INSERT_ITEM_ASSETS, rows)?
+}
+
+priv fn create_match_folds(database: AnalysisDatabase, cohort: Cohort)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    database.execute(CREATE_SPLIT_BOUNDARIES, bind_parameters([
+        ("minimum_badge", .Unsigned(cohort.ranks.minimum.badge())),
+        ("maximum_badge", .Unsigned(cohort.ranks.maximum.badge())),
+    ]))?
+    // The boundaries are quantiles of the match start times. An empty cohort has none.
+    if count_rows(database, "player_matches")? == 0 {
+        fail deadlock.data.Error.new("The match window has no ranked matches. Sync again later in the patch")
+    }
+    database.execute(CREATE_MATCH_FOLDS, bind_parameters([("test_fold", .Text(TEST_FOLD))]))?
+}
+
+priv fn collect_extraction_counts(database: AnalysisDatabase) -> ExtractionRecord needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    ExtractionRecord {
+        player_matches: count_rows(database, "player_matches")?,
+        match_folds: count_rows(database, "match_folds")?,
+        purchases: count_rows(database, "purchases")?,
+        heroes: database.count(COUNT_HEROES, bind_parameters([]))?,
+        source_snapshot_version: database.count(SELECT_SOURCE_SNAPSHOT, bind_parameters([]))?,
+    }
+}

@@ -1,0 +1,40 @@
+namespace deadlock.steam
+
+/// A decoded cache and its source bytes.
+pub struct SteamCache {
+    priv document: Kv3Document
+    priv bytes: Vec<u8>
+}
+
+/// Fails when the bytes contain an invalid Steam cache.
+pub fn SteamCache.from_bytes(move bytes: Vec<u8>) -> SteamCache fails { deadlock.data.Error } {
+    let document = decode_kv3(bytes)?
+    validate_sections(document)?
+    SteamCache { document: move document, bytes: move bytes }
+}
+
+pub fn SteamCache.document(cache: SteamCache) -> view Kv3Document { cache.document }
+
+pub fn SteamCache.bytes(cache: SteamCache) -> [u8] { cache.bytes }
+
+pub fn SteamCache.fingerprint(cache: SteamCache) -> str { deadlock.data.sha256(cache.bytes) }
+
+/// Fails when the file cannot be read or contains an invalid Steam cache.
+pub fn read_cache(path: str) -> SteamCache needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if !is_file(path) { fail deadlock.data.Error.new("Steam cache is not a regular file: $path") }
+    let bytes = read_limited(path, MAX_BINARY_BYTES)?
+    try { SteamCache.from_bytes(move bytes)? } catch { problem => fail problem.context("Cannot read Steam cache $path") }
+}
+
+// The sections of the hero build cache. `Unpublished` holds the private builds.
+pub const UNPUBLISHED: str = "Unpublished"
+pub const FAVORITES: str = "Favorites"
+pub const SAVED_LAST_USED: str = "SavedLastUsed"
+pub const LAST_USED_BUILDS: str = "LastUsedBuilds"
+
+pub fn validate_sections(document: Kv3Document) fails { deadlock.data.Error } {
+    for name in [LAST_USED_BUILDS, FAVORITES, UNPUBLISHED, SAVED_LAST_USED] {
+        let _ = document.root.field(name)?
+    }
+    let _ = document.root.field(UNPUBLISHED)?.array()?
+}

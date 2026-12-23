@@ -1,0 +1,345 @@
+/// The command line: the option tables, the parser, and the help text.
+namespace deadlock.cli
+
+pub const PROGRAM: str = "deadlock-build-sync"
+pub const VERSION: str = "0.2.0"
+const ABOUT: str = "Generate and install private Deadlock hero builds"
+const TRACE_VARIABLE: str = "DEADLOCK_BUILD_SYNC_TRACE"
+/// Help with a longer option column writes each description on its own line.
+const MAXIMUM_ALIGNED_COLUMN: u64 = 40
+
+/// One option of a command. An option without a value name is a flag.
+priv struct OptionRule {
+    name: str
+    value_name: str = ""
+    help: str
+    hidden: bool = false
+}
+
+priv struct CommandRule {
+    name: str
+    about: str
+    options: Vec<OptionRule>
+    /// The value name of the one positional argument. An empty text means that there is none.
+    positional: str = ""
+    positional_help: str = ""
+}
+
+/// The values of a parsed command line, by option name.
+pub struct ParsedCommand {
+    pub name: str
+    pub trace: Option<str> = .None
+    pub values: std.BTreeMap<str, str>
+    pub positional: Option<str> = .None
+}
+
+/// The result of the parser: a command to run, or a text to print before the program ends.
+pub enum ParsedLine {
+    Run(ParsedCommand)
+    /// The text goes to standard output. The exit code is 0.
+    Information(str)
+    /// The text goes to standard error. The exit code is 2.
+    Refusal(str)
+}
+
+priv fn trace_rule() -> OptionRule {
+    OptionRule {
+        name: "trace", value_name: "TRACE",
+        help: "Write an execution trace: workflow stages or instrumented calls [env: $TRACE_VARIABLE=] [possible values: stages, calls]",
+    }
+}
+
+priv fn base_url_rule() -> OptionRule {
+    OptionRule { name: "api-base-url", value_name: "API_BASE_URL", help: "Base URL of the Deadlock API [default: ${deadlock.input.DEFAULT_API_BASE_URL}]" }
+}
+
+priv fn artifacts_rule() -> OptionRule {
+    OptionRule { name: "artifacts", value_name: "ARTIFACTS", help: "Directory for hero-builds.json and the Markdown builds" }
+}
+
+priv fn persona_rule() -> OptionRule {
+    OptionRule { name: "persona", value_name: "PERSONA", help: "Name at the start of each build title. The default is the local Steam name" }
+}
+
+priv fn location_rules() -> Vec<OptionRule> {
+    [
+        OptionRule { name: "account-id", value_name: "ACCOUNT_ID", help: "Steam account ID of the cache. Required when more than one account has a cache" },
+        OptionRule { name: "cache-path", value_name: "CACHE_PATH", help: "Path of the Steam hero build cache file. The default is a search of the Steam directories" },
+    ]
+}
+
+priv fn build_rules() -> Vec<OptionRule> {
+    let ranks = deadlock.data.RankRange {}
+    let resources = deadlock.analysis.ExtractionResources {}
+    [
+        base_url_rule(),
+        artifacts_rule(),
+        OptionRule { name: "min-rank", value_name: "MIN_RANK", help: "Lowest average match rank, for example ritualist-i [default: ${ranks.minimum.command_text()}]" },
+        OptionRule { name: "max-rank", value_name: "MAX_RANK", help: "Highest average match rank, for example eternus-v [default: ${ranks.maximum.command_text()}]" },
+        OptionRule { name: "run-id", value_name: "RUN_ID", help: "Name of the analysis run. Use with --resume to reuse its extracted matches" },
+        OptionRule { name: "resume", help: "Reuse the extracted matches of --run-id" },
+        OptionRule { name: "since", value_name: "SINCE", help: "First match start time (ISO 8601). The default is the current patch" },
+        OptionRule { name: "as-of", value_name: "AS_OF", help: "Last match end time (ISO 8601). The default is now" },
+        OptionRule { name: "extraction-memory-mb", value_name: "EXTRACTION_MEMORY_MB", help: "Extraction memory limit in decimal megabytes [default: ${resources.memory_limit_mb}]" },
+        OptionRule { name: "extraction-threads", value_name: "EXTRACTION_THREADS", help: "Database threads. The match download uses at least 64 [default: ${resources.threads}]" },
+        OptionRule {
+            name: "variant-distinct-items", value_name: "VARIANT_DISTINCT_ITEMS",
+            help: "Expensive CORE items that an additional build and each installed build must each have without the other. A smaller count accepts more similar additional builds [default: 1]",
+        },
+        OptionRule {
+            name: "variant-separation", value_name: "VARIANT_SEPARATION",
+            help: "Smallest cost share of the different expensive items between an additional build and each installed build, from 0 to 1 [default: 0.3]",
+        },
+    ]
+}
+
+priv fn command_rules() -> Vec<CommandRule> {
+    let sync_options = build_rules()
+    let install_options: Vec<OptionRule> = [base_url_rule()]
+    let status_options: Vec<OptionRule> = [base_url_rule()]
+    for rule in location_rules() {
+        sync_options.push(rule.clone())
+        install_options.push(rule.clone())
+        status_options.push(rule.clone())
+    }
+    sync_options.push(persona_rule())
+    install_options.push(artifacts_rule())
+    install_options.push(persona_rule())
+    status_options.push(artifacts_rule())
+    status_options.push(OptionRule { name: "json", help: "Print the report as JSON" })
+    let restore_options = location_rules()
+    // The option names the default behavior. Old scripts can use it.
+    restore_options.push(OptionRule { name: "latest", help: "Restore the latest successful installation backup", hidden: true })
+    restore_options.push(OptionRule { name: "backup-id", value_name: "BACKUP_ID", help: "Restore a specific backup directory for this account" })
+    let rules: Vec<CommandRule> = [
+        CommandRule { name: "sync", about: "Generate a build for every hero and install the builds in Steam", options: move sync_options },
+        CommandRule { name: "build", about: "Generate a build for every hero without Steam changes", options: build_rules() },
+        CommandRule { name: "install", about: "Install the generated builds without new analysis", options: move install_options },
+        CommandRule { name: "status", about: "Recover any interrupted artifact publication and check the builds without changing Steam", options: move status_options },
+        CommandRule { name: "restore", about: "Restore the last successful installation backup or a specific backup", options: move restore_options },
+        CommandRule {
+            name: "trace-summary", about: "Display an execution trace summary",
+            options: [OptionRule { name: "max-nodes", value_name: "MAX_NODES", help: "Largest number of call tree lines to show [default: 200]" }],
+            positional: "PATH", positional_help: "Trace directory or trace.jsonl file",
+        },
+    ]
+    // The help shows the global trace option after the first option of each command.
+    for index in 0..rules.len() {
+        let options: Vec<OptionRule> = []
+        for rule in rules[index].options {
+            options.push(rule.clone())
+            if options.len() == 1 { options.push(trace_rule()) }
+        }
+        rules[index].options = move options
+    }
+    rules
+}
+
+priv fn option_label(rule: OptionRule) -> str {
+    if rule.value_name.is_empty() { "--${rule.name}" } else { "--${rule.name} <${rule.value_name}>" }
+}
+
+priv fn pad_text(text: str, width: u64) -> str {
+    let padded = text.clone()
+    for _ in text.len()..std.num.max(width, text.len()) { padded.push(" ") }
+    padded
+}
+
+priv fn usage_line(rule: CommandRule) -> str {
+    if rule.positional.is_empty() { "Usage: $PROGRAM ${rule.name} [OPTIONS]" } else { "Usage: $PROGRAM ${rule.name} [OPTIONS] <${rule.positional}>" }
+}
+
+/// Writes the option list. Each row has the short name, the long name, and the description.
+priv fn render_options(rows: [(str, str)]) -> str {
+    let width: u64 = 0
+    for (label, _) in rows { width = std.num.max(width, label.len()) }
+    let text = "Options:\n"
+    for (label, help) in rows {
+        if width > MAXIMUM_ALIGNED_COLUMN { text.push("  $label\n          $help\n") } else { text.push("  ${pad_text(label, width)}  $help\n") }
+    }
+    text
+}
+
+priv fn render_command_help(rule: CommandRule) -> str {
+    let text = "${rule.about}\n\n${usage_line(rule)}\n\n"
+    if !rule.positional.is_empty() { text.push("Arguments:\n  <${rule.positional}>  ${rule.positional_help}\n\n") }
+    let rows: Vec<(str, str)> = []
+    for option in rule.options {
+        if !option.hidden { rows.push(("    ${option_label(option)}", option.help.clone())) }
+    }
+    rows.push(("-h, --help", "Print help"))
+    text.push(render_options(rows))
+    text
+}
+
+pub fn render_program_help() -> str {
+    let text = "$ABOUT.\n\nUsage: $PROGRAM [OPTIONS] <COMMAND>\n\nCommands:\n"
+    for rule in command_rules() { text.push("  ${pad_text(rule.name, 13)}  ${rule.about}\n") }
+    text.push("  ${pad_text("help", 13)}  Print this message or the help of the given subcommand(s)\n\n")
+    let rows: Vec<(str, str)> = [
+        ("    ${option_label(trace_rule())}", trace_rule().help.clone()),
+        ("-h, --help", "Print help"),
+        ("-V, --version", "Print version"),
+    ]
+    text.push(render_options(rows))
+    text
+}
+
+priv fn refuse(message: str, usage: Option<str>) -> ParsedLine {
+    let text = "error: $message\n\n"
+    if usage is .Some(line) { text.push("$line\n\n") }
+    text.push("For more information, try '--help'.\n")
+    .Refusal(text)
+}
+
+priv fn find_command(name: str) -> Option<CommandRule> {
+    for rule in command_rules() {
+        if rule.name == name { return .Some(rule.clone()) }
+    }
+    .None
+}
+
+/// Returns why a trace mode is invalid.
+priv fn check_trace(value: str) -> Option<ParsedLine> {
+    if value == "stages" || value == "calls" { return .None }
+    .Some(refuse("invalid value '$value' for '--trace <TRACE>'\n  [possible values: stages, calls]", .None))
+}
+
+/// Parses the arguments after the program name. The environment supplies the default trace mode.
+pub fn parse_arguments(arguments: [str], environment_trace: Option<str>) -> ParsedLine {
+    let command: Option<CommandRule> = .None
+    let parsed = ParsedCommand { name: "", values: std.BTreeMap.new() }
+    let index: u64 = 0
+    let only_positional = false
+    while index < arguments.len() {
+        let argument = arguments[index].clone()
+        index += 1
+        if !only_positional && argument == "--" {
+            only_positional = true
+            continue
+        }
+        if !only_positional && (argument == "-h" || argument == "--help") {
+            return .Information(if command is .Some(rule) { render_command_help(rule) } else { render_program_help() })
+        }
+        if !only_positional && command is .None && (argument == "-V" || argument == "--version") {
+            return .Information("$PROGRAM $VERSION\n")
+        }
+        if only_positional || !argument.starts_with("-") || argument == "-" {
+            if command is .Some(rule) {
+                if rule.positional.is_empty() || parsed.positional.is_some() {
+                    return refuse("unexpected argument '$argument' found", .Some(usage_line(rule)))
+                }
+                parsed.positional = .Some(argument)
+                continue
+            }
+            if argument == "help" { return explain_command(arguments, index) }
+            let found = find_command(argument)
+            if found is .None { return refuse("unrecognized subcommand '$argument'", .Some("Usage: $PROGRAM [OPTIONS] <COMMAND>")) }
+            command = move found
+            parsed.name = argument
+            continue
+        }
+        let name = argument.clone()
+        let attached: Option<str> = .None
+        if (try argument.find("=")) is .Ok(position) {
+            name = argument[0..position].clone()
+            attached = .Some(argument[position + 1..argument.len()].clone())
+        }
+        let usage = if command is .Some(rule) { usage_line(rule) } else { "Usage: $PROGRAM [OPTIONS] <COMMAND>" }
+        let found = find_option(command, name)
+        let .Some(option) = move found else { return refuse("unexpected argument '$name' found", .Some(usage)) }
+        let label = option_label(option)
+        let value = ""
+        if option.value_name.is_empty() {
+            if attached is .Some(extra) { return refuse("unexpected value '$extra' for '$label' found; no more were expected", .Some(usage)) }
+        } else if attached is .Some(text) {
+            value = text.clone()
+        } else {
+            if index >= arguments.len() || arguments[index].starts_with("-") && arguments[index].len() > 1 {
+                return refuse("a value is required for '$label' but none was supplied", .None)
+            }
+            value = arguments[index].clone()
+            index += 1
+        }
+        if option.name == "trace" {
+            if check_trace(value) is .Some(problem) { return problem }
+            if parsed.trace.is_some() { return refuse("the argument '$label' cannot be used multiple times", .Some(usage)) }
+            parsed.trace = .Some(value)
+            continue
+        }
+        if parsed.values.get_cloned(option.name) is .Some(_) {
+            return refuse("the argument '$label' cannot be used multiple times", .Some(usage))
+        }
+        parsed.values.insert(option.name.clone(), value)
+    }
+    let .Some(rule) = move command else { return .Refusal(render_program_help()) }
+    if parsed.trace is .None && environment_trace is .Some(value) {
+        if check_trace(value) is .Some(problem) { return problem }
+        parsed.trace = .Some(value.clone())
+    }
+    if !rule.positional.is_empty() && parsed.positional is .None {
+        return refuse("the following required arguments were not provided:\n  <${rule.positional}>", .Some("Usage: $PROGRAM ${rule.name} <${rule.positional}>"))
+    }
+    if parsed.has("resume") && !parsed.has("run-id") {
+        return refuse("the following required arguments were not provided:\n  --run-id <RUN_ID>", .Some("Usage: $PROGRAM ${rule.name} --run-id <RUN_ID> --resume"))
+    }
+    if parsed.has("latest") && parsed.has("backup-id") {
+        return refuse("the argument '--latest' cannot be used with '--backup-id <BACKUP_ID>'", .Some(usage_line(rule)))
+    }
+    .Run(parsed)
+}
+
+/// Returns the help of the command after `help`, or the program help.
+priv fn explain_command(arguments: [str], index: u64) -> ParsedLine {
+    if index >= arguments.len() { return .Information(render_program_help()) }
+    if find_command(arguments[index]) is .Some(rule) { return .Information(render_command_help(rule)) }
+    refuse("unrecognized subcommand '${arguments[index]}'", .Some("Usage: $PROGRAM [OPTIONS] <COMMAND>"))
+}
+
+priv fn find_option(command: Option<CommandRule>, name: str) -> Option<OptionRule> {
+    if name == "--trace" { return .Some(trace_rule()) }
+    if command is .Some(rule) {
+        for option in rule.options {
+            if name == "--${option.name}" { return .Some(option.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn ParsedCommand.has(parsed: ParsedCommand, name: str) -> bool { parsed.values.get_cloned(name).is_some() }
+pub fn ParsedCommand.text(parsed: ParsedCommand, name: str) -> Option<str> { parsed.values.get_cloned(name) }
+
+/// The text of an invalid option value. The program prints it and ends with exit code 2.
+pub struct InvalidValue {
+    pub message: str
+}
+
+priv fn invalid_value(name: str, value: str, reason: str) -> InvalidValue {
+    let label = std.text.ascii_upper_str(name).replace("-", "_")
+    InvalidValue { message: "error: invalid value '$value' for '--$name <$label>': $reason\n\nFor more information, try '--help'.\n" }
+}
+
+/// Reads a whole number in a range, or the default.
+pub fn ParsedCommand.number(parsed: ParsedCommand, name: str, default: u64, minimum: u64, maximum: u64) -> u64 fails { InvalidValue } {
+    let .Some(value) = parsed.text(name) else { return default }
+    if value.is_empty() { fail invalid_value(name, value, "cannot parse integer from empty string") }
+    let number = try { std.num.parse_u64(value)? } catch {
+        std.Malformed { .. } => fail invalid_value(name, value, "invalid digit found in string"),
+        std.Overflow { .. } => fail invalid_value(name, value, "$value is not in $minimum..=$maximum"),
+    }
+    if number < minimum || number > maximum { fail invalid_value(name, value, "$number is not in $minimum..=$maximum") }
+    number
+}
+
+/// Reads a decimal number, or the default.
+pub fn ParsedCommand.decimal(parsed: ParsedCommand, name: str, default: f64) -> f64 fails { InvalidValue } {
+    let .Some(value) = parsed.text(name) else { return default }
+    if value.is_empty() { fail invalid_value(name, value, "cannot parse float from empty string") }
+    try { std.num.parse_f64(value)? } catch { std.Malformed { .. } => fail invalid_value(name, value, "invalid float literal") }
+}
+
+/// Reads a rank, or the default.
+pub fn ParsedCommand.rank(parsed: ParsedCommand, name: str, default: deadlock.data.Rank) -> deadlock.data.Rank fails { InvalidValue } {
+    let .Some(value) = parsed.text(name) else { return default }
+    try { deadlock.data.Rank.parse(value)? } catch { problem => fail invalid_value(name, value, problem.message) }
+}
