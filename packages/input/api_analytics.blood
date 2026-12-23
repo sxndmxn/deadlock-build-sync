@@ -1,5 +1,36 @@
 namespace deadlock.input
 
+const HOUR_SECONDS: i64 = 3600
+/// The public index accepts at most 31 days in one request for all heroes.
+const PUBLIC_INDEX_WINDOW_SECONDS: i64 = 31 * 24 * HOUR_SECONDS
+
+/// Requests the hero and build identifiers of the published builds.
+///
+/// The requests cover only complete hours. The match rows supply all performance data.
+priv fn request_published_builds(session: ApiSession, minimum_timestamp: i64) -> std.BTreeSet<(u64, u64)>
+    needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let builds: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    // This call also validates the start.
+    let parameters = session.analytic_parameters(minimum_timestamp)?
+    parameters.push(("min_matches", deadlock.data.Json.Unsigned(1)))
+    let start = (minimum_timestamp + HOUR_SECONDS - 1) / HOUR_SECONDS * HOUR_SECONDS
+    let end = session.options.as_of_timestamp / HOUR_SECONDS * HOUR_SECONDS
+    while start < end {
+        let stop = std.num.min(end, start + PUBLIC_INDEX_WINDOW_SECONDS)
+        // A later parameter replaces an earlier parameter with the same name.
+        let window = parameters.clone()
+        window.push(("min_unix_timestamp", deadlock.data.Json.integer(start)))
+        window.push(("max_unix_timestamp", deadlock.data.Json.integer(stop)))
+        for row in object_rows(session.get("/v1/analytics/hero-build-stats", window)?, "Public build statistics")? {
+            let hero = deadlock.data.integer(row, "hero_id")?
+            let build = deadlock.data.integer(row, "hero_build_id")?
+            if hero > 0 && build > 0 { builds.insert((hero, build)) }
+        }
+        start = stop
+    }
+    builds
+}
+
 priv fn request_ability_order_stats(
     session: ApiSession, hero_id: u64, minimum_timestamp: i64, minimum_matches: u32, item_ids: [u64],
 ) -> Vec<deadlock.data.Json> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {

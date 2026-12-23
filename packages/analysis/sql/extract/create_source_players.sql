@@ -7,6 +7,11 @@ SELECT
     player_slot,
     team,
     hero_id,
+    -- Equal revisions can differ in replay coverage. Ignore conflicting build IDs.
+    CASE
+        WHEN min(hero_build_id) OVER revision = max(hero_build_id) OVER revision
+            THEN max(hero_build_id) OVER revision
+    END AS hero_build_id,
     average_badge,
     won,
     start_time,
@@ -22,6 +27,7 @@ SELECT
     "stats.net_worth"
 FROM remote_cache.players
 WHERE start_time <= $as_of::TIMESTAMPTZ
+WINDOW revision AS (PARTITION BY match_id, account_id, start_time, created_at)
 QUALIFY row_number() OVER (
     PARTITION BY match_id, account_id, start_time
     ORDER BY created_at DESC, in_cohort ASC

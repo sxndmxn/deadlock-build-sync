@@ -39,7 +39,11 @@ pub fn ability_order(build: HeroBuild) -> Option<str> {
 ///
 /// A key item that is not in CORE is an error.
 pub fn variant_note(build: HeroBuild) -> Option<str> fails { deadlock.data.Error } {
-    if build.variant_id.is_none() { return .None }
+    let .Some(variant) = build.variant_id else { return .None }
+    if variant.starts_with(COMMUNITY_VARIANT_PREFIX) {
+        let public_id = variant[COMMUNITY_VARIANT_PREFIX.len..].clone()
+        return .Some("Item choices use purchases from ${build.observations} matches where players started with public build $public_id.")
+    }
     .Some("Item choices use ${build.observations} player matches with ${key_item_name(build)?} at 20 or 30 minutes.")
 }
 

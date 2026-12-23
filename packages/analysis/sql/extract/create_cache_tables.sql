@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS remote_cache.players (
     player_slot UINTEGER,
     team VARCHAR,
     hero_id UTINYINT,
+    hero_build_id UBIGINT,
     average_badge UINTEGER,
     won BOOLEAN,
     start_time TIMESTAMPTZ,

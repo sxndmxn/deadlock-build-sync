@@ -34,7 +34,9 @@ pub fn produce_hero_builds(paths: RunPaths, resources: ExtractionResources, api_
     // A variant build needs the ability orders of the players who own its key item.
     let variant_requests: Vec<AbilityRequest> = []
     for build in local.assembled.builds {
-        if build.variant_id.is_some() { variant_requests.push(ability_request(build)) }
+        let request = ability_request(build)
+        // A public build can have the key item of an item variant.
+        if build.variant_id.is_some() && !variant_requests.contains(request) { variant_requests.push(move request) }
     }
     record_orders(paths, mut manifest, mut api, mut api_inputs, variant_requests)?
     let asset_document = deadlock.data.read_json(paths.raw_file(ITEM_ASSETS_FILE))?
@@ -92,15 +94,17 @@ priv struct LocalBuilds {
 /// Reads the extracted matches and assembles the builds of each hero.
 priv fn assemble_from_database(paths: RunPaths, resources: ExtractionResources, ranks: deadlock.data.RankRange, heroes: std.BTreeMap<u64, str>, rule: VariantSelection)
     -> LocalBuilds
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
     fails { deadlock.data.Error } {
-    let (inputs, imbues, statistics) = read_local_inputs(paths, resources, ranks)?
-    LocalBuilds { assembled: assemble_hero_builds(inputs, heroes, rule)?, imbues: move imbues, statistics: move statistics }
+    let (inputs, imbues, statistics, community) = read_local_inputs(paths, resources, ranks)?
+    let assembled = assemble_hero_builds(inputs, heroes, rule, mut community)?
+    community.write(paths)?
+    LocalBuilds { assembled: move assembled, imbues: move imbues, statistics: move statistics }
 }
 
 /// Reads all database inputs. The database closes before the models use the memory.
 priv fn read_local_inputs(paths: RunPaths, resources: ExtractionResources, ranks: deadlock.data.RankRange)
-    -> (AssemblyInputs, std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>, HeroItemStatistics)
+    -> (AssemblyInputs, std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>, HeroItemStatistics, CommunityBuilds)
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     let database = open_run_database(paths, resources)?
     defer AnalysisDatabase.close(move database)
@@ -108,7 +112,8 @@ priv fn read_local_inputs(paths: RunPaths, resources: ExtractionResources, ranks
     let inputs = load_assembly_inputs(database, parameters, paths)?
     let imbues = read_imbues(database, parameters, false)?
     let statistics = load_item_statistics(database, parameters)?
-    (move inputs, move imbues, move statistics)
+    let community = CommunityBuilds.load(database, parameters, paths)?
+    (move inputs, move imbues, move statistics, move community)
 }
 
 priv fn require_incomplete(manifest: RunManifest) fails { deadlock.data.Error } {
@@ -156,9 +161,9 @@ priv fn request_ability_orders(api: deadlock.input.DeadlockApi, requests: [Abili
     collect_orders(move results)?
 }
 
-/// Records the ability orders that end before the held-out test. The result has the heroes with failed requests.
+/// Records the ability orders and the published builds that end before the held-out test. The result has the heroes with failed requests.
 priv fn record_development_orders(paths: RunPaths, resources: ExtractionResources, mut manifest: RunManifest, requests: [AbilityRequest], since: i64) -> ItemSet
-    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
     fails { deadlock.data.Error } {
     let cutoff = read_development_end(paths, resources)?
     if (manifest.development_end ?? cutoff) != cutoff {
@@ -169,8 +174,14 @@ priv fn record_development_orders(paths: RunPaths, resources: ExtractionResource
     let development = ApiInputs.read(input_file)?
     let missing = development.missing_requests(requests, manifest.completed)
     let requested = !missing.is_empty() && cutoff >= since
-    if requested || !is_regular_file(input_file) {
+    let start = deadlock.data.parse_timestamp(manifest.cohort.since)?
+    let needs_public = development.needs_public_builds(manifest.completed) && cutoff >= start
+    if requested || needs_public || !is_regular_file(input_file) {
         require_incomplete(manifest)?
+        if needs_public {
+            let api = build_api(manifest.api_origin, manifest.cohort.ranks()?, manifest.sources.client_version, cutoff)?
+            development.record_public_builds(try api.published_builds(start))
+        }
         if requested {
             let api = build_api(manifest.api_origin, manifest.cohort.ranks()?, manifest.sources.client_version, cutoff)?
             development.record_orders(request_ability_orders(api, missing, since)?)

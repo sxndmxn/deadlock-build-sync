@@ -1,6 +1,8 @@
 namespace deadlock.guides
 
 pub const HERO_BUILD_SCHEMA_VERSION: u64 = 14
+/// The start of the variant identifier of a build from a public build. The public identifier follows it.
+pub const COMMUNITY_VARIANT_PREFIX: str = "community-"
 pub const HERO_BUILD_METHOD: str = "purchase-windows-v3"
 /// The largest number of items in one counter panel.
 pub const MAXIMUM_COUNTER_ITEMS: u64 = 4

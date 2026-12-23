@@ -127,6 +127,13 @@ A hero can have a main build and up to two additional builds. Each additional bu
 A build that tests worse than the main build is removed. A star marks the recommended build. For a hero with one build, it is that build.
 For a hero with several builds, the recommended build is the additional build that tests best and clearly better than the main build. Without such a build, it is the main build.
 
+The analysis also checks [community builds](https://deadlock-api.com/analytics/builds) for each hero.
+It uses the purchases of the players who started with the public build, in the same ranked matches.
+A candidate must beat the main build on held-out matches. It must also beat a generated alternative that already leads.
+The generated builds stay when the evidence is weak or the public index is unavailable.
+Open `raw/community-comparison.json` in the analysis directory to see each decision.
+See [Community builds](docs/build-method.md#community-builds).
+
 Each title shows the observed win rate of similar CORE purchases, for example `★ 55.2% WR Flog + Sharpshooter`.
 The star `★` marks the recommended build of each hero.
 A test match counts when the player owns at least 50% of the planned CORE by cost at 20 minutes.

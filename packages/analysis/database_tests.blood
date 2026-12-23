@@ -26,5 +26,5 @@ test "database rows decode as JSON and errors have a context" {
 }
 
 test "the extraction SQL has the recorded fingerprint" {
-    assert extraction_sql_sha256() == "ced36e1ab26081fa856d3501b02d41e8e531acfd62bccafef216a092face0306"
+    assert extraction_sql_sha256() == "1c28d760efde6b3b04ae3a026d313d0a3afb7f78ba60c64d3c6cb06c9a0b2d52"
 }

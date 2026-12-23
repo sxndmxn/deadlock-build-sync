@@ -254,6 +254,10 @@ test "ability requests use the cohort and the development cutoff" {
         ReferenceReply { path: "/v1/assets/client-versions", body: "[1]" },
         ReferenceReply { path: "/v1/assets/build-tags?client_version=1", body: "[]" },
         order_reply("", 1_791_676_800),
+        ReferenceReply {
+            path: "/v1/analytics/hero-build-stats?game_mode=normal&match_mode=ranked&max_average_badge=115&max_unix_timestamp=1791648000&min_average_badge=61&min_matches=1&min_unix_timestamp=1791590400",
+            body: "[{\"hero_id\":1,\"hero_build_id\":900}]",
+        },
         order_reply("", 1_791_650_000),
         order_reply("&include_item_ids=42", 1_791_676_800),
     ]

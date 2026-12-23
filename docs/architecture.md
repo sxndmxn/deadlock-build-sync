@@ -39,7 +39,7 @@ graph TD
 | Analysis | `refresh`, `run_configuration`, `run_manifest`, `sources`, `catalog_assets`, `ability_inputs` | Freeze the patch, assets, cohort, and production API inputs. Open or resume a protected run. |
 | Analysis | `extraction`, `database`, `sql_resources`, `run_inputs`, `progression` | Copy match data from the remote Vortex files, maintain the remote-file cache, and read typed local analysis inputs. |
 | Analysis | `item_effects`, `inventory_effects`, `ridge_logistic`, `item_imbues`, `item_statistics` | Estimate effects, select supported imbue targets, and count item purchases and wins. |
-| Analysis | `hero_build_production`, `hero_build_assembly`, `hero_assembly`, `build_assembly`, `purchase_order`, `build_variants`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
+| Analysis | `hero_build_production`, `hero_build_assembly`, `hero_assembly`, `build_assembly`, `purchase_order`, `build_variants`, `community_builds`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
 | Analysis | `run_study` | Prepare default model inputs for production and research. |
 | Research | `main` and one module for each experiment group | Compare models and build choices on extracted runs. |
 | DuckDB | `session`, `native/duckdb_session.c` | Own the DuckDB C interface, bound parameters, and result rows. |

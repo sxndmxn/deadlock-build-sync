@@ -10,7 +10,7 @@ The analysis makes the builds in these steps:
 4. Add situational TIER items and, for heroes with distinct item combinations, additional builds. See [Additional builds](#additional-builds).
 5. Test the counter item groups on the run and add the VS panels that the run does not contradict. See [Counter panels](#counter-panels).
 6. Test each build on held-out matches and set its confidence label with the evidence of all heroes. See [Evaluation](#evaluation).
-7. Test each additional build against the main build. Remove a build that tests worse, and mark the recommended build of each hero. See [Test against the main build](#test-against-the-main-build).
+7. Test each additional build against the main build. Compare [community builds](#community-builds) with the generated builds. Remove a build that tests worse, and mark the recommended build of each hero. See [Test against the main build](#test-against-the-main-build).
 
 The [Research log](research-log.md) records the tests behind each value and each rejected idea.
 
@@ -57,7 +57,7 @@ Schema 5 remains readable when builds omit `variant_id`. Schema 6 remains readab
 Legacy catalogs without purchase counts show unavailable item rates.
 Schema 7 with method `item-effect-variants-v2` remains readable without counter panels.
 Schema 8 uses method `item-effect-counters-v1`.
-The main build keeps its existing identity. Additional builds use `item-ITEM_ID` as their variant identifier.
+The main build keeps its existing identity. Additional builds use `item-ITEM_ID` or `community-BUILD_ID` as their variant identifier.
 
 ## Data
 
@@ -198,6 +198,45 @@ Variant requests require the key item.
 The analysis checks ability ownership against signature and ultimate assets for the selected client version.
 The installer checks these assets again.
 Insufficient ability evidence leaves the order unset.
+
+## Community builds
+
+The analysis compares the purchases from public builds with the generated builds of each hero.
+The candidates use the same match dates, rank range, modes, and calibration filter as the generated builds.
+Only the development matches can change a candidate. The test matches decide the comparison.
+
+The [public index](https://deadlock-api.com/analytics/builds) identifies the published builds.
+The API returns the hero and build identifiers for complete development hours, in windows of up to 31 days.
+The analysis counts matches and wins from the local match data. It ignores the public win rates.
+
+A processed replay records the first build that a player selected. A player can change the build during a match.
+When equal revisions of a player row have different build identifiers, the analysis uses none of them.
+
+The analysis does these steps for each hero:
+
+1. Group the development matches by public build.
+2. Keep a group with at least 100 matches, 20 different players, and a win rate above the hero average.
+3. Calculate item adoption and median spending from the actual purchases of the group, including lost matches.
+4. Require at least 100 observations at each of 9, 20, and 30 minutes.
+5. Assemble CORE from the hero effects and the normal purchase rules.
+6. Remove a candidate that is too similar to the development main build.
+7. Compare each candidate with the main build on the test matches, as for an additional build.
+
+For `n` candidates, the required contrast z is `sqrt(4 + 2 × ln(n))`. The value is 2 for one candidate.
+It increases the necessary evidence when the analysis tests several candidates of one hero.
+When a generated alternative already leads, the candidate must have a larger z against the main build.
+It must also reach the required z directly against that alternative.
+
+The candidate with the largest z wins. The lower public identifier wins a tie.
+The purchases of the winner stay as tested, and the winner must be distinct from the final main build.
+The hero keeps the winner and at most one other distinct additional build.
+The variant identifier is `community-BUILD_ID`. The confidence label uses the test of this build alone.
+Its test does not change the pooled estimates of the generated builds.
+
+The run records the result of the public lookup in `raw/development-ability-inputs.json`.
+A completed run keeps a failed lookup. Then no hero has a candidate.
+The file `raw/community-comparison.json` records the counts, the purchase orders, the contrasts, and the decision for each candidate.
+It has no player or match identifiers.
 
 ## Test against the main build
 

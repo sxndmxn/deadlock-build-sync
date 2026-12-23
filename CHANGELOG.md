@@ -11,6 +11,9 @@ The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Read the match data from the Vortex files that `v2/manifest.json` lists. The data provider removed the DuckLake catalog on 2026-12-20.
 Show the observed win rate of similar CORE purchases in each title. The description gives the wins and the matches.
 Mark the recommended build of each hero with a star `★` in place of `BEST`. The only build of a hero also has the star.
+Compare the purchases from public builds with the generated builds of each hero on held-out matches. A winner becomes an additional build with the identifier `community-BUILD_ID`.
+Write each decision to `raw/community-comparison.json`. The run keeps the generated builds when the public index is unavailable.
+The match cache stores the selected build of each player, so the next run downloads the cache again.
 Use catalog schema 14 with method `purchase-windows-v3`. Schema 13 and earlier catalogs remain readable. Installed builds need a new `sync`.
 
 Rewrite the command, the analysis, the Steam cache code, and the research program in Blood 0.0.19. The options, the file formats, the exit codes, and the build method stay the same.

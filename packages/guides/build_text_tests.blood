@@ -38,3 +38,10 @@ test "a marked title that is too long names the key item" {
     build.core[1].name = std.text.repeat("n", 46)
     assert display_title(build, catalog) == build.title
 }
+
+test "a public build names its purchase sample" {
+    let build = sample_catalog()?.heroes[1].clone()
+    build.variant_id = .Some("community-900")
+    build.observations = 120
+    assert variant_note(build)? == .Some("Item choices use purchases from 120 matches where players started with public build 900.")
+}

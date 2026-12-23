@@ -1,4 +1,4 @@
-/// The API inputs of a production run: build tag assets and ability order statistics.
+/// The API inputs of a production run: build tag assets, ability order statistics, and public build identifiers.
 ///
 /// The first build of a run requests them and records them in the run directory.
 /// Only an incomplete run retries failed requests. A completed run reuses the recorded outcomes.
@@ -20,8 +20,15 @@ pub enum AbilityOutcome {
     Failed
 }
 
-/// The build tag assets and the ability order rows of each request.
+/// The hero and build identifiers of the published builds, or a failed request.
+pub enum PublicBuilds {
+    Available(std.BTreeSet<(u64, u64)>)
+    Unavailable
+}
+
+/// The build tag assets, the ability order rows of each request, and the published builds.
 pub struct ApiInputs {
+    pub public_builds: Option<PublicBuilds> = .None
     pub build_tags: Option<Vec<deadlock.data.Json>> = .None
     pub ability_orders: std.BTreeMap<AbilityRequest, AbilityOutcome>
     priv changed: bool = false
@@ -44,6 +51,9 @@ pub fn ApiInputs.from_json(value: deadlock.data.Json) -> ApiInputs fails { deadl
     if value.get("build_tags") is .Some(tags) && !tags.is_null() {
         inputs.build_tags = .Some((try { deadlock.data.array(tags)? } catch { problem => fail malformed_inputs(problem) }).to_vec())
     }
+    if value.get("public_builds") is .Some(member) && !member.is_null() {
+        inputs.public_builds = .Some(try { read_public_builds(member)? } catch { problem => fail malformed_inputs(problem) })
+    }
     let orders = try { deadlock.data.array(deadlock.data.field(value, "ability_orders")?)? } catch { problem => fail malformed_inputs(problem) }
     for order in orders {
         let (request, outcome) = try { read_ability_order(order)? } catch { problem => fail malformed_inputs(problem) }
@@ -53,6 +63,31 @@ pub fn ApiInputs.from_json(value: deadlock.data.Json) -> ApiInputs fails { deadl
         inputs.ability_orders.insert(move request, move outcome)
     }
     inputs
+}
+
+/// Reads the text `unavailable`, or an object with the pairs of hero and build identifiers.
+priv fn read_public_builds(value: deadlock.data.Json) -> PublicBuilds fails { deadlock.data.Error } {
+    if value.as_text() is .Some(text) && text == "unavailable" { return .Unavailable }
+    let builds: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    for row in deadlock.data.array(deadlock.data.field(value, "available")?)? {
+        let pair = deadlock.data.array(row)?
+        if pair.len() != 2 { fail deadlock.data.Error.new("A public build needs a hero and a build identifier") }
+        let .Some(hero) = pair[0].as_u64() else { fail deadlock.data.Error.new("Invalid hero identifier") }
+        let .Some(build) = pair[1].as_u64() else { fail deadlock.data.Error.new("Invalid build identifier") }
+        builds.insert((hero, build))
+    }
+    .Available(move builds)
+}
+
+priv fn PublicBuilds.to_json(builds: PublicBuilds) -> deadlock.data.Json {
+    match builds {
+        .Unavailable => deadlock.data.Json.text("unavailable"),
+        .Available(pairs) => {
+            let rows: Vec<deadlock.data.Json> = []
+            pairs.for_each { pair => rows.push(deadlock.data.Json.unsigned_list([pair.0, pair.1])) }
+            deadlock.data.Json.object([("available", .List(move rows))])
+        }
+    }
 }
 
 priv fn read_ability_order(value: deadlock.data.Json) -> (AbilityRequest, AbilityOutcome) fails { deadlock.data.Error } {
@@ -78,10 +113,12 @@ pub fn ApiInputs.to_json(inputs: ApiInputs) -> deadlock.data.Json {
         if outcome is .Succeeded(rows) { record.set("rows", .List(rows.clone())) }
         orders.push(move record)
     }
-    deadlock.data.Json.object([
+    let value = deadlock.data.Json.object([
         ("build_tags", if inputs.build_tags is .Some(tags) { .List(tags.clone()) } else { .Null }),
         ("ability_orders", .List(move orders)),
     ])
+    if inputs.public_builds is .Some(builds) { value.set("public_builds", builds.to_json()) }
+    value
 }
 
 /// Writes the record when new inputs were added since the load.
@@ -140,6 +177,24 @@ priv fn has_only_abilities(row: deadlock.data.Json, allowed: [u64]) -> bool {
         if !has_id(allowed, id) { return false }
     }
     true
+}
+
+/// A completed run keeps a failed lookup. Only an incomplete run retries it.
+pub fn ApiInputs.needs_public_builds(inputs: ApiInputs, completed: bool) -> bool {
+    if completed { return false }
+    if inputs.public_builds is .Some(builds) { builds is .Unavailable } else { true }
+}
+
+/// Adds the published builds to the record. After a failed lookup, the run keeps the generated builds.
+pub fn ApiInputs.record_public_builds(mut inputs: ApiInputs, move result: std.Result<std.BTreeSet<(u64, u64)>, deadlock.data.Error>) needs { std.sys.Stdio } {
+    match move result {
+        .Ok(builds) => inputs.public_builds = .Some(.Available(builds)),
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("Warning: the public build lookup failed. The run keeps the generated builds. ${problem.message}")
+            inputs.public_builds = .Some(.Unavailable)
+        }
+    }
+    inputs.changed = true
 }
 
 /// Adds the build tags to the record.

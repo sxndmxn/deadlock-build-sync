@@ -95,3 +95,27 @@ test "source responses use the latest client version" {
         assert result is .Err(problem) && problem.message == "Client version response has no numeric version"
     }
 }
+
+test "the public index requests complete hours in windows of 31 days" {
+    let replies: Vec<TestReply> = [
+        ok_reply("[{\"hero_id\":1,\"hero_build_id\":900,\"wins\":1},{\"hero_id\":0,\"hero_build_id\":7},{\"hero_id\":1,\"hero_build_id\":0}]"),
+        ok_reply("[{\"hero_id\":2,\"hero_build_id\":901}]"), ok_reply("[{\"hero_id\":1}]"),
+    ]
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport(replies) } {
+        let options = test_options(.None)
+        options.as_of_timestamp = 2_682_000 + 3599
+        let api = DeadlockApi.new(options)?
+        let builds = api.published_builds(1)?
+        assert builds.len() == 1 && builds.contains((1, 900))
+        let base = "http://127.0.0.1:80/v1/analytics/hero-build-stats?game_mode=normal&match_mode=ranked&max_average_badge=115"
+        assert [request.url.clone() for request in TestServer.requests()] == [
+            "$base&max_unix_timestamp=2682000&min_average_badge=61&min_matches=1&min_unix_timestamp=3600",
+        ]
+        options = test_options(.None)
+        options.as_of_timestamp = 2_689_200
+        api = DeadlockApi.new(options)?
+        assert (try api.published_builds(3600)).is_err()
+        assert TestServer.requests()[1].url.contains("max_unix_timestamp=2682000") && TestServer.requests()[2].url.contains("min_unix_timestamp=2682000")
+        assert (try api.published_builds(-1)).is_err() && TestServer.requests().len() == 3
+    }
+}

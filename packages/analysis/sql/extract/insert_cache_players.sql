@@ -8,6 +8,8 @@ SELECT
     player_slot,
     team,
     hero_id,
+    -- Only a processed replay records the selected build. The value 0 means no build.
+    CASE WHEN demo_processed = 1 THEN nullif(hero_build_id, 0) END AS hero_build_id,
     average_badge,
     won,
     start_time,
@@ -39,6 +41,7 @@ SELECT
     NULL AS player_slot,
     NULL AS team,
     NULL AS hero_id,
+    NULL AS hero_build_id,
     NULL AS average_badge,
     NULL AS won,
     start_time,

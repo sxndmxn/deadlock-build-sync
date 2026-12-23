@@ -133,7 +133,7 @@ test "rank and mode corrections apply before the cohort selection" {
         CREATE TABLE remote_players AS
         SELECT 1 AS match_id, i+1 AS account_id, i AS player_slot,
         CASE WHEN i < 6 THEN 'Team0' ELSE 'Team1' END AS team,
-        i+1 AS hero_id, 80 AS average_badge, i < 6 AS won,
+        i+1 AS hero_id, 900 AS hero_build_id, CASE WHEN i = 0 THEN 0 ELSE 1 END AS demo_processed, 80 AS average_badge, i < 6 AS won,
         TIMESTAMPTZ '2026-01-01 00:00:00+00' AS start_time,
         1200 AS duration_s, true AS rewards_eligible,
         CASE WHEN i < 6 THEN 'Win' ELSE 'Loss' END AS player_match_outcome,
@@ -155,6 +155,14 @@ test "rank and mode corrections apply before the cohort selection" {
         file.insert("data_file", .Text("original"))
         db.execute(INSERT_CACHE_PLAYERS, file)?
         assert count_eligible_matches(db)? == 1
+        // Only the processed replays have a build. Equal revisions with different builds have none.
+        assert db.count("SELECT count(*) FROM source_players WHERE hero_build_id = 900", empty)? == 11
+        db.execute("INSERT INTO remote_cache.players SELECT * REPLACE ('second' AS data_file, CASE WHEN account_id = 2 THEN 901 WHEN account_id = 1 THEN 900 END AS hero_build_id) FROM remote_cache.players", empty)?
+        assert count_eligible_matches(db)? == 1
+        assert db.count("SELECT count(*) FROM source_players WHERE hero_build_id = 900", empty)? == 11
+        assert db.count("SELECT count(*) FROM source_players WHERE account_id = 2 AND hero_build_id IS NULL", empty)? == 1
+        db.execute("DELETE FROM remote_cache.players WHERE data_file = 'second'", empty)?
+        assert count_eligible_matches(db)? == 1
         db.execute(CREATE_PLAYER_MATCHES, empty)?
         db.execute(CREATE_PLAYER_SNAPSHOTS, empty)?
         db.execute(CREATE_TEAM_SNAPSHOTS, empty)?
@@ -173,5 +181,25 @@ test "rank and mode corrections apply before the cohort selection" {
         }
         db.execute("UPDATE remote_cache.players SET created_at=to_timestamp(0) WHERE data_file='correction'", empty)?
         assert count_eligible_matches(db)? == 1
+    }
+}
+
+test "public build samples use only eligible development matches" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = open_fixture()?
+        defer AnalysisDatabase.close(move db)
+        db.run(r##"CREATE TABLE match_folds AS
+        SELECT i AS match_id, CASE WHEN i < 8 THEN 'development' ELSE 'test' END AS fold FROM range(10) AS t(i);
+        CREATE TABLE source_players AS SELECT i AS match_id, i % 3 AS account_id, 1 AS hero_id,
+        CASE WHEN i < 5 OR i > 7 THEN 900 WHEN i = 5 THEN 901 END AS hero_build_id, i % 2 = 0 AS won,
+        CASE WHEN i = 4 THEN 200 ELSE 80 END AS average_badge,
+        CASE WHEN i = 3 THEN 1 END AS player_rank_initial_calibration_games FROM range(10) AS t(i)"##)?
+        let rows = db.query_rows(SELECT_COMMUNITY_BUILDS, bind_parameters([
+            ("minimum_badge", .Unsigned(61)), ("maximum_badge", .Unsigned(115)), ("minimum_matches", .Unsigned(2)),
+        ]))?
+        assert rows.len() == 1
+        let sample = CommunitySample.from_json(rows[0])?
+        assert sample.hero_build_id == 900 && sample.match_ids == [0, 1, 2] && sample.matches == 3
+        assert sample.players == 3 && sample.wins == 2 && sample.hero_matches == 6 && sample.hero_wins == 3
     }
 }

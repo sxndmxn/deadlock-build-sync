@@ -35,3 +35,23 @@ test "a resume repeats only the failed requests" {
         assert (try collect_orders([(failed.clone(), .Err(deadlock.data.Error.new("Request timeout")))])).is_err()
     }
 }
+
+test "a completed run keeps the public build result" {
+    provide { std.sys.Host } {
+        let inputs = ApiInputs.new()
+        assert inputs.needs_public_builds(false) && !inputs.needs_public_builds(true)
+        inputs.record_public_builds(.Err(deadlock.data.Error.new("Request timeout")))
+        let failed = ApiInputs.from_json(inputs.to_json())?
+        assert failed.public_builds is .Some(.Unavailable)
+        assert failed.needs_public_builds(false) && !failed.needs_public_builds(true)
+        let builds: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+        builds.insert((1, 900))
+        failed.record_public_builds(.Ok(move builds))
+        let saved = ApiInputs.from_json(failed.to_json())?
+        assert !saved.needs_public_builds(false) && saved.to_json() == failed.to_json()
+        assert saved.public_builds is .Some(.Available(pairs)) && pairs.contains((1, 900))
+        for text in ["\"other\"", "{\"available\":[[1]]}", "{\"available\":[[1,-2]]}"] {
+            assert (try ApiInputs.from_json(deadlock.data.parse_json("{\"ability_orders\":[],\"public_builds\":$text}")?)).is_err()
+        }
+    }
+}

@@ -28,7 +28,12 @@ pub fn VariantSelection.from_rules(rules: deadlock.guides.BuildRules) -> Variant
 
 /// Returns true when the two builds are distinct under this rule.
 pub fn VariantSelection.is_distinct(selection: VariantSelection, first: AssembledBuild, second: AssembledBuild, catalog: ItemCatalog) -> bool {
-    if eligible_separation(first, second, catalog, selection.minimum_distinct_items) is .Some(share) {
+    selection.has_distinct_core(first.core, second.core, catalog)
+}
+
+/// Returns true when the two CORE purchase orders are distinct under this rule.
+fn VariantSelection.has_distinct_core(selection: VariantSelection, first: [deadlock.guides.BuildItem], second: [deadlock.guides.BuildItem], catalog: ItemCatalog) -> bool {
+    if core_separation(first, second, catalog, selection.minimum_distinct_items) is .Some(share) {
         share >= selection.minimum_separation
     } else {
         false
@@ -216,7 +221,7 @@ pub fn describe_item_variant(hero_id: u64, item_id: u64, states: [LandmarkState]
 }
 
 /// Summarizes the owner states with the hero item effects, as the hero models are summarized.
-priv fn condition_item_adoption(hero_id: u64, states: [LandmarkState], owned: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog)
+fn condition_item_adoption(hero_id: u64, states: [LandmarkState], owned: [u64], table: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, catalog: ItemCatalog)
     -> std.BTreeMap<(u64, u64), HeroLandmarkEffects> fails { deadlock.data.Error } {
     let conditioned: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
     for phase in PHASES {
@@ -245,15 +250,19 @@ pub fn build_separation(first: AssembledBuild, second: AssembledBuild, catalog: 
     eligible_separation(first, second, catalog, minimum_distinct_items) ?? 0.0
 }
 
-priv fn expensive_items(build: AssembledBuild) -> ItemSet {
+priv fn expensive_items(core: [deadlock.guides.BuildItem]) -> ItemSet {
     let items = ItemSet {}
-    for item in build.core {
+    for item in core {
         if item.tier >= EXPENSIVE_TIER { items.insert(item.item_id) }
     }
     items
 }
 
 priv fn eligible_separation(first: AssembledBuild, second: AssembledBuild, catalog: ItemCatalog, minimum_distinct_items: u64) -> Option<f64> {
+    core_separation(first.core, second.core, catalog, minimum_distinct_items)
+}
+
+priv fn core_separation(first: [deadlock.guides.BuildItem], second: [deadlock.guides.BuildItem], catalog: ItemCatalog, minimum_distinct_items: u64) -> Option<f64> {
     let first_items = expensive_items(first)
     let second_items = expensive_items(second)
     let first_only = first_items.difference(second_items)

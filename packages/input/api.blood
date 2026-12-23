@@ -53,3 +53,11 @@ pub fn DeadlockApi.ability_order_stats(
 ) -> Vec<deadlock.data.Json> needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
     request_ability_order_stats(api.session, hero_id, minimum_timestamp, minimum_matches, item_ids)?
 }
+
+/// Returns the hero and build identifiers of the published builds from the start to the cutoff.
+///
+/// Invalid query boundaries or an unavailable index are an error.
+pub fn DeadlockApi.published_builds(api: DeadlockApi, minimum_timestamp: i64) -> std.BTreeSet<(u64, u64)>
+    needs { HttpTransport, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    request_published_builds(api.session, minimum_timestamp)?
+}
