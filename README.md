@@ -267,7 +267,8 @@ The CLI keeps the downloaded match rows in `$XDG_STATE_HOME/deadlock-build-sync/
 The provider lists the current files in `https://data.deadlock-api.com/v2/manifest.json`.
 The CLI reuses a file only when its size, row count, and build time in the manifest are unchanged.
 It removes the rows of each file that left the manifest or changed.
-The run stops if the manifest is not ready or has a new format.
+The run stops if the manifest is not ready, has a new format, or lacks a field of a file.
+It also stops if a file has another row count than the manifest.
 This change to the extraction SQL requires a new run and a new cache on the first build after the update.
 A new patch or other rank options start a new cache and remove the old one.
 You can remove the directory at any time. The next run then downloads all files again.

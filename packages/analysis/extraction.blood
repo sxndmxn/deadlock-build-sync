@@ -8,6 +8,8 @@ const REMOTE_DOWNLOAD_CONNECTIONS: u64 = 16
 /// One remote file that the cache does not have.
 pub struct RemoteFile {
     pub data_file: str
+    /// The row count in the manifest.
+    pub data_file_rows: u64
     pub visibility: str
 }
 
@@ -113,6 +115,7 @@ pub fn select_missing_files(database: AnalysisDatabase) -> Vec<RemoteFile>
     for row in database.query_rows(SELECT_MISSING_FILES, bind_parameters([]))? {
         files.push(RemoteFile {
             data_file: deadlock.data.text(row, "data_file")?.to_owned(),
+            data_file_rows: deadlock.data.integer(row, "data_file_rows")?,
             visibility: deadlock.data.text(row, "visibility")?.to_owned(),
         })
     }
@@ -212,17 +215,20 @@ priv fn download_with_clone(database: AnalysisDatabase, file: RemoteFile, parame
 
 /// Copies the cohort rows of one file into the cache, and then records the file.
 ///
+/// Fails when the file does not have the row count of the manifest.
 /// The file row follows the rows of the file, so an interrupted copy does not count.
-priv fn download_file(connection: AnalysisDatabase, file: RemoteFile, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
+fn download_file(connection: AnalysisDatabase, file: RemoteFile, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
     let players = parameters.clone()
     players.insert("data_file", .Text(file.data_file.clone()))
     let record = bind_parameters([("data_file", .Text(file.data_file.clone())), ("visibility", .Text(file.visibility.clone()))])
-    connection.retry_transaction { => try insert_cache_rows(connection, players, record) }?
+    let rows = bind_parameters([("data_file", .Text(file.data_file.clone())), ("data_file_rows", .Unsigned(file.data_file_rows))])
+    connection.retry_transaction { => try insert_cache_rows(connection, rows, players, record) }?
 }
 
-priv fn insert_cache_rows(connection: AnalysisDatabase, players: std.BTreeMap<str, deadlock.duckdb.Value>, record: std.BTreeMap<str, deadlock.duckdb.Value>)
+priv fn insert_cache_rows(connection: AnalysisDatabase, rows: std.BTreeMap<str, deadlock.duckdb.Value>, players: std.BTreeMap<str, deadlock.duckdb.Value>, record: std.BTreeMap<str, deadlock.duckdb.Value>)
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let _ = connection.count(VERIFY_FILE_ROWS, rows)?
     connection.execute(INSERT_CACHE_PLAYERS, players)?
     connection.execute(INSERT_CACHE_FILE, record)?
 }

@@ -58,15 +58,36 @@ test "the manifest gives the files of its generation that can have cohort rows" 
     }
 }
 
-test "a manifest that is not ready stops the run" {
+priv fn is_refused_manifest(db: AnalysisDatabase) -> bool needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } {
+    (try db.run(CREATE_SOURCE_SNAPSHOT)) is .Err(problem) && problem.message.contains("not ready or has a new format")
+}
+
+test "a manifest that is not ready or lacks a field stops the run" {
     provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
         let db = open_fixture()?
         defer AnalysisDatabase.close(move db)
         let directory = std.test.TempDir.with_prefix("manifest")?
         defer directory.close_quiet()
-        read_fixture_manifest(db, directory.path(), "building", "[]")?
-        let result = try db.run(CREATE_SOURCE_SNAPSHOT)
-        assert result is .Err(problem) && problem.message.contains("not ready or has a new format")
+        let file = "{\"key\":\"base\",\"kind\":\"base\",\"generation\":3,\"rows\":1,\"bytes\":5,\"built_at\":\"a\",\"max_start_time\":1000}"
+        read_fixture_manifest(db, directory.path(), "ready", "[$file]")?
+        db.run(CREATE_SOURCE_SNAPSHOT)?
+        read_fixture_manifest(db, directory.path(), "building", "[$file]")?
+        assert is_refused_manifest(db)
+        for change in ["format_version = 2", "\"format\" = 'parquet'", "public_url = NULL", "generation = NULL", "files = []", "files = NULL"] {
+            read_fixture_manifest(db, directory.path(), "ready", "[$file]")?
+            db.run("UPDATE remote_manifest SET $change")?
+            assert is_refused_manifest(db)
+        }
+        // A renamed field of one file must not remove the file or hide a change of its contents.
+        for field in ["key", "generation", "rows", "bytes", "built_at", "max_start_time"] {
+            let renamed = file.replace("\"$field\"", "\"new_$field\"")
+            read_fixture_manifest(db, directory.path(), "ready", "[$file,$renamed]")?
+            assert is_refused_manifest(db)
+        }
+        // A file without a kind can be a base file, so it needs a start time.
+        let unknown = file.replace("\"kind\"", "\"new_kind\"").replace("\"max_start_time\"", "\"new_time\"")
+        read_fixture_manifest(db, directory.path(), "ready", "[$file,$unknown]")?
+        assert is_refused_manifest(db)
     }
 }
 
@@ -201,5 +222,35 @@ test "public build samples use only eligible development matches" {
         let sample = CommunitySample.from_json(rows[0])?
         assert sample.hero_build_id == 900 && sample.match_ids == [0, 1, 2] && sample.matches == 3
         assert sample.players == 3 && sample.wins == 2 && sample.hero_matches == 6 && sample.hero_wins == 3
+    }
+}
+
+test "a file with another row count does not enter the cache" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let db = open_fixture()?
+        defer AnalysisDatabase.close(move db)
+        let empty = bind_parameters([])
+        db.run("ATTACH ':memory:' AS remote_cache")?
+        db.run(CREATE_CACHE_TABLES)?
+        // The rows start before the cohort, so only the row count shows the missing row.
+        db.run(r##"CREATE TABLE remote_players AS
+        SELECT 1::UBIGINT AS match_id, i::UINTEGER AS account_id, 1 AS player_slot, 'Team0' AS team, 1 AS hero_id, 900 AS hero_build_id,
+        1 AS demo_processed, 80 AS average_badge, true AS won, TIMESTAMPTZ '2025-01-01 00:00:00+00' AS start_time, 1200 AS duration_s,
+        true AS rewards_eligible, 'Win' AS player_match_outcome, 0 AS player_rank_initial_calibration_games,
+        [42] AS "items.item_id", [605] AS "items.game_time_s", [0] AS "items.sold_time_s", [0] AS "items.imbued_ability_id",
+        [600] AS "stats.time_stamp_s", [5000] AS "stats.net_worth", to_timestamp(1) AS created_at, 'file' AS filename,
+        'Ranked' AS match_mode, 'Normal' AS game_mode FROM range(3) AS players(i);
+        CREATE MACRO read_vortex(path) AS TABLE SELECT * FROM remote_players WHERE filename = path"##)?
+        let parameters = bind_parameters([
+            ("match_mode", .Text(MATCH_MODE)), ("game_mode", .Text(GAME_MODE)),
+            ("since", .Text("2026-01-01")), ("minimum_badge", .Unsigned(61)), ("maximum_badge", .Unsigned(115)),
+        ])
+        let file = RemoteFile { data_file: "file", data_file_rows: 4, visibility: "a" }
+        let result = try download_file(db, file, parameters)
+        assert result is .Err(problem) && problem.message.contains("another row count")
+        assert db.count("SELECT count(*) FROM remote_cache.files", empty)? == 0
+        file.data_file_rows = 3
+        download_file(db, file, parameters)?
+        assert db.count("SELECT count(*) FROM remote_cache.files", empty)? == 1
     }
 }

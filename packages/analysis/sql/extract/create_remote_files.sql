@@ -23,6 +23,7 @@ file_fields AS (
 SELECT
     data_file,
     data_file_size_bytes,
+    data_file_rows,
     sha256(to_json([
         data_file_size_bytes::VARCHAR, data_file_rows::VARCHAR, built_at
     ])) AS visibility

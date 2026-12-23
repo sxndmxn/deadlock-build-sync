@@ -573,6 +573,7 @@ file_fields AS (
 SELECT
     data_file,
     data_file_size_bytes,
+    data_file_rows,
     sha256(to_json([
         data_file_size_bytes::VARCHAR, data_file_rows::VARCHAR, built_at
     ])) AS visibility
@@ -600,8 +601,9 @@ WITH manifest AS (
             'public_url': 'VARCHAR',
             'tables':
             'STRUCT(match_player STRUCT(status VARCHAR, generation UBIGINT, '
-            || 'files STRUCT("key" VARCHAR, generation UBIGINT, "rows" UBIGINT, '
-            || 'bytes UBIGINT, built_at VARCHAR, max_start_time BIGINT)[]))'
+            || 'files STRUCT("key" VARCHAR, kind VARCHAR, generation UBIGINT, '
+            || '"rows" UBIGINT, bytes UBIGINT, built_at VARCHAR, '
+            || 'max_start_time BIGINT)[]))'
         },
         maximum_object_size = 67108864
     )
@@ -654,14 +656,45 @@ QUALIFY row_number() OVER (
 ) = 1 AND in_cohort;
 "##
 
-const CREATE_SOURCE_SNAPSHOT: str = r##"CREATE OR REPLACE TABLE source_snapshot AS
+const CREATE_SOURCE_SNAPSHOT: str = r##"-- A missing field reads as NULL. Without this check, the run ignores such a file
+-- or reuses its old rows.
+CREATE OR REPLACE TABLE source_snapshot AS
+WITH files AS (
+    SELECT unnest(files) AS remote_file
+    FROM remote_manifest
+),
+
+complete_files AS (
+    SELECT
+        count(*) > 0
+        AND bool_and(
+            struct_extract(remote_file, 'key') IS NOT NULL
+            AND struct_extract(remote_file, 'generation') IS NOT NULL
+            AND struct_extract(remote_file, 'rows') IS NOT NULL
+            AND struct_extract(remote_file, 'bytes') IS NOT NULL
+            AND struct_extract(remote_file, 'built_at') IS NOT NULL
+            AND (
+                coalesce(struct_extract(remote_file, 'kind'), '')
+                IN ('delta', 'residual')
+                OR struct_extract(remote_file, 'max_start_time') IS NOT NULL
+            )
+        ) AS is_complete
+    FROM files
+)
+
 SELECT
     CASE
-        WHEN format_version = 1 AND "format" = 'vortex' AND status = 'ready'
-            THEN "version"::BIGINT
+        WHEN
+            m.format_version = 1 AND m."format" = 'vortex' AND m.status = 'ready'
+            AND m."version" IS NOT NULL
+            AND m.public_url IS NOT NULL
+            AND m.generation IS NOT NULL
+            AND f.is_complete
+            THEN m."version"::BIGINT
         ELSE error('The remote match manifest is not ready or has a new format')
     END AS "version"
-FROM remote_manifest;
+FROM remote_manifest AS m
+CROSS JOIN complete_files AS f;
 "##
 
 const CREATE_SPLIT_BOUNDARIES: str = r##"CREATE OR REPLACE TABLE split_boundaries AS
@@ -800,6 +833,7 @@ LOAD httpfs;
 const SELECT_MISSING_FILES: str = r##"-- The largest files start first, so that no large file starts at the end.
 SELECT
     r.data_file,
+    r.data_file_rows,
     r.visibility
 FROM remote_files AS r
 WHERE r.data_file NOT IN (SELECT c.data_file FROM remote_cache.files AS c)
@@ -813,6 +847,15 @@ const SET_TEMP_DIRECTORY: str = r##"SET temp_directory = $directory;
 "##
 
 const SET_THREADS: str = r##"SET threads = $threads;
+"##
+
+const VERIFY_FILE_ROWS: str = r##"-- An incomplete remote file must not enter the cache as a complete copy.
+SELECT
+    CASE
+        WHEN count(*) = $data_file_rows THEN count(*)
+        ELSE error('A remote match file has another row count than the manifest')
+    END AS data_file_rows
+FROM read_vortex($data_file);
 "##
 
 /// The extraction SQL files in the order of their fingerprint.
@@ -843,5 +886,6 @@ pub fn extraction_sql_files() -> Vec<(str, str)> {
         ("sql/extract/select_source_snapshot.sql", SELECT_SOURCE_SNAPSHOT),
         ("sql/extract/set_temp_directory.sql", SET_TEMP_DIRECTORY),
         ("sql/extract/set_threads.sql", SET_THREADS),
+        ("sql/extract/verify_file_rows.sql", VERIFY_FILE_ROWS),
     ]
 }

@@ -16,8 +16,9 @@ WITH manifest AS (
             'public_url': 'VARCHAR',
             'tables':
             'STRUCT(match_player STRUCT(status VARCHAR, generation UBIGINT, '
-            || 'files STRUCT("key" VARCHAR, generation UBIGINT, "rows" UBIGINT, '
-            || 'bytes UBIGINT, built_at VARCHAR, max_start_time BIGINT)[]))'
+            || 'files STRUCT("key" VARCHAR, kind VARCHAR, generation UBIGINT, '
+            || '"rows" UBIGINT, bytes UBIGINT, built_at VARCHAR, '
+            || 'max_start_time BIGINT)[]))'
         },
         maximum_object_size = 67108864
     )
