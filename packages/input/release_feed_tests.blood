@@ -1,0 +1,11 @@
+namespace deadlock.input
+
+test "a hero release post is the patch only without an update" {
+    let release = r#"{"title":"Fairfax Industries Employee Spotlight","pub_date":"2026-10-13T20:59:55Z","source":"steam",
+        "guid":"release-post","content":"Today, Fairfax Industries is proud to introduce their most valuable salesman."}"#
+    let update = r#"{"title":" Minor Update - 10-05-2026","pub_date":"2026-10-05T23:05:32Z","source":"steam",
+        "guid":"update-post","content":"- Rat King: Scrap Grenade - Damage increased from 65 to 70"}"#
+    // The feed title has a leading space. The patch title is trimmed.
+    assert parse_patch_feed(deadlock.data.parse_json("[$release,$update]")?, .None)?.title == "Minor Update - 10-05-2026"
+    assert parse_patch_feed(deadlock.data.parse_json("[$release]")?, .None)?.title == "Fairfax Industries Employee Spotlight"
+}

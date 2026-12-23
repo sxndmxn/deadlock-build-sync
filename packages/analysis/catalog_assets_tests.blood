@@ -1,0 +1,64 @@
+namespace deadlock.analysis
+
+/// The assets that make the reference catalog valid.
+priv fn catalog_assets() -> Vec<deadlock.data.Json> fails { deadlock.data.Error } {
+    let rows: Vec<str> = ["{\"id\":$id,\"type\":\"ability\",\"ability_type\":\"signature\",\"hero\":1}" for id in 101u64..=104]
+    for (id, name, tier, cost) in [
+        (10u64, "Reference core item", 3u64, 3200u64), (16, "Reference ordinary item", 1, 800), (17, "Reference situational item", 2, 1600),
+    ] {
+        rows.push("{\"id\":$id,\"type\":\"upgrade\",\"shopable\":true,\"cost\":$cost,\"item_tier\":$tier,\"name\":\"$name\",\"class_name\":\"item_$id\",\"imbue\":\"imbue_active\"}")
+    }
+    deadlock.data.array(deadlock.data.parse_json("[${std.text.join(rows, ",")}]")?)?.to_vec()
+}
+
+priv fn reference_catalog() -> deadlock.guides.HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    deadlock.guides.HeroBuildCatalog.read("tests/fixtures/imbue-catalog.json")?
+}
+
+test "each shop item and imbue must match the client" {
+    provide { std.sys.Host } {
+        let catalog = reference_catalog()?
+        let assets = catalog_assets()?
+        validate_catalog_assets(catalog, assets)?
+        assets[4].set("imbue", .Text("none"))
+        assets[5].set("disabled", .Bool(true))
+        assets[6].set("cost", .Unsigned(100))
+        let refused = try {
+            validate_catalog_assets(catalog, assets)?
+            ""
+        } catch { problem => problem.message }
+        for message in ["imbue ability 101", "shop item 16", "shop item 17"] { assert refused.contains(message) }
+    }
+}
+
+test "the funds are cumulative and a component counts once" {
+    provide { std.sys.Host } {
+        let catalog = reference_catalog()?
+        catalog.schema_version = 12
+        catalog.method = "purchase-windows-v1"
+        catalog.rules = .Some(deadlock.guides.BuildRules {})
+        catalog.heroes[0].for_each_item_mut { mut item =>
+            item.statistics = .Some(deadlock.guides.ItemStatistics { hero_matches: 100, buyer_matches: 50, buyer_wins: 25 })
+        }
+        catalog.heroes[0].core.reverse()
+        for item in mut catalog.heroes[0].core {
+            item.soul_window = [800, 5000]
+            item.target_net_worth = .Some(3200)
+        }
+        catalog.heroes[0].power_spike_net_worth = 3200
+        let assets = catalog_assets()?
+        catalog.validate()?
+        assert (try validate_catalog_assets(catalog, assets)).is_err()
+        assets[4].set("component_items", .List([.Text("item_16")]))
+        validate_catalog_assets(catalog, assets)?
+        let third = catalog.heroes[0].situational.remove(0)?
+        third.target_net_worth = .Some(4000)
+        third.soul_window = [1600, 5000]
+        catalog.heroes[0].core.push(move third)
+        assets[6].set("component_items", .List([.Text("item_16")]))
+        catalog.validate()?
+        assert (try validate_catalog_assets(catalog, assets)).is_err()
+        catalog.heroes[0].core[2].target_net_worth = .Some(4800)
+        validate_catalog_assets(catalog, assets)?
+    }
+}

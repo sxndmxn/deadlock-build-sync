@@ -1,0 +1,41 @@
+namespace deadlock.guides
+
+test "a catalog refuses invalid imbue targets and the schema without them" {
+    provide { std.sys.Host } {
+        let catalog = read_fixture("imbue-catalog.json")?
+        catalog.validate()?
+        let cases: Vec<(u64, u64, u64)> = [(0, 30, 40), (999, 30, 40), (101, 19, 19), (101, 20, 40), (101, 21, 20)]
+        for (ability_id, matches, observations) in cases {
+            let invalid = catalog.clone()
+            invalid.heroes[0].core[0].imbue_target = .Some(ImbueTarget { ability_id, matches, observations })
+            assert (try invalid.validate()).is_err()
+        }
+        let old = catalog.clone()
+        old.schema_version = 3
+        assert (try old.validate()).is_err()
+    }
+}
+
+/// Item counts and the sizes that the game command Compact All gave them on 2026-11-01.
+test "MAIN CORE has the size of Compact All" {
+    provide { std.sys.Host } {
+        let catalog = read_fixture("imbue-catalog.json")?
+        let sizes: Vec<(u64, f32, f32)> = [
+            (1, 100.0, 162.75), (2, 175.5, 162.75), (4, 339.0, 162.75), (5, 420.75, 162.75), (6, 502.5, 162.75),
+            (10, 420.75, 282.75), (12, 502.5, 282.75), (13, 420.75, 402.75), (14, 420.75, 402.75),
+        ]
+        for (count, width, height) in sizes {
+            let build = catalog.heroes[0].clone()
+            let key_item = build.core[0].clone()
+            build.core = []
+            for index in 0..count {
+                let item = key_item.clone()
+                item.item_id += index * 1000
+                build.core.push(move item)
+            }
+            let presentation = build_hero_presentation(build, catalog, deadlock.data.sha256("layout fixture"), "Reference")?
+            let core = presentation.content().categories[0].clone()
+            assert core.width == width && core.height == height
+        }
+    }
+}

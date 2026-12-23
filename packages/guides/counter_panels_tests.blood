@@ -1,0 +1,93 @@
+namespace deadlock.guides
+
+/// Gives each item purchase counts. A current catalog requires them.
+priv fn set_reference_statistics(mut build: HeroBuild) {
+    build.for_each_item_mut { mut item =>
+        item.statistics = .Some(ItemStatistics { hero_matches: 100, buyer_matches: 40, buyer_wins: 21 })
+    }
+}
+
+/// Buys the CORE items in the order of their median net worth.
+priv fn set_reference_targets(mut build: HeroBuild) {
+    build.core.sort_by { first, second => first.median_net_worth.cmp(second.median_net_worth) }
+    for item in mut build.core { item.target_net_worth = .Some(item.median_net_worth) }
+    let spike: u64 = 0
+    if build.key_item() is .Some(item) { spike = item.target_net_worth ?? 0 }
+    build.power_spike_net_worth = spike
+}
+
+/// The fixture as a catalog of the current schema.
+priv fn current_catalog() -> HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = read_fixture("imbue-catalog.json")?
+    catalog.schema_version = HERO_BUILD_SCHEMA_VERSION
+    catalog.cohort.player_matches = 1200
+    catalog.method = HERO_BUILD_METHOD
+    catalog.rules = .Some(BuildRules {})
+    set_reference_statistics(mut catalog.heroes[0])
+    catalog
+}
+
+priv fn counter_catalog() -> HeroBuildCatalog needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let catalog = current_catalog()?
+    set_reference_targets(mut catalog.heroes[0])
+    // Each panel has its own item, so a swap of the panels changes the presentation.
+    let weapon = catalog.heroes[0].situational[0].clone()
+    let anti_heal = weapon.clone()
+    anti_heal.item_id = 18
+    anti_heal.name = "Reference anti-heal"
+    catalog.heroes[0].counters = [
+        CounterPanel { target: .Weapon, items: [move weapon] }, CounterPanel { target: .Sustain, items: [move anti_heal] },
+    ]
+    catalog.counter_evidence = [
+        CounterEvidence { target: .Weapon, phases: [
+            CounterPhase { phase_s: 1200, coefficient: 0.036, standard_error: 0.008, observations: 1000 },
+            CounterPhase { phase_s: 1800, coefficient: 0.052, standard_error: 0.009, observations: 800 },
+        ] },
+        CounterEvidence { target: .Sustain, phases: [
+            CounterPhase { phase_s: 1800, coefficient: 0.041, standard_error: 0.012, observations: 800 },
+        ] },
+    ]
+    catalog.validate()?
+    catalog
+}
+
+test "counter panels follow MAIN CORE in their order" {
+    provide { std.sys.Host } {
+        let catalog = counter_catalog()?
+        let presentation = build_hero_presentation(catalog.heroes[0], catalog, "snapshot", "Reference")?
+        let content = presentation.content().to_owned()
+        assert [category.name.clone() for category in content.categories]
+            == ["MAIN CORE", "VS WEAPON", "VS SUSTAIN", "TIER 1", "TIER 2", "TIER 3", "TIER 4"]
+        assert content.categories[1].description == "From midgame" && content.categories[2].description == "From midgame"
+        let spirit = content.categories[1].clone()
+        spirit.name = "VS SPIRIT"
+        content.categories.insert(1, move spirit)?
+        assert (try BuildPresentation.new(move content)).is_err()
+    }
+}
+
+test "a catalog refuses counter panels without valid evidence or items" {
+    provide { std.sys.Host } {
+        let catalog = counter_catalog()?
+        let no_evidence = catalog.clone()
+        no_evidence.counter_evidence = []
+        assert (try no_evidence.validate()).is_err()
+        // The limit is z = -2. A phase at z = -1.875 keeps the panel. A phase at z = -2.125 removes it.
+        let evidence = catalog.clone()
+        evidence.counter_evidence[0].phases[0].coefficient = -0.015
+        evidence.validate()?
+        evidence.counter_evidence[0].phases[0].coefficient = -0.017
+        assert (try evidence.validate()).is_err()
+        let core_item = catalog.clone()
+        core_item.heroes[0].counters[0].items[0] = catalog.heroes[0].core[0].clone()
+        assert (try core_item.validate()).is_err()
+        let too_many = catalog.clone()
+        too_many.heroes[0].counters[0].items = []
+        for index in 0..MAXIMUM_COUNTER_ITEMS + 1 {
+            let copy = catalog.heroes[0].counters[0].items[0].clone()
+            copy.item_id = 1000 + index
+            too_many.heroes[0].counters[0].items.push(move copy)
+        }
+        assert (try too_many.validate()).is_err()
+    }
+}

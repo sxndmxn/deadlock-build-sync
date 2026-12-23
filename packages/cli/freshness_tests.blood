@@ -1,0 +1,126 @@
+namespace deadlock.cli
+
+priv fn reference_location(root: str) -> deadlock.steam.CacheLocation {
+    deadlock.steam.CacheLocation { account_id: 7, cache_path: std.path.join(root, "cached_hero_builds.kv3"), app_directory: root.clone() }
+}
+
+/// Installs the catalog from a new artifact directory below the root and returns the refusal text.
+/// The home and state directories are also below the root.
+priv fn installation_refusal(root: str, location: deadlock.steam.CacheLocation, catalog: deadlock.guides.HeroBuildCatalog, replies: Vec<ReferenceReply>, url: str) -> str
+    needs { std.sys.Host, std.os.Libc } fails { deadlock.data.Error, std.sys.IoError, std.Malformed } {
+    let directory = std.path.join(root, "artifacts")
+    std.sys.Fs.remove_tree(directory)?
+    std.sys.Fs.create_dir(directory)?
+    if catalog.schema_version != 0 { catalog.write(std.path.join(directory, CATALOG_FILE))? }
+    provide { deadlock.data.Trace.Off, deadlock.steam.SystemFileMetadata, StoppedProcesses, ReferenceApi(replies.clone()), std.sys.Env.Fixed(reference_environment(root)?) } {
+        let text = error_text(try install_catalog(directory, location, catalog, "Reference player", url))
+        describe_differences(text)
+    }
+}
+
+test "a stale catalog or a malformed cache stops the installation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.test.TempDir.with_prefix("freshness")?
+        defer root.close_quiet()
+        let published = std.test.TempDir.with_prefix("published")?
+        defer published.close_quiet()
+        let location = reference_location(root.path())
+        std.sys.write_text(location.cache_path, "invalid reference cache")?
+        let cache_error = error_text(try deadlock.steam.read_cache(location.cache_path))
+        assert cache_error != ""
+        let catalog = installable_catalog(REFERENCE_PATCHES)?
+        assert installation_refusal(published.path(), location, catalog, catalog_replies(), REFERENCE_URL)?.contains(cache_error)
+
+        // A catalog of another client or patch needs no asset request.
+        let short = catalog_replies()
+        short.truncate(2)
+        let client = catalog.clone()
+        client.client_version += 1
+        assert installation_refusal(published.path(), location, client, short, REFERENCE_URL)?.contains("Hero builds use another client version")
+        let obsolete = REFERENCE_PATCHES.replace("2026-10-10", "2026-10-09").replace("reference-patch", "obsolete-patch")
+            .replace("Reference changes", "Older changes")
+        assert installation_refusal(published.path(), location, installable_catalog(obsolete)?, short, REFERENCE_URL)?.contains("Hero builds use another patch")
+        let refused: Vec<ReferenceReply> = [ReferenceReply { path: "/v1/assets/client-versions", status: 403, body: "null" }]
+        assert installation_refusal(published.path(), location, catalog, refused, REFERENCE_URL)?.contains("HTTP status 403")
+
+        let foreign = catalog.clone()
+        for id in mut foreign.heroes[0].ability_ids { if id == 104 { id = 105 } }
+        assert installation_refusal(published.path(), location, foreign, catalog_replies(), REFERENCE_URL)?.contains("Invalid ability order")
+        let old = catalog.clone()
+        old.schema_version = 0
+        assert installation_refusal(published.path(), location, old, [], "invalid URL")?.contains("another schema or method")
+
+        assert std.sys.Fs.read_text(location.cache_path)? == "invalid reference cache"
+        assert list_names(root.path())?.len() == 1
+        assert !path_exists(std.path.join(published.path(), "state"))?
+    }
+}
+
+test "source capture keeps the API responses" {
+    let bodies = ["[7,4,\"9\"]", "[{\"id\":1}]", "[{\"id\":2}]", "[{\"title\":\"Reference\"}]"]
+    let replies: Vec<ReferenceReply> = [
+        ReferenceReply { path: "/v1/assets/client-versions", body: bodies[0].clone() },
+        ReferenceReply { path: "/v1/assets/heroes?client_version=7&only_active=true", body: bodies[1].clone() },
+        ReferenceReply { path: "/v1/assets/items?client_version=7", body: bodies[2].clone() },
+        ReferenceReply { path: "/v2/patches", body: bodies[3].clone() },
+    ]
+    provide { std.sys.Clock.Test, deadlock.data.Trace.Off, ReferenceApi(replies) } {
+        let sources = deadlock.input.request_source_responses(REFERENCE_URL)?
+        assert sources.client_version == 7
+        assert sources.client_versions == deadlock.data.parse_json(bodies[0])?
+        assert sources.heroes == deadlock.data.parse_json(bodies[1])?
+        assert sources.items == deadlock.data.parse_json(bodies[2])?
+        assert sources.patches == deadlock.data.parse_json(bodies[3])?
+        assert ReferenceLog.differences() == []
+    }
+}
+
+priv fn stage_names(report: FreshnessReport) -> Vec<str> { [stage.state.name() for stage in report.stages] }
+
+/// Exit code 1 means that a stage is malformed or unavailable. Exit code 2 means that a sync
+/// is necessary. A missing catalog needs no API request.
+test "the exit code shows the state of the stages" {
+    provide { std.sys.Host, deadlock.data.Trace.Off, ReferenceApi([]) } {
+        let root = std.test.TempDir.with_prefix("freshness")?
+        defer root.close_quiet()
+        let artifacts = std.path.join(root.path(), "artifacts")
+        let no_cache = deadlock.data.Error.new("No Steam cache")
+        let unavailable = build_freshness_report(artifacts, REFERENCE_URL, .Err(no_cache.clone()))
+        assert unavailable.exit_code == 1 && stage_names(unavailable) == ["missing", "unavailable"]
+        let missing = build_freshness_report(artifacts, REFERENCE_URL, .Ok(reference_location(root.path())))
+        assert missing.exit_code == 2 && stage_names(missing) == ["missing", "missing"]
+        std.sys.Fs.create_dir(artifacts)?
+        let path = std.path.join(artifacts, CATALOG_FILE)
+        std.sys.Fs.create_dir(path)?
+        let directory = build_freshness_report(artifacts, REFERENCE_URL, .Ok(reference_location(root.path())))
+        assert directory.exit_code == 1 && stage_names(directory)[0] == "malformed"
+        std.sys.Fs.remove_tree(path)?
+        std.sys.write_text(path, "not a catalog")?
+        let malformed = build_freshness_report(artifacts, REFERENCE_URL, .Err(no_cache.clone()))
+        assert malformed.exit_code == 1 && stage_names(malformed)[0] == "malformed"
+        assert ReferenceLog.differences() == []
+    }
+}
+
+test "a superseded or edited catalog is refused before Steam is read" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = std.test.TempDir.with_prefix("freshness")?
+        defer root.close_quiet()
+        let artifacts = std.path.join(root.path(), "artifacts")
+        let location = reference_location(root.path())
+        let selected = installable_catalog(REFERENCE_PATCHES)?
+        let published = selected.clone()
+        published.heroes[0].title = "New publication"
+        write_build_artifacts(artifacts, published)?
+        for expected in ["catalog changed", "catalog differs"] {
+            provide { deadlock.data.Trace.Off, deadlock.steam.SystemFileMetadata, StoppedProcesses, ReferenceApi(catalog_replies()), std.sys.Env.Fixed(reference_environment(root.path())?) } {
+                assert deadlock.data.state_directory()? == std.path.join(root.path(), "state/deadlock-build-sync")
+                let refusal = error_text(try install_catalog(artifacts, location, selected, "Reference player", REFERENCE_URL))
+                assert refusal.contains(expected)
+                assert ReferenceLog.differences() == []
+            }
+            assert !path_exists(location.cache_path)?
+            selected.write(std.path.join(artifacts, CATALOG_FILE))?
+        }
+    }
+}
