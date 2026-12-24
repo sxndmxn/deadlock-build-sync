@@ -81,6 +81,10 @@ The manifest records its location in `displaced_path`. The usual name is `displa
 If a hard link is unavailable, keep the exchange file at the reported path.
 Restore always uses the verified copy of `cached_hero_builds.kv3`.
 If another writer changed the cache, the CLI keeps the displaced data and reports the affected paths.
+If an installation fails after the exchange, the CLI puts the original cache back.
+It first makes a backup of the replaced cache with the operation `automatic_recovery`.
+If this recovery also fails, the CLI keeps the backups and names the files to check.
+The recovery does not change a cache that another program wrote, and it does not write while Deadlock runs.
 A cancellation before exchange leaves an aborted backup. The CLI never overwrites an existing file when restoring a missing cache.
 New backup directories use mode `0700`. New backup files use mode `0600`.
 

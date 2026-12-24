@@ -6,6 +6,10 @@ The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+Put the original Steam cache back after a failed installation. If the recovery also fails, the error names the cache and the backup to check.
+
 ### Changed
 
 Read the match data from the Vortex files that `v2/manifest.json` lists. The data provider removed the DuckLake catalog on 2026-12-20.

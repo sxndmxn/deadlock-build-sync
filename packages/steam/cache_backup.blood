@@ -201,6 +201,13 @@ pub fn record_outcome(directory: str, outcome: str) needs { std.sys.Fs, std.sys.
     save_outcome(directory, outcome, .None)?
 }
 
+/// Marks a committed installation as aborted. The path of the displaced file stays in the record.
+pub fn record_reversal(directory: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    let record = deadlock.data.read_json(std.path.join(directory, MANIFEST_FILENAME))?
+    record.set("state", .Text("aborted"))
+    write_manifest(directory, record)?
+}
+
 priv fn save_outcome(directory: str, outcome: str, displaced: Option<str>) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
     let record = deadlock.data.read_json(std.path.join(directory, MANIFEST_FILENAME))?
     record.set("state", .Text(outcome.clone()))
