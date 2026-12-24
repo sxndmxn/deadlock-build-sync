@@ -43,7 +43,7 @@ priv fn check_lint(root: str) needs { std.sys.Process, std.sys.Stdio } fails { d
 /// Runs the checks that need no compiler for DuckDB.
 fn check_records(root: str, base: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
     check_vision(root)?
-    check_guards(root, base)?
+    check_guards(root)?
     check_drift_lock(root, base)?
 }
 

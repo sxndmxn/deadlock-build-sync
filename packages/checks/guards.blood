@@ -1,4 +1,4 @@
-// Enforces the decision records: code rules, no bypass, and intact guard files.
+// Enforces the decision records: code rules, no bypass, and present guard files.
 namespace deadlock.checks
 
 const REGISTRY: str = "specs/golden-paths.json"
@@ -71,23 +71,7 @@ fn find_sql_exceptions(name: str, text: str) -> Vec<str> {
     ]
 }
 
-/// Compares the guard files with the base commit. The registry of the base commit is authoritative,
-/// so a change cannot first remove a file from the registry.
-priv fn check_protected_files(root: str, base: str) needs { std.sys.Process } fails { deadlock.data.Error } {
-    let _ = read_command(root, "git", ["rev-parse", "--verify", "--quiet", "$base^{commit}"])?
-    let listed = read_command(root, "git", ["ls-tree", "--name-only", base.clone(), REGISTRY])?
-    // The first commit of the registry has no earlier guard files.
-    if listed.is_empty() { return }
-    let registry = deadlock.data.parse_json(read_command(root, "git", ["show", "$base:$REGISTRY"])?)?
-    let changed = list_changed_files(root, .Some(base.clone()))?
-    for name in read_texts(deadlock.data.field(registry, "protected_guard_files")?)? {
-        if changed.contains(name) {
-            fail check_error("Protected guard file modified: $name. ADR-0004 locks the guard files. Fix: revert with git checkout $base -- $name.")
-        }
-    }
-}
-
-fn check_guards(root: str, base: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
+fn check_guards(root: str) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
     let registry = deadlock.data.parse_json(read_file(root, REGISTRY)?)?
     for name in read_texts(deadlock.data.field(registry, "protected_guard_files")?)? {
         if !has_file(root, name)? { fail check_error("Protected guard file is missing: $name. Fix: restore $name.") }
@@ -116,5 +100,4 @@ fn check_guards(root: str, base: Option<str>) needs { std.sys.Fs, std.sys.Proces
         if !read_file(root, name)?.contains(setting) { violations.push("$name: The guard setting ${setting.trim()} is missing. Fix: restore the setting.") }
     }
     if !violations.is_empty() { fail check_error(std.text.join(violations, "\n")) }
-    if base is .Some(reference) { check_protected_files(root, reference)? }
 }

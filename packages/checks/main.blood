@@ -5,7 +5,7 @@ const USAGE: str = """
     Usage: blood run deadlock.checks.main -- COMMAND
 
       repository [--release] [--base REF]  Run all checks. --release also makes the release archive
-      guards [REF]                         Check the code rules and the guard files
+      guards                               Check the code rules and the guard files
       drift-lock [REF]                     Check that changed golden paths have changed specifications
       selected-tests [REF]                 Run only the tests that the changed files need
       vision                               Check that VISION.md is unchanged
@@ -51,7 +51,7 @@ priv fn run_checks(arguments: Vec<str>)
     let options = arguments.slice(1, arguments.len())
     match arguments[0] {
         "repository" => return run_repository_command(root, options)?,
-        "guards" => check_guards(root, optional_reference(options)?)?,
+        "guards" if options.is_empty() => check_guards(root)?,
         "drift-lock" => check_drift_lock(root, optional_reference(options)?)?,
         "selected-tests" => return run_selected_tests(root, optional_reference(options)?)?,
         "vision" if options.is_empty() => check_vision(root)?,

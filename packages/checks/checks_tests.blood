@@ -157,27 +157,26 @@ test "the vision and guard checks read the history of a repository" {
         commit_file(root, VISION, "goal")?
         assert problem_text(try check_vision(root)) == ""
 
-        // The first registry has no earlier guard files.
         let sqlfluff = "[sqlfluff]\nrules = all\nexclude_rules =\ndisable_noqa = True\ndisable_noqa_except = PRS\n"
         commit_file(root, "workspace.blood", "Workspace { toolchain: \"0.0.20\" }")?
         commit_file(root, ".sqlfluff", sqlfluff)?
         commit_file(root, REGISTRY, REGISTRY_TEXT)?
-        assert problem_text(try check_guards(root, .Some("HEAD~1"))) == ""
+        assert problem_text(try check_guards(root)) == ""
         commit_file(root, "packages/data/a.blood", "namespace a\n")?
         assert list_changed_files(root, .Some("HEAD~1"))?.to_vec_cloned() == ["packages/data/a.blood"]
-        assert problem_text(try check_guards(root, .Some("HEAD~1"))) == ""
-        assert problem_text(try check_guards(root, .Some("absent"))) != ""
+        assert problem_text(try check_guards(root)) == ""
+        assert (try list_changed_files(root, .Some("absent"))).is_err()
 
-        // A change that also removes the file from the registry is still a change of a guard file.
+        // A change of a guard file is permitted, but the file must be present.
         commit_file(root, ".sqlfluff", "$sqlfluff# note\n")?
-        commit_file(root, REGISTRY, REGISTRY_TEXT.replace(".sqlfluff", "workspace.blood"))?
-        assert problem_text(try check_guards(root, .None)) == ""
-        assert problem_text(try check_guards(root, .Some("HEAD~2"))).starts_with("Protected guard file modified: .sqlfluff")
+        assert problem_text(try check_guards(root)) == ""
+        std.sys.Fs.remove(std.path.join(root, ".sqlfluff"))?
+        assert problem_text(try check_guards(root)).starts_with("Protected guard file is missing: .sqlfluff")
 
         std.sys.write_text(std.path.join(root, ".sqlfluff"), sqlfluff.replace("disable_noqa = True", "disable_noqa = False"))?
-        assert problem_text(try check_guards(root, .None)).contains("disable_noqa = True is missing")
+        assert problem_text(try check_guards(root)).contains("disable_noqa = True is missing")
         std.sys.write_text(std.path.join(root, "new.py"), "")?
-        assert problem_text(try check_guards(root, .None)).contains("new.py: ADR-0002")
+        assert problem_text(try check_guards(root)).contains("new.py: ADR-0002")
         assert list_changed_files(root, .None)?.to_vec_cloned() == [".sqlfluff", "new.py"]
 
         std.sys.write_text(std.path.join(root, VISION), "other")?

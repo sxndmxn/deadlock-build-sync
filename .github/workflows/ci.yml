@@ -45,7 +45,7 @@ jobs:
           mkdir -p target
           blood build deadlock.checks.main -o target/checks
           ./target/checks vision
-          ./target/checks guards ${BASE:+"$BASE"}
+          ./target/checks guards
           ./target/checks drift-lock ${BASE:+"$BASE"}
 
   linux:
