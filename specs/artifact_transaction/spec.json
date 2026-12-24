@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "path": "artifact_transaction",
+  "description": "Formal crash-recovery state machine for atomic artifact directory replacement.",
+  "variables": {
+    "phase": ["idle", "staging", "journaled", "swapping", "installed", "retained_removed", "crashed"],
+    "had_previous": ["no", "yes"],
+    "destination": ["absent", "previous", "new", "foreign"],
+    "previous_backup": ["absent", "present"],
+    "retained": ["absent", "present"],
+    "journal": ["absent", "present"],
+    "lock": ["free", "held"],
+    "user_data": ["safe", "destroyed"]
+  },
+  "initial_states": [
+    {
+      "phase": "idle",
+      "had_previous": "no",
+      "destination": "absent",
+      "previous_backup": "absent",
+      "retained": "absent",
+      "journal": "absent",
+      "lock": "free",
+      "user_data": "safe"
+    },
+    {
+      "phase": "idle",
+      "had_previous": "yes",
+      "destination": "previous",
+      "previous_backup": "absent",
+      "retained": "absent",
+      "journal": "absent",
+      "lock": "free",
+      "user_data": "safe"
+    },
+    {
+      "phase": "idle",
+      "had_previous": "yes",
+      "destination": "foreign",
+      "previous_backup": "absent",
+      "retained": "absent",
+      "journal": "absent",
+      "lock": "free",
+      "user_data": "safe"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "begin_staging",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "idle"] },
+          { "eq": ["lock", "free"] },
+          { "eq": ["journal", "absent"] },
+          { "in": ["destination", ["absent", "previous"]] }
+        ]
+      },
+      "updates": { "phase": "staging", "lock": "held", "retained": "present" }
+    },
+    {
+      "name": "abort_staging",
+      "guard": { "eq": ["phase", "staging"] },
+      "updates": { "phase": "idle", "lock": "free", "retained": "absent" }
+    },
+    {
+      "name": "write_journal",
+      "guard": { "and": [{ "eq": ["phase", "staging"] }, { "eq": ["lock", "held"] }] },
+      "updates": { "phase": "journaled", "journal": "present" }
+    },
+    {
+      "name": "move_previous",
+      "guard": { "and": [{ "eq": ["phase", "journaled"] }, { "eq": ["had_previous", "yes"] }] },
+      "updates": { "phase": "swapping", "destination": "absent", "previous_backup": "present" }
+    },
+    {
+      "name": "install_from_journaled",
+      "guard": { "and": [{ "eq": ["phase", "journaled"] }, { "eq": ["had_previous", "no"] }] },
+      "updates": { "phase": "installed", "destination": "new" }
+    },
+    {
+      "name": "install_from_swapping",
+      "guard": { "eq": ["phase", "swapping"] },
+      "updates": { "phase": "installed", "destination": "new" }
+    },
+    {
+      "name": "remove_retained",
+      "guard": { "and": [{ "eq": ["phase", "installed"] }, { "eq": ["journal", "present"] }] },
+      "updates": { "phase": "retained_removed", "retained": "absent", "previous_backup": "absent" }
+    },
+    {
+      "name": "remove_journal",
+      "guard": { "and": [{ "eq": ["phase", "retained_removed"] }, { "eq": ["retained", "absent"] }] },
+      "updates": { "phase": "idle", "journal": "absent", "lock": "free" }
+    },
+    {
+      "name": "crash_after_journal",
+      "guard": { "in": ["phase", ["journaled", "swapping", "installed", "retained_removed"]] },
+      "updates": { "phase": "crashed", "lock": "free" }
+    },
+    {
+      "name": "recover_restore_previous",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "crashed"] },
+          { "eq": ["journal", "present"] },
+          { "eq": ["had_previous", "yes"] },
+          { "eq": ["destination", "absent"] },
+          { "eq": ["previous_backup", "present"] }
+        ]
+      },
+      "updates": {
+        "phase": "idle",
+        "destination": "previous",
+        "previous_backup": "absent",
+        "retained": "absent",
+        "journal": "absent",
+        "lock": "free"
+      }
+    },
+    {
+      "name": "recover_clean_committed_or_unmoved",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "crashed"] },
+          { "eq": ["journal", "present"] },
+          { "or": [{ "ne": ["destination", "absent"] }, { "eq": ["had_previous", "no"] }] }
+        ]
+      },
+      "updates": {
+        "phase": "idle",
+        "previous_backup": "absent",
+        "retained": "absent",
+        "journal": "absent",
+        "lock": "free"
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "user_data_never_destroyed",
+      "expr": { "eq": ["user_data", "safe"] }
+    },
+    {
+      "name": "foreign_directory_never_touched",
+      "expr": { "implies": [{ "eq": ["destination", "foreign"] }, { "eq": ["phase", "idle"] }] }
+    },
+    {
+      "name": "no_orphan_after_journal_removed",
+      "expr": {
+        "implies": [
+          { "and": [{ "eq": ["journal", "absent"] }, { "in": ["phase", ["idle", "crashed"]] }] },
+          { "eq": ["retained", "absent"] }
+        ]
+      }
+    },
+    {
+      "name": "previous_data_always_recoverable",
+      "expr": {
+        "implies": [
+          { "eq": ["had_previous", "yes"] },
+          { "or": [{ "ne": ["destination", "absent"] }, { "eq": ["previous_backup", "present"] }] }
+        ]
+      }
+    }
+  ],
+  "transition_invariants": [],
+  "required_reachable": [
+    {
+      "name": "initial_install_complete",
+      "expr": { "and": [{ "eq": ["phase", "idle"] }, { "eq": ["had_previous", "no"] }, { "eq": ["destination", "new"] }] }
+    },
+    {
+      "name": "replacement_install_complete",
+      "expr": { "and": [{ "eq": ["phase", "idle"] }, { "eq": ["had_previous", "yes"] }, { "eq": ["destination", "new"] }] }
+    },
+    {
+      "name": "swapping_crash_recovered",
+      "expr": { "and": [{ "eq": ["phase", "crashed"] }, { "eq": ["destination", "absent"] }, { "eq": ["previous_backup", "present"] }] }
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "path": "build_generation",
+  "description": "Broken mutation that prunes worse variants before empirical-Bayes shrinkage pooling.",
+  "mutation": {
+    "kind": "add_transition",
+    "transition": {
+      "name": "prune_worse_variants",
+      "guard": { "eq": ["phase", "evaluated"] },
+      "updates": { "phase": "pruned", "pruned_done": "yes", "worse_variant_present": "no" }
+    }
+  },
+  "expected_violated_invariant": "prune_only_after_shrinkage"
+}

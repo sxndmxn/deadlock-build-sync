@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "path": "steam_install",
+  "description": "Broken mutation that removes the Deadlock process-stopped guard immediately before atomic cache replacement.",
+  "mutation": {
+    "kind": "replace_transition",
+    "transition": {
+      "name": "commit_replace",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "temp_verified"] },
+          { "eq": ["lock", "held"] },
+          { "eq": ["backup", "complete"] },
+          { "eq": ["temp_valid", "yes"] }
+        ]
+      },
+      "updates": { "phase": "replaced", "cache": "replaced", "lock": "free" }
+    }
+  },
+  "expected_violated_invariant": "commit_replace_requires_stopped_and_verified"
+}

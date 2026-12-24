@@ -1,0 +1,93 @@
+namespace deadlock.cli
+
+/// The golden paths in `specs/golden-paths.json`.
+priv const GOLDEN_PATH_COUNT: u64 = 7
+
+test "spec_match_extraction" { provide { std.sys.Host } { assert error_text(try verify_spec_and_broken_config("match_extraction")) == "" } }
+test "spec_build_generation" { provide { std.sys.Host } { assert error_text(try verify_spec_and_broken_config("build_generation")) == "" } }
+test "spec_artifact_transaction" { provide { std.sys.Host } { assert error_text(try verify_spec_and_broken_config("artifact_transaction")) == "" } }
+test "spec_steam_install" { provide { std.sys.Host } { assert error_text(try verify_spec_and_broken_config("steam_install")) == "" } }
+test "spec_steam_restore" { provide { std.sys.Host } { assert error_text(try verify_spec_and_broken_config("steam_restore")) == "" } }
+test "spec_freshness_status" { provide { std.sys.Host } { assert error_text(try verify_spec_and_broken_config("freshness_status")) == "" } }
+test "spec_cli_sync_and_trace" { provide { std.sys.Host } { assert error_text(try verify_spec_and_broken_config("cli_sync_and_trace")) == "" } }
+
+/// Returns the refusal of a changed specification, or an empty text when the reader accepts it.
+priv fn changed_spec_refusal(text: str, old: str, new: str) -> str fails { deadlock.data.Error } {
+    if !text.contains(old) { fail model_error("The specification does not contain $old") }
+    let document = deadlock.data.parse_json(text.replace(old, new))?
+    try {
+        let _ = ModelSpec.read(document)?
+        ""
+    } catch { problem => problem.message }
+}
+
+test "the reader refuses unknown fields, variables, values, and operators" {
+    provide { std.sys.Host } {
+        let text = deadlock.data.compact_json(deadlock.data.read_json("specs/freshness_status/spec.json")?).to_str()?
+        assert changed_spec_refusal(text, "\"invariants\"", "\"invariants\"")? == ""
+        assert changed_spec_refusal(text, "\"variables\":", "\"variable\":[],\"variables\":")?.contains("unknown field `variable`")
+        assert changed_spec_refusal(text, "\"guard\":", "\"when\":1,\"guard\":")?.contains("unknown field `when`")
+        assert changed_spec_refusal(text, "{\"eq\":[\"steam_mutated\",\"no\"]}", "{\"equals\":[\"steam_mutated\",\"no\"]}")? == "Unknown operator: equals"
+        assert changed_spec_refusal(text, "{\"eq\":[\"steam_mutated\",\"no\"]}", "{\"eq\":[\"steam\",\"no\"]}")?.contains("Unknown variable steam")
+        assert changed_spec_refusal(text, "{\"eq\":[\"steam_mutated\",\"no\"]}", "{\"eq\":[\"steam_mutated\",\"maybe\"]}")?.contains("outside the domain")
+        assert changed_spec_refusal(text, "{\"eq\":[\"steam_mutated\",\"no\"]}", "{\"next_eq\":[\"steam_mutated\",\"no\"]}")?.contains("requires a transition invariant")
+    }
+}
+
+priv fn require_files(names: [str], label: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if names.is_empty() { fail model_error("$label has no files") }
+    for name in names {
+        if !is_file(name)? { fail model_error("Registered file for $label does not exist: $name") }
+    }
+}
+
+priv fn check_registry_entry(entry: deadlock.data.Json, lock: deadlock.data.Json) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    deadlock.data.reject_unknown_fields(entry, [
+        "id", "summary", "entry_points", "state_changes", "owner_files", "spec_file", "broken_config", "spec_test", "e2e_test", "fuzz_test",
+    ])?
+    deadlock.data.reject_unknown_fields(lock, ["path", "spec_file", "broken_config", "modeled_files"])?
+    let id = deadlock.data.text(entry, "id")?
+    for name in ["id", "summary", "spec_test", "e2e_test", "fuzz_test"] {
+        if deadlock.data.text(entry, name)?.trim().is_empty() { fail model_error("Registry entry $id has no $name") }
+    }
+    for name in ["entry_points", "state_changes"] {
+        if read_texts(deadlock.data.field(entry, name)?)?.is_empty() { fail model_error("Registry entry $id has no $name") }
+    }
+    let owner_files = read_texts(deadlock.data.field(entry, "owner_files")?)?
+    require_files(owner_files, id)?
+    for name in ["spec_file", "broken_config"] {
+        let file = deadlock.data.text(entry, name)?
+        require_files([file.to_owned()], id)?
+        if deadlock.data.text(lock, name)? != file { fail model_error("The drift lock for $id has another $name") }
+    }
+    if read_texts(deadlock.data.field(lock, "modeled_files")?)? != owner_files {
+        fail model_error("The drift lock for $id has other modeled files than specs/golden-paths.json")
+    }
+}
+
+test "check_golden_path_registry_and_drift_lock" {
+    provide { std.sys.Host } {
+        let registry = deadlock.data.read_json("specs/golden-paths.json")?
+        let drift_lock = deadlock.data.read_json("specs/drift-lock.json")?
+        deadlock.data.reject_unknown_fields(registry, ["schema_version", "core_shared_files", "protected_guard_files", "paths"])?
+        deadlock.data.reject_unknown_fields(drift_lock, ["schema_version", "description", "locks"])?
+        assert deadlock.data.integer(registry, "schema_version")? == 1
+        assert deadlock.data.integer(drift_lock, "schema_version")? == 1
+        assert !deadlock.data.text(drift_lock, "description")?.trim().is_empty()
+        require_files(read_texts(deadlock.data.field(registry, "core_shared_files")?)?, "core_shared_files")?
+        assert !read_texts(deadlock.data.field(registry, "protected_guard_files")?)?.is_empty()
+        let locks: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
+        for lock in deadlock.data.array(deadlock.data.field(drift_lock, "locks")?)? {
+            assert locks.replace(deadlock.data.text(lock, "path")?.to_owned(), lock.clone()).is_none()
+        }
+        let entries = deadlock.data.array(deadlock.data.field(registry, "paths")?)?
+        assert entries.len() == GOLDEN_PATH_COUNT
+        for entry in entries {
+            let id = deadlock.data.text(entry, "id")?
+            // A repeated identifier finds no lock, because the first entry removed it.
+            let .Some(lock) = locks.remove(id) else { fail model_error("The drift lock has no entry for $id") }
+            check_registry_entry(entry, lock)?
+        }
+        assert locks.is_empty()
+    }
+}

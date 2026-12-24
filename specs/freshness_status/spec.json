@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "path": "freshness_status",
+  "description": "Formal state machine for freshness status stage classification and exit code mapping without Steam cache mutation.",
+  "variables": {
+    "phase": ["init", "builds_checked", "cache_checked", "reported"],
+    "hero_builds": ["unset", "current", "stale", "missing", "malformed", "unavailable"],
+    "installed_cache": ["unset", "current", "stale", "missing", "malformed", "unavailable"],
+    "exit_code": ["unset", "0", "1", "2"],
+    "steam_mutated": ["no", "yes"]
+  },
+  "initial_states": [
+    {
+      "phase": "init",
+      "hero_builds": "unset",
+      "installed_cache": "unset",
+      "exit_code": "unset",
+      "steam_mutated": "no"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "builds_current",
+      "guard": { "eq": ["phase", "init"] },
+      "updates": { "phase": "builds_checked", "hero_builds": "current" }
+    },
+    {
+      "name": "builds_stale",
+      "guard": { "eq": ["phase", "init"] },
+      "updates": { "phase": "builds_checked", "hero_builds": "stale" }
+    },
+    {
+      "name": "builds_missing",
+      "guard": { "eq": ["phase", "init"] },
+      "updates": { "phase": "builds_checked", "hero_builds": "missing" }
+    },
+    {
+      "name": "builds_malformed",
+      "guard": { "eq": ["phase", "init"] },
+      "updates": { "phase": "builds_checked", "hero_builds": "malformed" }
+    },
+    {
+      "name": "builds_unavailable",
+      "guard": { "eq": ["phase", "init"] },
+      "updates": { "phase": "builds_checked", "hero_builds": "unavailable" }
+    },
+    {
+      "name": "cache_unavailable",
+      "guard": { "eq": ["phase", "builds_checked"] },
+      "updates": { "phase": "cache_checked", "installed_cache": "unavailable" }
+    },
+    {
+      "name": "cache_missing_without_catalog",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "builds_checked"] },
+          { "in": ["hero_builds", ["missing", "malformed", "unavailable"]] }
+        ]
+      },
+      "updates": { "phase": "cache_checked", "installed_cache": "missing" }
+    },
+    {
+      "name": "cache_current",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "builds_checked"] },
+          { "in": ["hero_builds", ["current", "stale", "unavailable"]] }
+        ]
+      },
+      "updates": { "phase": "cache_checked", "installed_cache": "current" }
+    },
+    {
+      "name": "cache_stale",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "builds_checked"] },
+          { "in": ["hero_builds", ["current", "stale", "unavailable"]] }
+        ]
+      },
+      "updates": { "phase": "cache_checked", "installed_cache": "stale" }
+    },
+    {
+      "name": "cache_malformed",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "builds_checked"] },
+          { "in": ["hero_builds", ["current", "stale", "unavailable"]] }
+        ]
+      },
+      "updates": { "phase": "cache_checked", "installed_cache": "malformed" }
+    },
+    {
+      "name": "report_current",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "cache_checked"] },
+          { "eq": ["hero_builds", "current"] },
+          { "eq": ["installed_cache", "current"] }
+        ]
+      },
+      "updates": { "phase": "reported", "exit_code": "0" }
+    },
+    {
+      "name": "report_error",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "cache_checked"] },
+          {
+            "or": [
+              { "in": ["hero_builds", ["malformed", "unavailable"]] },
+              { "in": ["installed_cache", ["malformed", "unavailable"]] }
+            ]
+          }
+        ]
+      },
+      "updates": { "phase": "reported", "exit_code": "1" }
+    },
+    {
+      "name": "report_sync_needed",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "cache_checked"] },
+          { "not": { "in": ["hero_builds", ["malformed", "unavailable"]] } },
+          { "not": { "in": ["installed_cache", ["malformed", "unavailable"]] } },
+          { "or": [{ "ne": ["hero_builds", "current"] }, { "ne": ["installed_cache", "current"] }] }
+        ]
+      },
+      "updates": { "phase": "reported", "exit_code": "2" }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "steam_never_mutated",
+      "expr": { "eq": ["steam_mutated", "no"] }
+    },
+    {
+      "name": "exit_0_requires_both_current",
+      "expr": {
+        "implies": [
+          { "eq": ["exit_code", "0"] },
+          { "and": [{ "eq": ["hero_builds", "current"] }, { "eq": ["installed_cache", "current"] }] }
+        ]
+      }
+    },
+    {
+      "name": "error_beats_stale",
+      "expr": {
+        "implies": [
+          {
+            "and": [
+              { "eq": ["phase", "reported"] },
+              {
+                "or": [
+                  { "in": ["hero_builds", ["malformed", "unavailable"]] },
+                  { "in": ["installed_cache", ["malformed", "unavailable"]] }
+                ]
+              }
+            ]
+          },
+          { "eq": ["exit_code", "1"] }
+        ]
+      }
+    },
+    {
+      "name": "stale_or_missing_exits_2",
+      "expr": {
+        "implies": [
+          {
+            "and": [
+              { "eq": ["phase", "reported"] },
+              { "not": { "in": ["hero_builds", ["malformed", "unavailable"]] } },
+              { "not": { "in": ["installed_cache", ["malformed", "unavailable"]] } },
+              { "or": [{ "ne": ["hero_builds", "current"] }, { "ne": ["installed_cache", "current"] }] }
+            ]
+          },
+          { "eq": ["exit_code", "2"] }
+        ]
+      }
+    }
+  ],
+  "transition_invariants": [],
+  "required_reachable": [
+    {
+      "name": "status_exit_0",
+      "expr": { "and": [{ "eq": ["phase", "reported"] }, { "eq": ["exit_code", "0"] }] }
+    },
+    {
+      "name": "status_exit_1",
+      "expr": { "and": [{ "eq": ["phase", "reported"] }, { "eq": ["exit_code", "1"] }] }
+    },
+    {
+      "name": "status_exit_2",
+      "expr": { "and": [{ "eq": ["phase", "reported"] }, { "eq": ["exit_code", "2"] }] }
+    }
+  ]
+}

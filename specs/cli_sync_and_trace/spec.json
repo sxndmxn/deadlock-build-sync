@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "path": "cli_sync_and_trace",
+  "description": "Formal state machine for CLI sync orchestration, pre and post Deadlock process checks, and trace session lifecycle.",
+  "variables": {
+    "command": ["sync", "build", "trace_summary"],
+    "trace_enabled": ["no", "yes"],
+    "trace_started": ["no", "yes"],
+    "trace_closed": ["no", "yes"],
+    "pre_guard": ["unchecked", "passed"],
+    "post_guard": ["unchecked", "passed"],
+    "artifacts": ["unchanged", "committed"],
+    "phase": [
+      "init",
+      "trace_ready",
+      "pre_checked",
+      "generated",
+      "post_checked",
+      "installed",
+      "summarized",
+      "exited"
+    ]
+  },
+  "initial_states": [
+    {
+      "command": "sync",
+      "trace_enabled": "yes",
+      "trace_started": "no",
+      "trace_closed": "no",
+      "pre_guard": "unchecked",
+      "post_guard": "unchecked",
+      "artifacts": "unchanged",
+      "phase": "init"
+    },
+    {
+      "command": "build",
+      "trace_enabled": "yes",
+      "trace_started": "no",
+      "trace_closed": "no",
+      "pre_guard": "unchecked",
+      "post_guard": "unchecked",
+      "artifacts": "unchanged",
+      "phase": "init"
+    },
+    {
+      "command": "trace_summary",
+      "trace_enabled": "yes",
+      "trace_started": "no",
+      "trace_closed": "no",
+      "pre_guard": "unchecked",
+      "post_guard": "unchecked",
+      "artifacts": "unchanged",
+      "phase": "init"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "start_trace",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "init"] },
+          { "eq": ["trace_enabled", "yes"] },
+          { "ne": ["command", "trace_summary"] }
+        ]
+      },
+      "updates": { "phase": "trace_ready", "trace_started": "yes" }
+    },
+    {
+      "name": "skip_trace_for_summary",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "init"] },
+          { "eq": ["command", "trace_summary"] }
+        ]
+      },
+      "updates": { "phase": "trace_ready", "trace_started": "no" }
+    },
+    {
+      "name": "sync_pre_guard",
+      "guard": { "and": [{ "eq": ["phase", "trace_ready"] }, { "eq": ["command", "sync"] }] },
+      "updates": { "phase": "pre_checked", "pre_guard": "passed" }
+    },
+    {
+      "name": "sync_generate_artifacts",
+      "guard": { "and": [{ "eq": ["phase", "pre_checked"] }, { "eq": ["command", "sync"] }] },
+      "updates": { "phase": "generated", "artifacts": "committed" }
+    },
+    {
+      "name": "sync_post_guard",
+      "guard": { "and": [{ "eq": ["phase", "generated"] }, { "eq": ["command", "sync"] }] },
+      "updates": { "phase": "post_checked", "post_guard": "passed" }
+    },
+    {
+      "name": "sync_install_steam",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "post_checked"] },
+          { "eq": ["artifacts", "committed"] },
+          { "eq": ["pre_guard", "passed"] },
+          { "eq": ["post_guard", "passed"] }
+        ]
+      },
+      "updates": { "phase": "installed" }
+    },
+    {
+      "name": "build_generate_artifacts",
+      "guard": { "and": [{ "eq": ["phase", "trace_ready"] }, { "eq": ["command", "build"] }] },
+      "updates": { "phase": "generated", "artifacts": "committed" }
+    },
+    {
+      "name": "render_summary",
+      "guard": { "and": [{ "eq": ["phase", "trace_ready"] }, { "eq": ["command", "trace_summary"] }] },
+      "updates": { "phase": "summarized" }
+    },
+    {
+      "name": "finish_trace_and_exit",
+      "guard": {
+        "and": [
+          { "in": ["phase", ["installed", "generated", "summarized"]] },
+          { "or": [{ "ne": ["command", "sync"] }, { "eq": ["phase", "installed"] }] }
+        ]
+      },
+      "updates": { "phase": "exited", "trace_closed": "yes" }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "trace_summary_never_starts_trace",
+      "expr": { "implies": [{ "eq": ["command", "trace_summary"] }, { "eq": ["trace_started", "no"] }] }
+    },
+    {
+      "name": "install_requires_both_process_guards",
+      "expr": {
+        "implies": [
+          { "eq": ["phase", "installed"] },
+          { "and": [{ "eq": ["pre_guard", "passed"] }, { "eq": ["post_guard", "passed"] }] }
+        ]
+      }
+    },
+    {
+      "name": "artifacts_committed_before_install",
+      "expr": { "implies": [{ "eq": ["phase", "installed"] }, { "eq": ["artifacts", "committed"] }] }
+    },
+    {
+      "name": "trace_closed_before_exit",
+      "expr": {
+        "implies": [
+          { "and": [{ "eq": ["phase", "exited"] }, { "eq": ["trace_started", "yes"] }] },
+          { "eq": ["trace_closed", "yes"] }
+        ]
+      }
+    }
+  ],
+  "transition_invariants": [],
+  "required_reachable": [
+    {
+      "name": "sync_exited",
+      "expr": { "and": [{ "eq": ["command", "sync"] }, { "eq": ["phase", "exited"] }, { "eq": ["artifacts", "committed"] }] }
+    },
+    {
+      "name": "build_exited",
+      "expr": { "and": [{ "eq": ["command", "build"] }, { "eq": ["phase", "exited"] }, { "eq": ["artifacts", "committed"] }] }
+    },
+    {
+      "name": "summary_exited_without_trace",
+      "expr": { "and": [{ "eq": ["command", "trace_summary"] }, { "eq": ["phase", "exited"] }, { "eq": ["trace_started", "no"] }] }
+    }
+  ]
+}

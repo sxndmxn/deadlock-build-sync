@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "path": "cli_sync_and_trace",
+  "description": "Broken mutation that starts a TraceSession during trace-summary, allowing trace pruning to delete the requested trace.",
+  "mutation": {
+    "kind": "replace_transition",
+    "transition": {
+      "name": "start_trace",
+      "guard": { "and": [{ "eq": ["phase", "init"] }, { "eq": ["trace_enabled", "yes"] }] },
+      "updates": { "phase": "trace_ready", "trace_started": "yes" }
+    }
+  },
+  "expected_violated_invariant": "trace_summary_never_starts_trace"
+}

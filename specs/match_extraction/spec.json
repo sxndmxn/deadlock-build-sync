@@ -1,0 +1,277 @@
+{
+  "schema_version": 1,
+  "path": "match_extraction",
+  "description": "Extract matches and preserve the selected build ID from processed replays. Verify the source and SQL before reuse.",
+  "variables": {
+    "mode": ["fresh", "resume"],
+    "lock": ["free", "held"],
+    "sources": ["absent", "captured"],
+    "build_ids": ["absent", "consistent_processed_ids"],
+    "fingerprints": ["valid", "invalid"],
+    "sql_hash": ["valid", "invalid"],
+    "db_stage": [
+      "none",
+      "source_ready",
+      "item_assets_created",
+      "item_assets_loaded",
+      "eligible_matches",
+      "player_matches",
+      "split_boundaries",
+      "match_folds",
+      "player_snapshots",
+      "team_snapshots",
+      "purchases"
+    ],
+    "manifest": ["absent", "initialized", "complete"],
+    "phase": ["init", "locked", "running", "complete", "resumed", "rejected"],
+    "db_mutated": ["no", "yes"]
+  },
+  "initial_states": [
+    {
+      "mode": "fresh",
+      "lock": "free",
+      "sources": "absent",
+      "build_ids": "absent",
+      "fingerprints": "valid",
+      "sql_hash": "valid",
+      "db_stage": "none",
+      "manifest": "absent",
+      "phase": "init",
+      "db_mutated": "no"
+    },
+    {
+      "mode": "resume",
+      "lock": "free",
+      "sources": "captured",
+      "build_ids": "consistent_processed_ids",
+      "fingerprints": "valid",
+      "sql_hash": "valid",
+      "db_stage": "purchases",
+      "manifest": "complete",
+      "phase": "init",
+      "db_mutated": "no"
+    },
+    {
+      "mode": "resume",
+      "lock": "free",
+      "sources": "captured",
+      "build_ids": "consistent_processed_ids",
+      "fingerprints": "invalid",
+      "sql_hash": "valid",
+      "db_stage": "purchases",
+      "manifest": "complete",
+      "phase": "init",
+      "db_mutated": "no"
+    },
+    {
+      "mode": "resume",
+      "lock": "free",
+      "sources": "captured",
+      "build_ids": "consistent_processed_ids",
+      "fingerprints": "valid",
+      "sql_hash": "invalid",
+      "db_stage": "purchases",
+      "manifest": "complete",
+      "phase": "init",
+      "db_mutated": "no"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "acquire_run_lock",
+      "guard": { "and": [{ "eq": ["phase", "init"] }, { "eq": ["lock", "free"] }] },
+      "updates": { "lock": "held", "phase": "locked" }
+    },
+    {
+      "name": "capture_sources",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "locked"] },
+          { "eq": ["lock", "held"] },
+          { "eq": ["manifest", "absent"] }
+        ]
+      },
+      "updates": { "sources": "captured", "build_ids": "consistent_processed_ids", "manifest": "initialized", "phase": "running", "db_stage": "source_ready" }
+    },
+    {
+      "name": "create:item_assets",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "source_ready"] }
+        ]
+      },
+      "updates": { "db_stage": "item_assets_created", "db_mutated": "yes" }
+    },
+    {
+      "name": "insert:item_assets",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "item_assets_created"] }
+        ]
+      },
+      "updates": { "db_stage": "item_assets_loaded", "db_mutated": "yes" }
+    },
+    {
+      "name": "create:eligible_matches",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "in": ["db_stage", ["item_assets_created", "item_assets_loaded"]] }
+        ]
+      },
+      "updates": { "db_stage": "eligible_matches", "db_mutated": "yes" }
+    },
+    {
+      "name": "create:player_matches",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "eligible_matches"] }
+        ]
+      },
+      "updates": { "db_stage": "player_matches", "db_mutated": "yes" }
+    },
+    {
+      "name": "create:split_boundaries",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "player_matches"] }
+        ]
+      },
+      "updates": { "db_stage": "split_boundaries", "db_mutated": "yes" }
+    },
+    {
+      "name": "create:match_folds",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "split_boundaries"] }
+        ]
+      },
+      "updates": { "db_stage": "match_folds", "db_mutated": "yes" }
+    },
+    {
+      "name": "create:player_snapshots",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "match_folds"] }
+        ]
+      },
+      "updates": { "db_stage": "player_snapshots", "db_mutated": "yes" }
+    },
+    {
+      "name": "create:team_snapshots",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "player_snapshots"] }
+        ]
+      },
+      "updates": { "db_stage": "team_snapshots", "db_mutated": "yes" }
+    },
+    {
+      "name": "create:purchases",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "team_snapshots"] }
+        ]
+      },
+      "updates": { "db_stage": "purchases", "db_mutated": "yes" }
+    },
+    {
+      "name": "finalize_manifest",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "fresh"] },
+          { "eq": ["phase", "running"] },
+          { "eq": ["db_stage", "purchases"] },
+          { "eq": ["lock", "held"] }
+        ]
+      },
+      "updates": { "manifest": "complete", "phase": "complete" }
+    },
+    {
+      "name": "accept_resume",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "resume"] },
+          { "eq": ["phase", "locked"] },
+          { "eq": ["manifest", "complete"] },
+          { "eq": ["fingerprints", "valid"] },
+          { "eq": ["sql_hash", "valid"] }
+        ]
+      },
+      "updates": { "phase": "resumed" }
+    },
+    {
+      "name": "reject_resume",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "resume"] },
+          { "eq": ["phase", "locked"] },
+          { "or": [{ "ne": ["fingerprints", "valid"] }, { "ne": ["sql_hash", "valid"] }] }
+        ]
+      },
+      "updates": { "phase": "rejected", "lock": "free" }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "retain_consistent_processed_build_ids",
+      "expr": { "implies": [{ "eq": ["sources", "captured"] }, { "eq": ["build_ids", "consistent_processed_ids"] }] }
+    },
+    {
+      "name": "manifest_complete_requires_all_tables",
+      "expr": { "implies": [{ "eq": ["manifest", "complete"] }, { "eq": ["db_stage", "purchases"] }] }
+    },
+    {
+      "name": "resume_never_mutates_database",
+      "expr": { "implies": [{ "eq": ["mode", "resume"] }, { "eq": ["db_mutated", "no"] }] }
+    },
+    {
+      "name": "resume_requires_valid_fingerprints_and_sql",
+      "expr": {
+        "implies": [
+          { "eq": ["phase", "resumed"] },
+          { "and": [{ "eq": ["fingerprints", "valid"] }, { "eq": ["sql_hash", "valid"] }] }
+        ]
+      }
+    }
+  ],
+  "transition_invariants": [
+    {
+      "name": "purchases_requires_team_snapshots",
+      "when_action": "create:purchases",
+      "expr": { "and": [{ "prev_eq": ["db_stage", "team_snapshots"] }, { "prev_eq": ["lock", "held"] }] }
+    }
+  ],
+  "required_reachable": [
+    {
+      "name": "fresh_extraction_complete",
+      "expr": { "and": [{ "eq": ["phase", "complete"] }, { "eq": ["manifest", "complete"] }, { "eq": ["db_stage", "purchases"] }] }
+    },
+    {
+      "name": "valid_resume_accepted",
+      "expr": { "and": [{ "eq": ["phase", "resumed"] }, { "eq": ["db_mutated", "no"] }] }
+    },
+    {
+      "name": "invalid_resume_rejected",
+      "expr": { "eq": ["phase", "rejected"] }
+    }
+  ]
+}

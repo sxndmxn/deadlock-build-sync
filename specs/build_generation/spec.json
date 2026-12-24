@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "path": "build_generation",
+  "description": "Prepare builds from development matches. Compare purchase patterns on separate matches. Validate the selected catalog.",
+  "variables": {
+    "phase": [
+      "init",
+      "rules_valid",
+      "public_inputs_recorded",
+      "effects_fitted",
+      "builds_assembled",
+      "evaluated",
+      "shrunk",
+      "pruned",
+      "candidates_frozen",
+      "compared",
+      "selected",
+      "counters_attached",
+      "enriched",
+      "catalog_validated"
+    ],
+    "dev_used_test_fold": ["no", "yes"],
+    "core_results": ["pending", "counted"],
+    "community_supported": ["unknown", "no", "yes"],
+    "winner": ["generated", "community"],
+    "main_present": ["no", "yes"],
+    "worse_variant_present": ["no", "yes"],
+    "shrunk_done": ["no", "yes"],
+    "pruned_done": ["no", "yes"],
+    "generic_hero": ["no", "yes"],
+    "generic_confidence": ["unset", "limited", "strong"]
+  },
+  "initial_states": [
+    {
+      "phase": "init",
+      "dev_used_test_fold": "no",
+      "core_results": "pending",
+      "community_supported": "unknown",
+      "winner": "generated",
+      "main_present": "no",
+      "worse_variant_present": "yes",
+      "shrunk_done": "no",
+      "pruned_done": "no",
+      "generic_hero": "no",
+      "generic_confidence": "unset"
+    },
+    {
+      "phase": "init",
+      "dev_used_test_fold": "no",
+      "core_results": "pending",
+      "community_supported": "unknown",
+      "winner": "generated",
+      "main_present": "no",
+      "worse_variant_present": "no",
+      "shrunk_done": "no",
+      "pruned_done": "no",
+      "generic_hero": "yes",
+      "generic_confidence": "unset"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "validate_rules",
+      "guard": { "eq": ["phase", "init"] },
+      "updates": { "phase": "rules_valid" }
+    },
+    {
+      "name": "record_public_build_ids",
+      "guard": { "eq": ["phase", "rules_valid"] },
+      "updates": { "phase": "public_inputs_recorded" }
+    },
+    {
+      "name": "fit_effects",
+      "guard": { "eq": ["phase", "public_inputs_recorded"] },
+      "updates": { "phase": "effects_fitted", "dev_used_test_fold": "no" }
+    },
+    {
+      "name": "assemble_hero_main",
+      "guard": { "and": [{ "eq": ["phase", "effects_fitted"] }, { "eq": ["generic_hero", "no"] }] },
+      "updates": { "phase": "builds_assembled", "main_present": "yes" }
+    },
+    {
+      "name": "assemble_generic_fallback",
+      "guard": { "and": [{ "eq": ["phase", "effects_fitted"] }, { "eq": ["generic_hero", "yes"] }] },
+      "updates": { "phase": "builds_assembled", "main_present": "yes", "generic_confidence": "limited" }
+    },
+    {
+      "name": "evaluate_held_out",
+      "guard": { "eq": ["phase", "builds_assembled"] },
+      "updates": { "phase": "evaluated", "core_results": "counted" }
+    },
+    {
+      "name": "shrink_evaluations",
+      "guard": { "eq": ["phase", "evaluated"] },
+      "updates": { "phase": "shrunk", "shrunk_done": "yes" }
+    },
+    {
+      "name": "prune_worse_variants",
+      "guard": { "and": [{ "eq": ["phase", "shrunk"] }, { "eq": ["shrunk_done", "yes"] }] },
+      "updates": { "phase": "pruned", "pruned_done": "yes", "worse_variant_present": "no" }
+    },
+    {
+      "name": "freeze_development_candidates",
+      "guard": { "eq": ["phase", "pruned"] },
+      "updates": { "phase": "candidates_frozen" }
+    },
+    {
+      "name": "no_supported_challenger",
+      "guard": { "eq": ["phase", "candidates_frozen"] },
+      "updates": { "phase": "compared", "community_supported": "no" }
+    },
+    {
+      "name": "confirm_held_out_advantage",
+      "guard": { "and": [{ "eq": ["phase", "candidates_frozen"] }, { "eq": ["generic_hero", "no"] }] },
+      "updates": { "phase": "compared", "community_supported": "yes" }
+    },
+    {
+      "name": "keep_generated_build",
+      "guard": { "and": [{ "eq": ["phase", "compared"] }, { "eq": ["community_supported", "no"] }] },
+      "updates": { "phase": "selected", "winner": "generated" }
+    },
+    {
+      "name": "select_public_purchases",
+      "guard": { "and": [{ "eq": ["phase", "compared"] }, { "eq": ["community_supported", "yes"] }] },
+      "updates": { "phase": "selected", "winner": "community" }
+    },
+    {
+      "name": "attach_counters",
+      "guard": { "eq": ["phase", "selected"] },
+      "updates": { "phase": "counters_attached" }
+    },
+    {
+      "name": "enrich_builds",
+      "guard": { "eq": ["phase", "counters_attached"] },
+      "updates": { "phase": "enriched" }
+    },
+    {
+      "name": "validate_catalog",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "enriched"] },
+          { "eq": ["main_present", "yes"] },
+          { "eq": ["worse_variant_present", "no"] }
+        ]
+      },
+      "updates": { "phase": "catalog_validated" }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "count_core_matches_before_publication",
+      "expr": { "implies": [{ "eq": ["phase", "catalog_validated"] }, { "eq": ["core_results", "counted"] }] }
+    },
+    {
+      "name": "promotion_requires_held_out_support",
+      "expr": { "implies": [{ "eq": ["winner", "community"] }, { "and": [{ "eq": ["community_supported", "yes"] }, { "eq": ["generic_hero", "no"] }] }] }
+    },
+    {
+      "name": "no_test_fold_leakage",
+      "expr": { "eq": ["dev_used_test_fold", "no"] }
+    },
+    {
+      "name": "shrinkage_precedes_pruning",
+      "expr": { "implies": [{ "eq": ["pruned_done", "yes"] }, { "eq": ["shrunk_done", "yes"] }] }
+    },
+    {
+      "name": "no_worse_variant_survives_validation",
+      "expr": { "implies": [{ "eq": ["phase", "catalog_validated"] }, { "eq": ["worse_variant_present", "no"] }] }
+    },
+    {
+      "name": "every_hero_has_main_build",
+      "expr": { "implies": [{ "eq": ["phase", "catalog_validated"] }, { "eq": ["main_present", "yes"] }] }
+    },
+    {
+      "name": "generic_build_stays_limited",
+      "expr": {
+        "implies": [
+          { "and": [{ "eq": ["generic_hero", "yes"] }, { "eq": ["phase", "catalog_validated"] }] },
+          { "eq": ["generic_confidence", "limited"] }
+        ]
+      }
+    }
+  ],
+  "transition_invariants": [
+    {
+      "name": "count_test_matches_before_shrinkage",
+      "when_action": "shrink_evaluations",
+      "expr": { "prev_eq": ["core_results", "counted"] }
+    },
+    {
+      "name": "prune_only_after_shrinkage",
+      "when_action": "prune_worse_variants",
+      "expr": { "prev_eq": ["shrunk_done", "yes"] }
+    }
+  ],
+  "required_reachable": [
+    {
+      "name": "supported_public_build_validated",
+      "expr": { "and": [{ "eq": ["phase", "catalog_validated"] }, { "eq": ["winner", "community"] }] }
+    },
+    {
+      "name": "standard_catalog_validated",
+      "expr": { "and": [{ "eq": ["phase", "catalog_validated"] }, { "eq": ["generic_hero", "no"] }] }
+    },
+    {
+      "name": "generic_catalog_validated",
+      "expr": { "and": [{ "eq": ["phase", "catalog_validated"] }, { "eq": ["generic_hero", "yes"] }, { "eq": ["generic_confidence", "limited"] }] }
+    }
+  ]
+}

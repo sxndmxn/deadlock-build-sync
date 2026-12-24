@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "path": "steam_restore",
+  "description": "Formal state machine for Steam cache backup selection, recovery backup creation, and guarded restoration.",
+  "variables": {
+    "phase": [
+      "init",
+      "locked",
+      "backup_selected",
+      "recovery_backed_up",
+      "restored",
+      "done_noop",
+      "aborted"
+    ],
+    "deadlock": ["stopped", "running"],
+    "lock": ["free", "held"],
+    "backup_candidate": ["none", "valid_install", "restore_only"],
+    "current_cache": ["absent", "different", "matches_backup"],
+    "recovery_backup": ["none", "complete"],
+    "cache_state": ["initial", "restored"]
+  },
+  "initial_states": [
+    {
+      "phase": "init",
+      "deadlock": "stopped",
+      "lock": "free",
+      "backup_candidate": "valid_install",
+      "current_cache": "different",
+      "recovery_backup": "none",
+      "cache_state": "initial"
+    },
+    {
+      "phase": "init",
+      "deadlock": "stopped",
+      "lock": "free",
+      "backup_candidate": "valid_install",
+      "current_cache": "matches_backup",
+      "recovery_backup": "none",
+      "cache_state": "initial"
+    },
+    {
+      "phase": "init",
+      "deadlock": "stopped",
+      "lock": "free",
+      "backup_candidate": "valid_install",
+      "current_cache": "absent",
+      "recovery_backup": "none",
+      "cache_state": "initial"
+    },
+    {
+      "phase": "init",
+      "deadlock": "stopped",
+      "lock": "free",
+      "backup_candidate": "restore_only",
+      "current_cache": "different",
+      "recovery_backup": "none",
+      "cache_state": "initial"
+    },
+    {
+      "phase": "init",
+      "deadlock": "running",
+      "lock": "free",
+      "backup_candidate": "valid_install",
+      "current_cache": "different",
+      "recovery_backup": "none",
+      "cache_state": "initial"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "env_deadlock_starts",
+      "guard": {
+        "and": [
+          { "eq": ["deadlock", "stopped"] },
+          { "in": ["phase", ["locked", "backup_selected", "recovery_backed_up"]] }
+        ]
+      },
+      "updates": { "deadlock": "running" }
+    },
+    {
+      "name": "guard_and_lock",
+      "guard": { "and": [{ "eq": ["phase", "init"] }, { "eq": ["deadlock", "stopped"] }] },
+      "updates": { "phase": "locked", "lock": "held" }
+    },
+    {
+      "name": "abort_deadlock_initial",
+      "guard": { "and": [{ "eq": ["phase", "init"] }, { "eq": ["deadlock", "running"] }] },
+      "updates": { "phase": "aborted" }
+    },
+    {
+      "name": "select_valid_install_backup",
+      "guard": { "and": [{ "eq": ["phase", "locked"] }, { "eq": ["backup_candidate", "valid_install"] }] },
+      "updates": { "phase": "backup_selected" }
+    },
+    {
+      "name": "abort_no_valid_install_backup",
+      "guard": { "and": [{ "eq": ["phase", "locked"] }, { "ne": ["backup_candidate", "valid_install"] }] },
+      "updates": { "phase": "aborted", "lock": "free" }
+    },
+    {
+      "name": "finish_noop_matching",
+      "guard": { "and": [{ "eq": ["phase", "backup_selected"] }, { "eq": ["current_cache", "matches_backup"] }] },
+      "updates": { "phase": "done_noop", "lock": "free" }
+    },
+    {
+      "name": "create_recovery_backup",
+      "guard": { "and": [{ "eq": ["phase", "backup_selected"] }, { "eq": ["current_cache", "different"] }] },
+      "updates": { "phase": "recovery_backed_up", "recovery_backup": "complete" }
+    },
+    {
+      "name": "commit_restore_over_existing",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "recovery_backed_up"] },
+          { "eq": ["recovery_backup", "complete"] },
+          { "eq": ["deadlock", "stopped"] },
+          { "eq": ["lock", "held"] }
+        ]
+      },
+      "updates": { "phase": "restored", "cache_state": "restored", "lock": "free" }
+    },
+    {
+      "name": "commit_restore_missing_cache",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "backup_selected"] },
+          { "eq": ["current_cache", "absent"] },
+          { "eq": ["deadlock", "stopped"] },
+          { "eq": ["lock", "held"] }
+        ]
+      },
+      "updates": { "phase": "restored", "cache_state": "restored", "lock": "free" }
+    },
+    {
+      "name": "abort_deadlock_before_commit",
+      "guard": {
+        "and": [
+          { "in": ["phase", ["backup_selected", "recovery_backed_up"]] },
+          { "eq": ["deadlock", "running"] }
+        ]
+      },
+      "updates": { "phase": "aborted", "lock": "free" }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "never_restore_non_install_backup",
+      "expr": { "implies": [{ "eq": ["cache_state", "restored"] }, { "eq": ["backup_candidate", "valid_install"] }] }
+    },
+    {
+      "name": "existing_cache_backed_up_before_overwrite",
+      "expr": {
+        "implies": [
+          { "and": [{ "eq": ["current_cache", "different"] }, { "eq": ["cache_state", "restored"] }] },
+          { "eq": ["recovery_backup", "complete"] }
+        ]
+      }
+    },
+    {
+      "name": "idempotent_restore_skips_backup",
+      "expr": {
+        "implies": [
+          { "eq": ["phase", "done_noop"] },
+          { "and": [{ "eq": ["recovery_backup", "none"] }, { "eq": ["cache_state", "initial"] }] }
+        ]
+      }
+    }
+  ],
+  "transition_invariants": [
+    {
+      "name": "restore_commit_requires_stopped_and_locked",
+      "when_action": "commit_restore_over_existing",
+      "expr": {
+        "and": [
+          { "prev_eq": ["deadlock", "stopped"] },
+          { "prev_eq": ["lock", "held"] },
+          { "prev_eq": ["recovery_backup", "complete"] }
+        ]
+      }
+    }
+  ],
+  "required_reachable": [
+    {
+      "name": "overwrite_restore_completed",
+      "expr": { "and": [{ "eq": ["phase", "restored"] }, { "eq": ["recovery_backup", "complete"] }] }
+    },
+    {
+      "name": "missing_cache_restored",
+      "expr": { "and": [{ "eq": ["phase", "restored"] }, { "eq": ["current_cache", "absent"] }] }
+    },
+    {
+      "name": "idempotent_restore_noop",
+      "expr": { "eq": ["phase", "done_noop"] }
+    }
+  ]
+}
