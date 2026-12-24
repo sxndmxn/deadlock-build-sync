@@ -1,0 +1,8 @@
+Package {
+    name: "deadlock.checks"
+    version: "0.2.0"
+    entry: "deadlock.checks.main"
+    // This program must run before the DuckDB library exists, so it uses no C interface.
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [Dep { name: "deadlock.data" }]
+}

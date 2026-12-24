@@ -59,7 +59,7 @@ This file, `AGENTS.md`, describes the current repository. It changes when the co
 Read `VISION.md` before you plan or change the project.
 The owner writes `VISION.md`. Do not create, change, move, or delete it.
 When a request, a change, or this file conflicts with `VISION.md`, follow `VISION.md` and report the conflict.
-`scripts/check_vision.sh` fails when any commit after the first one changes `VISION.md`.
+`blood run deadlock.checks.main -- vision` fails when any commit after the first one changes `VISION.md`.
 
 ## Repository purpose
 
@@ -111,7 +111,10 @@ It must not damage or discard user-owned Steam data.
   Errors in this package can damage user data.
 - `deadlock.cli` controls workflows through the library interfaces.
   Keep `sync` simple to use without arguments.
-- `deadlock.duckdb` and `deadlock.curl` own the C interfaces. Other packages contain no C code.
+- `deadlock.duckdb` and `deadlock.curl` own the C interfaces. `deadlock.steam` declares one system call. No package contains C code.
+- `deadlock.checks` owns the repository checks, the DuckDB build, and the release archive. It uses no C interface, because it runs before DuckDB exists.
+- Write all code in Blood or SQL. `scripts/install_blood.sh` is the only shell script, because it runs before the compiler exists.
+- Follow the four [decision records](docs/adr/README.md). `blood run deadlock.checks.main -- guards` enforces them.
 - Reject cyclic package dependencies.
 - The manifests define package dependencies and capabilities. The compiler checks both.
   Guide code cannot use the network or start processes.
@@ -129,16 +132,17 @@ It must not damage or discard user-owned Steam data.
   `COUNT(*)` and arithmetic multiplication remain permitted.
   Enforce the projection ban through the documented SQLFluff parse check.
 - Use bounded worker tasks only for independent work. Do not add an event loop.
+- When you change the code of a golden path, update its state machine in `specs` and run its tests.
 - Keep pointers and FFI declarations in the packages that own C interfaces.
   Treat linter warnings as errors.
-- Change the files in `packages/analysis/sql`, then run `bash scripts/generate_sql_resources.sh`.
+- Change the files in `packages/analysis/sql`, then run `blood run deadlock.checks.main -- sql-resources`.
 - Identify the checks you ran in pull request verification notes.
   State which checks passed, failed, or did not run.
   Fixture validation does not certify live builds.
 - Run the Blood tests with the existing reference fixtures. Use temporary files for all Steam writes during verification.
 - Run `blood check`, `blood lint`, `blood test`, SQLFluff, and the build before delivery.
-  Run `bash scripts/check_repository.sh` with the tools documented in [CONTRIBUTING.md](CONTRIBUTING.md).
-  CI runs the same script with `--release`.
+  Run `blood run deadlock.checks.main -- repository` with the tools documented in [CONTRIBUTING.md](CONTRIBUTING.md).
+  CI runs the same command with `--release`.
 - For packaging changes, inspect the release archive outside the source checkout.
   Run a smoke check on its executable outside the source checkout.
 - Do not run a live Steam sync without explicit user authorization.

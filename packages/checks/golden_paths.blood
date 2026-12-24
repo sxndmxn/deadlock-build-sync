@@ -1,0 +1,95 @@
+// Enforces ADR-0003: a change of a golden path needs a change of its specification.
+namespace deadlock.checks
+
+const DRIFT_LOCK: str = "specs/drift-lock.json"
+
+priv fn path_texts(entry: deadlock.data.Json, name: str) -> Vec<str> fails { deadlock.data.Error } {
+    read_texts(deadlock.data.field(entry, name)?)?
+}
+
+priv fn read_paths(registry: deadlock.data.Json) -> Vec<deadlock.data.Json> fails { deadlock.data.Error } {
+    deadlock.data.array(deadlock.data.field(registry, "paths")?)?.to_vec()
+}
+
+/// The lock must contain the specification and the files of each registered path, in the same order.
+fn check_lock_entries(registry: deadlock.data.Json, lock: deadlock.data.Json) fails { deadlock.data.Error } {
+    let expected: Vec<deadlock.data.Json> = []
+    for entry in read_paths(registry)? {
+        expected.push(deadlock.data.Json.object([
+            ("path", deadlock.data.field(entry, "id")?.to_owned()),
+            ("spec_file", deadlock.data.field(entry, "spec_file")?.to_owned()),
+            ("broken_config", deadlock.data.field(entry, "broken_config")?.to_owned()),
+            ("modeled_files", deadlock.data.field(entry, "owner_files")?.to_owned()),
+        ]))
+    }
+    if deadlock.data.field(lock, "locks")? != deadlock.data.Json.List(move expected) {
+        fail check_error("$DRIFT_LOCK disagrees with $REGISTRY. Fix: align $DRIFT_LOCK with $REGISTRY.")
+    }
+}
+
+/// Returns one line of text for each path with changed code and an unchanged specification.
+fn find_drift(registry: deadlock.data.Json, changed: std.BTreeSet<str>) -> Vec<str> fails { deadlock.data.Error } {
+    let violations: Vec<str> = []
+    for entry in read_paths(registry)? {
+        let specification = deadlock.data.text(entry, "spec_file")?
+        let touched = path_texts(entry, "owner_files")?.filter { name => changed.contains(name) }
+        if !touched.is_empty() && !changed.contains(specification) {
+            let id = deadlock.data.text(entry, "id")?
+            violations.push("Drift lock violation for $id: modeled code (${std.text.join(touched, ", ")}) changed without a change of $specification. Fix: update $specification to match the state machine and run blood test packages/cli -k $id.")
+        }
+    }
+    violations
+}
+
+fn check_drift_lock(root: str, base: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
+    let registry = deadlock.data.parse_json(read_file(root, REGISTRY)?)?
+    check_lock_entries(registry, deadlock.data.parse_json(read_file(root, DRIFT_LOCK)?)?)?
+    for entry in read_paths(registry)? {
+        let names = path_texts(entry, "owner_files")?
+        for name in ["spec_file", "broken_config"] { names.push(deadlock.data.text(entry, name)?.to_owned()) }
+        for name in names {
+            if !has_file(root, name)? { fail check_error("The drift lock names the missing file $name. Fix: restore $name, or update $REGISTRY and $DRIFT_LOCK.") }
+        }
+    }
+    let violations = find_drift(registry, list_changed_files(root, base)?)?
+    if !violations.is_empty() { fail check_error(std.text.join(violations, "\n")) }
+}
+
+/// The tests that a change needs.
+@derive(Eq, Show)
+enum TestScope {
+    /// All tests of the workspace.
+    Full
+    /// The registry test and the tests with these names.
+    Selected(Vec<str>)
+}
+
+fn select_tests(registry: deadlock.data.Json, changed: std.BTreeSet<str>) -> TestScope fails { deadlock.data.Error } {
+    for list in ["core_shared_files", "protected_guard_files"] {
+        if path_texts(registry, list)?.any({ name => changed.contains(name) }) { return .Full }
+    }
+    let tests: Vec<str> = []
+    for entry in read_paths(registry)? {
+        let names = path_texts(entry, "owner_files")?
+        for name in ["spec_file", "broken_config"] { names.push(deadlock.data.text(entry, name)?.to_owned()) }
+        if names.any({ name => changed.contains(name) }) {
+            for name in ["spec_test", "e2e_test", "fuzz_test"] { tests.push(deadlock.data.text(entry, name)?.to_owned()) }
+        }
+    }
+    .Selected(move tests)
+}
+
+fn run_selected_tests(root: str, base: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { deadlock.data.Error } {
+    let registry = deadlock.data.parse_json(read_file(root, REGISTRY)?)?
+    match select_tests(registry, list_changed_files(root, base)?)? {
+        .Full => {
+            print_line("A core or guard file changed. All tests run.")?
+            show_command(root, "blood", ["test"])?
+        }
+        .Selected(names) => {
+            print_line(if names.is_empty() { "No golden path changed. Only the registry test runs." } else { "Selected tests: ${std.text.join(names, " ")}" })?
+            show_command(root, "blood", ["test", "packages/cli", "-k", "check_golden_path_registry"])?
+            for name in names { show_command(root, "blood", ["test", "packages/cli", "-k", name.clone()])? }
+        }
+    }
+}

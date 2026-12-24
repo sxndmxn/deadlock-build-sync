@@ -24,6 +24,7 @@ graph TD
   Steam --> Data
   Input --> Data
   Guides --> Data
+  Checks[deadlock.checks] --> Data
 ```
 
 ## Module responsibilities
@@ -42,13 +43,14 @@ graph TD
 | Analysis | `hero_build_production`, `hero_build_assembly`, `hero_assembly`, `build_assembly`, `purchase_order`, `build_variants`, `community_builds`, `counter_items`, `build_evaluation`, `landmarks` | Produce and evaluate core, situational, counter, and additional build choices. |
 | Analysis | `run_study` | Prepare default model inputs for production and research. |
 | Research | `main` and one module for each experiment group | Compare models and build choices on extracted runs. |
-| DuckDB | `session`, `native/duckdb_session.c` | Own the DuckDB C interface, bound parameters, and result rows. |
+| DuckDB | `native`, `session`, `cell` | Own the DuckDB C interface, bound parameters, and result rows. |
 | Guides | `hero_build`, `hero_build_json`, `hero_build_validation`, `ability_focus`, `ability_order`, `build_tags`, `build_tag_catalog` | Own the catalog contract and select the build's ability focus, ability order, and tags. |
 | Guides | `build_title`, `build_text`, `build_markdown`, `hero_presentation`, `presentation`, `mechanics_text`, `html_entities` | Format validated evidence for Markdown and Steam. Define the panel layout and managed trailer. |
 | Steam | `cache_discovery`, `cache_location`, `steam_identity`, `process_check` | Resolve the local Steam account and files. Check that Deadlock has stopped before a write. |
 | Steam | `cache_read`, `cache_scan`, `cache_request`, `cache_plan`, `cache_status`, `build_metadata` | Read cache sections, classify managed builds, plan changes, and compare expected content with the cache. |
 | Steam | `cache_transaction`, `cache_backup`, `cache_restore`, `cache_files` | Lock, validate, back up, install, and recover the cache. |
 | Steam | `binary_reader`, `kv3_read`, `kv3_header`, `kv3_streams`, `kv3_decode`, `kv3_legacy`, `kv3_compression`, `kv3_value`, `kv3_encode` | Read and write Steam key-value binary formats. |
+| Checks | `main`, `repository`, `guards`, `code_rules`, `source_text`, `golden_paths`, `vision`, `sql_resources`, `duckdb_build`, `release_package`, `commands` | Check the repository rules, build the pinned DuckDB, write the SQL resources, and make the release archive. |
 | Steam | `protobuf_encode`, `protobuf_decode`, `protobuf_fields`, `protobuf_schema` | Serialize Steam build messages and read the fields needed to identify installed builds. |
 
 Catalog validation uses the shared ability order rule. Asset selection and presentation use the catalog.
@@ -80,7 +82,7 @@ The state root uses `XDG_STATE_HOME` or the home directory. CLI options select e
 
 ## Tools and enforcement
 
-The workspace uses Blood and DuckDB SQL. The CLI, JSON, KV3, and protobuf code has no external package. DuckDB is a static library that `scripts/build_duckdb.sh` builds from a pinned source archive. HTTPS requests use the libcurl system library and its certificate store. `packages/analysis/sql` holds the SQL files. `scripts/generate_sql_resources.sh` writes them into `sql_resources.blood`.
+The workspace uses Blood and DuckDB SQL. The CLI, JSON, KV3, and protobuf code has no external package. DuckDB is a static library that `deadlock.checks` builds from a pinned source archive. HTTPS requests use the libcurl system library and its certificate store. `packages/analysis/sql` holds the SQL files. `blood run deadlock.checks.main -- sql-resources` writes them into `sql_resources.blood`.
 
 The shared gate runs the Blood checker, linter, and tests, SQLFluff, and the build. CI runs the same gate with release archive verification. [Contributor instructions](../CONTRIBUTING.md) list the commands.
 

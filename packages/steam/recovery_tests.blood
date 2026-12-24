@@ -83,7 +83,8 @@ priv fn check_faults(root: str, stop: bool) -> bool
         let is_installed = install_with_fault(location, update, state, fail_at, stop)
         let current = std.sys.Fs.read(location.cache_path)?
         assert current == original || current == replacement
-        if is_installed { assert current == replacement }
+        // One failed change always gives a complete installation or the original cache.
+        if is_installed { assert current == replacement } else { assert stop || current == original }
         // The next command completes or cancels the interrupted write.
         recover(location, state)?
         assert std.sys.Fs.read(location.cache_path)? == current
@@ -94,6 +95,12 @@ priv fn check_faults(root: str, stop: bool) -> bool
                 let backup = std.path.join(backups, entry.name)
                 if !is_complete_backup(backup) { continue }
                 let outcome = recorded(backup, "state")?
+                if recorded(backup, "operation")? == "automatic_recovery" {
+                    // Only a failed installation makes this backup. It holds the replacement.
+                    assert !is_installed && outcome == "committed"
+                    assert std.sys.Fs.read(std.path.join(backup, CACHE_FILENAME))? == replacement
+                    continue
+                }
                 assert outcome == (if current == replacement { "committed" } else { "aborted" })
                 assert std.sys.Fs.read(std.path.join(backup, CACHE_FILENAME))? == original
                 copies += 1
@@ -111,6 +118,83 @@ priv fn check_faults(root: str, stop: bool) -> bool
         if fail_at == 60 { return is_installed }
     }
     false
+}
+
+/// Counts the backups of the installation and of the automatic recovery.
+priv fn count_backups(location: CacheLocation, state: str) -> (u64, u64) needs { std.sys.Fs } fails { deadlock.data.Error, std.sys.IoError } {
+    let installations: u64 = 0
+    let recoveries: u64 = 0
+    let backups = backup_directory(state, location)
+    if !is_directory(backups) { return (0, 0) }
+    for entry in std.sys.Fs.list(backups)? {
+        let backup = std.path.join(backups, entry.name)
+        if !is_complete_backup(backup) { continue }
+        if recorded(backup, "operation")? == "automatic_recovery" { recoveries += 1 } else { installations += 1 }
+    }
+    (installations, recoveries)
+}
+
+/// Returns the directory of the installation backup.
+priv fn installation_backup(location: CacheLocation, state: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error, std.sys.IoError } {
+    let backups = backup_directory(state, location)
+    for entry in std.sys.Fs.list(backups)? {
+        let backup = std.path.join(backups, entry.name)
+        if is_complete_backup(backup) && recorded(backup, "operation")? == "install" { return backup }
+    }
+    fail deadlock.data.Error.new("Missing installation backup")
+}
+
+/// Finds the first change after the exchange of the files. A fault there starts the automatic recovery.
+priv fn first_recovered_fault(root: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError } {
+    for fail_at in 1..60 {
+        let directory = create_directory(root, "find-$fail_at")?
+        let location = create_location(directory)?
+        let state = std.path.join(directory, "state")
+        let update = prepare_reference_update(location, "initial")?
+        if !install_with_fault(location, update, state, fail_at, false) && count_backups(location, state)?.1 == 1 { return fail_at }
+    }
+    fail deadlock.data.Error.new("No fault started the automatic recovery")
+}
+
+/// Fails one change of the installation and then each change of its recovery.
+///
+/// Returns the number of failed recoveries.
+priv fn check_recovery_faults(root: str) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata }
+    fails { deadlock.data.Error, std.sys.IoError } {
+    let first = first_recovered_fault(root)?
+    let failed: u64 = 0
+    // The second counter does not see the change that the first layer rejects.
+    for second in first..first + 60 {
+        let directory = create_directory(root, "second-$second")?
+        let location = create_location(directory)?
+        let state = std.path.join(directory, "state")
+        let original = std.sys.Fs.read(location.cache_path)?
+        let update = prepare_reference_update(location, "initial")?
+        let replacement = update.replacement().bytes().to_vec()
+        let message = provide { ReferenceProcesses(0) } { provide { FaultyFs(second, false) } { provide { FaultyFs(first, false) } {
+            message_of(try install_cache_update(location, update, state))
+        } } }
+        let current = std.sys.Fs.read(location.cache_path)?
+        let backup = installation_backup(location, state)?
+        assert std.sys.Fs.read(std.path.join(backup, CACHE_FILENAME))? == original
+        if message.starts_with("Cache installation failed. The original cache is intact. Cause: ") {
+            assert current == original && message.ends_with("Backup: $backup")
+        } else {
+            failed += 1
+            assert current == original || current == replacement
+            assert message.starts_with("Cache installation failed: ") && message.contains(". Recovery failed: ")
+            assert message.ends_with("Check the cache ${location.cache_path} and the backup $backup")
+        }
+        // The next command completes the interrupted write. The user can still restore the backup.
+        recover(location, state)?
+        assert std.sys.Fs.read(location.cache_path)? == current
+        provide { ReferenceProcesses(0) } { let _ = restore_backup(location, state, directory_name(backup))? }
+        assert std.sys.Fs.read(location.cache_path)? == original
+    }
+    failed
 }
 
 /// Fails each change of a restore in turn. The next restore must give the original bytes.
@@ -223,4 +307,80 @@ test "a system without the rename type uses a hard link" {
 test "a system error keeps the text of the system" {
     assert deadlock.data.io_error(std.sys.io_of(28, "")).message == "No space left on device (os error 28)"
     assert deadlock.data.io_error(std.sys.io_of(2, "file")).message == "No such file or directory (os error 2)"
+}
+
+test "a fault in the automatic recovery keeps the backup and names the files" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        provide { FaultyFs(0, false) } {
+            let failed = check_recovery_faults(root.path())?
+            // The last runs have no second fault.
+            assert failed > 10 && failed < 60
+        }
+    } } }
+}
+
+test "a game that starts during a failed installation stops the automatic recovery" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let first = first_recovered_fault(root.path())?
+        let location = create_location(root.path())?
+        let state = std.path.join(root.path(), "state")
+        let update = prepare_reference_update(location, "initial")?
+        // The installation inspects the processes three times.
+        let message = provide { ReferenceProcesses(4) } { provide { FaultyFs(first, false) } {
+            message_of(try install_cache_update(location, update, state))
+        } }
+        assert message.contains("Recovery failed: Reference process inspection rejected the write. Check the cache ")
+        assert std.sys.Fs.read(location.cache_path)?.view_of() == update.replacement().bytes()
+        assert count_backups(location, state)? == (1, 0)
+    } } }
+}
+
+/// Another program writes the cache immediately after the exchange. The synchronization then fails.
+priv layer WriterAfterExchange(move cache: str): std.sys.Fs needs { std.sys.Fs } {
+    let exchanged: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.exchange(from, to)?
+        std.sys.Fs.write(cache, [1, 2, 3])?
+        let _ = exchanged.fetch_add(1, .SeqCst)
+    }
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if exchanged.load(.SeqCst) > 0 { fail std.sys.IoError { kind: .Other(5), path: "" } }
+        std.sys.Fs.sync_dir_os(path)?
+    }
+    ..
+}
+
+test "the automatic recovery keeps a cache that another program wrote" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let original = std.sys.Fs.read(location.cache_path)?
+        let state = std.path.join(root.path(), "state")
+        let update = prepare_reference_update(location, "initial")?
+        let message = provide { ReferenceProcesses(0) } { provide { WriterAfterExchange(location.cache_path.clone()) } {
+            message_of(try install_cache_update(location, update, state))
+        } }
+        assert message.contains("Recovery failed: Steam cache changed after the failed installation. Check the cache ")
+        assert std.sys.Fs.read(location.cache_path)? == [1, 2, 3]
+        let backup = installation_backup(location, state)?
+        assert std.sys.Fs.read(std.path.join(backup, CACHE_FILENAME))? == original
+    } } }
+}
+
+test "a successful installation does not start the automatic recovery" {
+    provide { std.sys.Host } { provide { std.os.Libc, NewName } { provide { SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("steam")?
+        defer root.close_quiet()
+        let location = create_location(root.path())?
+        let state = std.path.join(root.path(), "state")
+        let update = prepare_reference_update(location, "initial")?
+        assert install_with_fault(location, update, state, 0, false)
+        assert std.sys.Fs.read(location.cache_path)?.view_of() == update.replacement().bytes()
+        assert count_backups(location, state)? == (1, 0)
+    } } }
 }

@@ -1,0 +1,473 @@
+// The end-to-end test of each golden path. Each test runs the program code on seeded data,
+// and then checks that the specification accepts the same steps.
+namespace deadlock.cli
+
+/// Refuses every write, as if the game runs.
+priv layer RunningProcesses: deadlock.steam.ProcessInspection {
+    fn require_stopped() fails { deadlock.data.Error } { fail deadlock.data.Error.new("Deadlock is running") }
+}
+
+/// Checks that the steps are a path of the specification from the numbered initial state.
+priv fn verify_steps(path_id: str, initial: u64, steps: [str]) -> ModelState needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let spec = load_spec(path_id)?
+    spec.verify_trace(spec.initial_states[initial], steps)?
+}
+
+/// Returns the member at the path. A number selects a list member. A missing member is null.
+priv fn member_at(document: deadlock.data.Json, path: str) -> deadlock.data.Json {
+    let current = document.clone()
+    for name in path.split("/") {
+        let next: deadlock.data.Json = .Null
+        if (try std.num.parse_u64(name)).ok() is .Some(index) && current is .List(rows) {
+            if rows.get_view(index) is .Some(row) { next = row.to_owned() }
+        } else if current.get(name) is .Some(member) {
+            next = member.to_owned()
+        }
+        current = move next
+    }
+    current
+}
+
+priv fn generate_seeded_catalog(run: SeededRun, url: str) -> deadlock.guides.HeroBuildCatalog
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, std.sys.Host, std.tasks.Tasks } fails { deadlock.data.Error } {
+    provide { deadlock.data.Trace.Off } {
+        deadlock.analysis.produce_hero_builds(run.paths, seed_resources(), url, deadlock.guides.BuildRules {})?
+    }
+}
+
+/// Seeds a run and generates its catalog.
+priv fn create_seeded_catalog(root: str, run_id: str, url: str) -> deadlock.guides.HeroBuildCatalog
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, std.sys.Host, std.tasks.Tasks } fails { deadlock.data.Error } {
+    generate_seeded_catalog(seed_run(root, run_id, url)?, url)?
+}
+
+/// Installs the catalog as `install_catalog` does, without the comparison with the current game.
+priv fn install_seeded_catalog(location: deadlock.steam.CacheLocation, state: str, catalog: deadlock.guides.HeroBuildCatalog, persona: str, timestamp: u64)
+    -> deadlock.steam.InstallResult
+    needs { deadlock.steam.ProcessInspection, deadlock.steam.NewName, std.sys.Host, std.os.Libc } fails { deadlock.data.Error } {
+    provide { deadlock.steam.SystemFileMetadata } {
+        let snapshot = catalog_snapshot(catalog)
+        let heroes = std.BTreeSet.new<u64>()
+        let builds: Vec<deadlock.steam.ManagedBuild> = []
+        for build in catalog.heroes {
+            heroes.insert(build.hero_id)
+            builds.push(create_managed_build(build, catalog, snapshot, persona)?)
+        }
+        let request = deadlock.steam.CacheUpdateRequest {
+            builds: move builds, account_id: SEED_ACCOUNT_ID, timestamp, snapshot: move snapshot, expected_hero_ids: move heroes,
+        }
+        let update = deadlock.steam.prepare_cache_update(deadlock.steam.read_cache(location.cache_path)?, request)?
+        deadlock.steam.install_cache_update(location, update, state)?
+    }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    try { std.sys.Fs.read(path)? } catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+test "e2e_match_extraction" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off, std.tasks.PoolTasks, ReferenceApi([]) } {
+        let root = std.test.TempDir.with_prefix("golden-extraction")?
+        defer root.close_quiet()
+        let run = seed_run(root.path(), "seeded-extract", REFERENCE_URL)?
+        assert run.extraction.player_matches == 1680 && run.extraction.heroes == 12 && run.extraction.purchases > 0
+
+        let steps: Vec<str> = ["acquire_run_lock", "capture_sources"]
+        for write in run.writes { steps.push(write.clone()) }
+        steps.push("finalize_manifest")
+        let state = verify_steps("match_extraction", 0, steps)?
+        assert state.get("phase")? == "complete" && state.get("build_ids")? == "consistent_processed_ids" && state.get("db_stage")? == "purchases"
+
+        let hash = deadlock.data.file_sha256(run.paths.database())?
+        let request = resume_request(root.path(), "seeded-extract")
+        assert resume_refusal(request) == ""
+        assert deadlock.data.file_sha256(run.paths.database())? == hash
+        let _ = verify_steps("match_extraction", 1, ["acquire_run_lock", "accept_resume"])?
+
+        assert resume_refusal(resume_request(root.path(), "does-not-exist")) != ""
+        assert !path_exists(std.path.join(root.path(), "results/does-not-exist"))?
+        assert ReferenceLog.differences() == []
+    }
+}
+
+/// The comparison uses only development purchases and reserves the later matches.
+priv fn check_community_comparison(document: deadlock.data.Json) {
+    let expected: [(str, str); 16] = [
+        ("index_available", "true"),
+        ("heroes/1/public_samples", "1"),
+        ("heroes/1/candidates/0/hero_build_id", "900"),
+        ("heroes/1/candidates/0/matches", "101"),
+        ("heroes/1/candidates/0/players", "101"),
+        ("heroes/1/candidates/0/wins", "56"),
+        ("heroes/1/candidates/0/hero_matches", "112"),
+        ("heroes/1/candidates/0/hero_wins", "56"),
+        ("heroes/1/candidates/0/match_ids", "null"),
+        ("heroes/1/candidates/1", "null"),
+        ("heroes/1/test_matches", "28"),
+        ("heroes/1/selected", "\"1-main\""),
+        // A tied win rate, another hero, or missing data preserves the generated build.
+        ("heroes/2/candidates", "[]"),
+        ("heroes/2/public_samples", "1"),
+        ("heroes/3/public_samples", "0"),
+        ("heroes/13/selected", "\"13-main\""),
+    ]
+    for (path, value) in expected {
+        assert "$path ${deadlock.data.compact_json(member_at(document, path)).to_str() ?? ""}" == "$path $value"
+    }
+}
+
+/// Each title reports the observed rate of the CORE items, and each hero has one recommendation.
+priv fn check_core_rates(catalog: deadlock.guides.HeroBuildCatalog, heroes: std.BTreeSet<u64>) {
+    let starred = std.BTreeSet.new<u64>()
+    for build in catalog.heroes {
+        let title = deadlock.guides.display_title(build, catalog)
+        let .Some(record) = build.evaluation.core_record else {
+            assert title == "a title with CORE results"
+            return
+        }
+        assert record.wins <= record.matches && record.matches <= build.evaluation.observations
+        assert title.contains(if record.matches == 0 { "WR N/A" } else { "% WR" })
+        if title.starts_with("★") { assert starred.insert(build.hero_id) }
+    }
+    assert starred == heroes
+}
+
+priv struct GeneratedSeed {
+    run: SeededRun
+    url: str
+    catalog: deadlock.guides.HeroBuildCatalog
+}
+
+priv fn generate_seed(root: str, url: str) -> GeneratedSeed
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, std.sys.Host, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let run = seed_run(root, "seeded-build", url)?
+    let catalog = generate_seeded_catalog(run, url)?
+    GeneratedSeed { run: move run, url: url.clone(), catalog: move catalog }
+}
+
+test "e2e_build_generation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadlock.duckdb.Native, deadlock.curl.Native } {
+        let root = std.test.TempDir.with_prefix("golden-generation")?
+        defer root.close_quiet()
+        let listener = open_seed_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = seed_url(listener)?
+        let seed_result = scope {
+            let task = fork { serve_seed(listener, SEED_PATCH_TITLE) }
+            let result = provide { deadlock.curl.CurlTransport } { try generate_seed(root.path(), url) }
+            stop_seed(listener)
+            std.tasks.Task.join_ok(move task)
+            result
+        }
+        let seed = (move seed_result)?
+        seed.catalog.validate()?
+        let heroes = std.BTreeSet.new<u64>()
+        for build in seed.catalog.heroes {
+            heroes.insert(build.hero_id)
+            if build.hero_id == SEED_HERO_COUNT { assert build.generic && build.evaluation.confidence is .Limited }
+            let _ = create_managed_build(build, seed.catalog, catalog_snapshot(seed.catalog), "SeedTester")?
+        }
+        assert heroes.len() == SEED_HERO_COUNT && heroes.contains(SEED_HERO_COUNT)
+        assert is_file(seed.run.paths.raw_file("api-inputs.json"))? && is_file(seed.run.paths.raw_file("development-ability-inputs.json"))?
+        check_core_rates(seed.catalog, heroes)
+        let report = seed.run.paths.raw_file("community-comparison.json")
+        let recorded = read_bytes(report)?
+        check_community_comparison(deadlock.data.parse_json(recorded)?)
+
+        // A repeated generation uses the recorded public builds. This transport refuses each request.
+        provide { ReferenceApi([]) } {
+            let repeated = generate_seeded_catalog(seed.run, seed.url)?
+            assert repeated.to_json() == seed.catalog.to_json() && read_bytes(report)? == recorded
+            assert ReferenceLog.differences() == []
+        }
+        let assembled = ["assemble_hero_main", "assemble_generic_fallback"]
+        for index in 0..assembled.len() {
+            let _ = verify_steps("build_generation", index, [
+                "validate_rules", "record_public_build_ids", "fit_effects", assembled[index].clone(), "evaluate_held_out", "shrink_evaluations",
+                "prune_worse_variants", "freeze_development_candidates", "no_supported_challenger", "keep_generated_build",
+                "attach_counters", "enrich_builds", "validate_catalog",
+            ])?
+        }
+    }
+}
+
+test "e2e_artifact_transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, deadlock.duckdb.Native, deadlock.curl.Native } {
+        let root = std.test.TempDir.with_prefix("golden-artifacts")?
+        defer root.close_quiet()
+        let listener = open_seed_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = seed_url(listener)?
+        let catalog_result = scope {
+            let task = fork { serve_seed(listener, SEED_PATCH_TITLE) }
+            let result = provide { deadlock.curl.CurlTransport } { try create_seeded_catalog(root.path(), "seeded-artifacts", url) }
+            stop_seed(listener)
+            std.tasks.Task.join_ok(move task)
+            result
+        }
+        let catalog = (move catalog_result)?
+        let destination = std.path.join(root.path(), "artifacts")
+        let journal = std.path.join(root.path(), ".artifacts.transaction.json")
+        write_build_artifacts(destination, catalog)?
+        let loaded = deadlock.guides.HeroBuildCatalog.read(std.path.join(destination, CATALOG_FILE))?
+        assert loaded.heroes.len() == catalog.heroes.len()
+        assert is_file(std.path.join(destination, "builds/hero-1.md"))? && is_file(std.path.join(destination, "builds/hero-13.md"))?
+        write_build_artifacts(destination, catalog)?
+        assert !path_exists(journal)?
+
+        // The program stopped after it moved the previous artifacts. The staged directory is complete.
+        let retained = std.path.join(root.path(), ".deadlock-artifacts.crash")
+        std.sys.Fs.make_dir_all(retained)?
+        write_build_artifacts(std.path.join(retained, "new"), catalog)?
+        std.sys.Fs.remove(std.path.join(retained, ".new.lock")) ?? ()
+        std.sys.Fs.rename(destination, std.path.join(retained, "previous"))?
+        let digest = deadlock.data.file_sha256(std.path.join(retained, "previous/$CATALOG_FILE"))?
+        let journal_text = """
+            {"schema_version":2,"destination":"artifacts","directory":".deadlock-artifacts.crash","had_previous":true,
+            "catalog_sha256":"$digest","previous_sha256":"$digest"}
+            """
+        write_json_text(journal, journal_text)?
+        assert error_text(try recover_artifacts(destination)) == ""
+        assert is_file(std.path.join(destination, CATALOG_FILE))?
+        assert !path_exists(retained)? && !path_exists(journal)?
+
+        let _ = verify_steps("artifact_transaction", 0, ["begin_staging", "write_journal", "install_from_journaled", "remove_retained", "remove_journal"])?
+        let _ = verify_steps("artifact_transaction", 1, ["begin_staging", "write_journal", "move_previous", "crash_after_journal", "recover_restore_previous"])?
+    }
+}
+
+test "e2e_steam_install" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, deadlock.duckdb.Native, deadlock.steam.NewName, deadlock.curl.Native } {
+        let root = std.test.TempDir.with_prefix("golden-install")?
+        defer root.close_quiet()
+        let listener = open_seed_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = seed_url(listener)?
+        let catalog_result = scope {
+            let task = fork { serve_seed(listener, SEED_PATCH_TITLE) }
+            let result = provide { deadlock.curl.CurlTransport } { try create_seeded_catalog(root.path(), "seeded-install", url) }
+            stop_seed(listener)
+            std.tasks.Task.join_ok(move task)
+            result
+        }
+        let catalog = (move catalog_result)?
+        let location = seed_cache_location(std.path.join(root.path(), "steam"))?
+        let original = read_bytes(location.cache_path)?
+        let state = std.path.join(root.path(), "state")
+        provide { RunningProcesses } {
+            assert error_text(try install_seeded_catalog(location, state, catalog, "SeedTester", 100)).contains("Deadlock is running")
+        }
+        assert read_bytes(location.cache_path)? == original
+        provide { StoppedProcesses } {
+            let result = install_seeded_catalog(location, state, catalog, "SeedTester", 100)?
+            assert result.changed && result.created == 13 && result.backup_directory.is_some()
+            let repeated = install_seeded_catalog(location, state, catalog, "SeedTester", 200)?
+            assert !repeated.changed && repeated.backup_directory.is_none()
+        }
+        let _ = verify_steps("steam_install", 0, [
+            "check_deadlock_initial", "verify_freshness", "prepare_update", "lock_and_verify_cache", "create_backup", "write_and_verify_temp",
+            "commit_replace",
+        ])?
+        let _ = verify_steps("steam_install", 1, ["check_deadlock_initial", "verify_freshness", "prepare_update", "lock_and_verify_cache", "finish_noop"])?
+    }
+}
+
+test "e2e_steam_restore" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, deadlock.duckdb.Native, deadlock.curl.Native, StoppedProcesses, deadlock.steam.NewName } {
+        provide { deadlock.steam.SystemFileMetadata, deadlock.curl.CurlTransport } {
+            let root = std.test.TempDir.with_prefix("golden-restore")?
+            defer root.close_quiet()
+            let seeded = seed_cache_location(std.path.join(root.path(), "steam"))?
+            let original = read_bytes(seeded.cache_path)?
+            let state = std.path.join(root.path(), "state")
+            let search = deadlock.steam.CacheSearch { account_id: .Some(SEED_ACCOUNT_ID), cache_path: .Some(seeded.cache_path.clone()) }
+            let location = deadlock.steam.discover_restore_location(search, root.path())?
+            assert error_text(try deadlock.steam.restore_latest(location, state)).contains("No valid installation backup")
+
+            let listener = open_seed_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let url = seed_url(listener)?
+            let catalog_result = scope {
+                let task = fork { serve_seed(listener, SEED_PATCH_TITLE) }
+                let result = try create_seeded_catalog(root.path(), "seeded-restore", url)
+                stop_seed(listener)
+                std.tasks.Task.join_ok(move task)
+                result
+            }
+            let catalog = (move catalog_result)?
+            let _ = install_seeded_catalog(location, state, catalog, "SeedTester", 100)?
+            assert read_bytes(location.cache_path)? != original
+            let restored = deadlock.steam.restore_latest(location, state)?
+            assert restored.recovery_backup_directory.is_some() && read_bytes(location.cache_path)? == original
+            let repeated = deadlock.steam.restore_latest(location, state)?
+            assert repeated.recovery_backup_directory.is_none()
+            std.sys.Fs.remove(location.cache_path)?
+            let recreated = deadlock.steam.restore_latest(location, state)?
+            assert recreated.recovery_backup_directory.is_none() && read_bytes(location.cache_path)? == original
+
+            let _ = verify_steps("steam_restore", 0, ["guard_and_lock", "select_valid_install_backup", "create_recovery_backup", "commit_restore_over_existing"])?
+            let _ = verify_steps("steam_restore", 1, ["guard_and_lock", "select_valid_install_backup", "finish_noop_matching"])?
+            let _ = verify_steps("steam_restore", 2, ["guard_and_lock", "select_valid_install_backup", "commit_restore_missing_cache"])?
+        }
+    }
+}
+
+/// Returns the exit code and the state of each stage.
+priv fn describe_freshness(artifacts: str, url: str, location: std.Result<deadlock.steam.CacheLocation, deadlock.data.Error>) -> str
+    needs { deadlock.input.HttpTransport, std.sys.Host } {
+    let report = provide { deadlock.data.Trace.Off } { build_freshness_report(artifacts, url, location) }
+    "${report.exit_code} ${std.text.join([stage.state.name() for stage in report.stages], " ")}"
+}
+
+priv fn check_seeded_status(root: str, url: str) -> deadlock.steam.CacheLocation
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, deadlock.steam.ProcessInspection, deadlock.steam.NewName, std.sys.Host, std.os.Libc, std.tasks.Tasks }
+    fails { deadlock.data.Error } {
+    let catalog = create_seeded_catalog(root, "seeded-status", url)?
+    let artifacts = std.path.join(root, "artifacts")
+    write_build_artifacts(artifacts, catalog)?
+    let location = try { seed_cache_location(std.path.join(root, "steam"))? } catch {
+        std.sys.IoError { .. } => fail deadlock.data.Error.new("Cannot write the seeded cache"),
+        problem => fail problem,
+    }
+    assert describe_freshness(artifacts, url, .Ok(location.clone())) == "2 current stale"
+    let _ = install_seeded_catalog(location, std.path.join(root, "state"), catalog, "CustomPersona", 100)?
+    let hash = deadlock.data.file_sha256(location.cache_path)?
+    assert describe_freshness(artifacts, url, .Ok(location.clone())) == "0 current current"
+    assert deadlock.data.file_sha256(location.cache_path)? == hash
+    location
+}
+
+test "e2e_freshness_status" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, deadlock.duckdb.Native, deadlock.steam.NewName, deadlock.curl.Native, StoppedProcesses } {
+        provide { deadlock.curl.CurlTransport } {
+            let root = std.test.TempDir.with_prefix("golden-status")?
+            defer root.close_quiet()
+            let artifacts = std.path.join(root.path(), "artifacts")
+            let listener = open_seed_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let url = seed_url(listener)?
+            let location_result = scope {
+                let task = fork { serve_seed(listener, SEED_PATCH_TITLE) }
+                let result = try check_seeded_status(root.path(), url)
+                stop_seed(listener)
+                std.tasks.Task.join_ok(move task)
+                result
+            }
+            let location = (move location_result)?
+            let (cached, uncached) = scope {
+                let task = fork { serve_seed(listener, "Next Balance Update") }
+                let cached = describe_freshness(artifacts, url, .Ok(location.clone()))
+                let uncached = describe_freshness(artifacts, url, .Err(deadlock.data.Error.new("No Steam cache")))
+                stop_seed(listener)
+                std.tasks.Task.join_ok(move task)
+                (cached, uncached)
+            }
+            assert cached == "2 stale current" && uncached == "1 stale unavailable"
+            let _ = verify_steps("freshness_status", 0, ["builds_current", "cache_current", "report_current"])?
+            let _ = verify_steps("freshness_status", 0, ["builds_stale", "cache_unavailable", "report_error"])?
+            let _ = verify_steps("freshness_status", 0, ["builds_current", "cache_stale", "report_sync_needed"])?
+        }
+    }
+}
+
+/// The output of one program run.
+priv struct ProgramOutput {
+    code: u8
+    out: str
+    err: str
+}
+
+/// Runs the program with its own output and only the given environment variables.
+priv fn run_isolated_program(variables: std.sys.EnvMap, arguments: [str]) -> ProgramOutput
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, deadlock.steam.NewName, std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(variables.clone()), std.sys.Stdio.Capture, deadlock.data.Trace.File, StoppedProcesses } {
+        provide { deadlock.steam.SystemFileMetadata } {
+            let result = try run_program(arguments)
+            let code: u8 = match result {
+                .Ok(value) => value,
+                .Err(problem) => {
+                    std.sys.Stdio.eprintln("Error: ${problem.message}")
+                    1
+                }
+            }
+            ProgramOutput { code, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+        }
+    }
+}
+
+/// Runs the program commands of the path. The result has the text of the first failure.
+priv fn check_seeded_program(root: str, url: str) -> str
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, deadlock.steam.NewName, std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    try {
+        run_seeded_program(root, url)?
+        ""
+    } catch {
+        std.sys.IoError { path, .. } => "File error: $path",
+        std.Malformed { .. } => "Malformed text",
+        deadlock.data.Error { message, .. } => message.clone(),
+    }
+}
+
+priv fn run_seeded_program(root: str, url: str)
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, deadlock.steam.NewName, std.sys.Host, std.os.Libc, std.tasks.Tasks }
+    fails { deadlock.data.Error, std.sys.IoError, std.Malformed } {
+    let home = std.path.join(root, "home")
+    let state = std.path.join(root, "xdg-state")
+    let _ = seed_run(std.path.join(state, "deadlock-build-sync/offline"), "seeded-cli", url)?
+    let location = seed_cache_location(std.path.join(home, ".local/share/Steam"))?
+    let original = read_bytes(location.cache_path)?
+    let artifacts = std.path.join(root, "artifacts")
+    let cache = location.cache_path.clone()
+    let variables = std.sys.EnvMap.from([("HOME", home.clone()), ("XDG_STATE_HOME", state.clone())])?
+    let synced = run_isolated_program(variables, [
+        "--trace", "stages", "sync", "--run-id", "seeded-cli", "--resume", "--artifacts", artifacts.clone(), "--cache-path", cache.clone(),
+        "--account-id", "7", "--persona", "CliTester", "--api-base-url", url.clone(),
+    ])
+    assert "${synced.code} ${synced.err}".starts_with("0 ")
+    let result = deadlock.data.parse_json(synced.out)?
+    assert member_at(result, "created") == .Unsigned(13) && member_at(result, "changed") == .Bool(true)
+    let trace = ""
+    for line in synced.err.lines() {
+        if line.starts_with("Trace: ") { trace = line[7..].clone() }
+    }
+    assert trace.starts_with(std.path.join(state, "deadlock-build-sync/traces/"))
+
+    let status = run_isolated_program(variables, [
+        "status", "--json", "--artifacts", artifacts.clone(), "--cache-path", cache.clone(), "--account-id", "7", "--api-base-url", url.clone(),
+    ])
+    assert "${status.code} ${status.err}" == "0 "
+
+    // The summary of a trace starts no trace, because a new trace removes old traces.
+    let traced = std.sys.EnvMap.from([("HOME", home.clone()), ("XDG_STATE_HOME", state.clone()), (TRACE_VARIABLE, "stages")])?
+    let before = std.sys.Fs.list(std.path.join(state, "deadlock-build-sync/traces"))?.len()
+    let summary = run_isolated_program(traced, ["trace-summary", trace.clone()])
+    assert "${summary.code} ${summary.err}" == "0 " && summary.out.contains("Command: sync")
+    assert path_exists(trace)? && std.sys.Fs.list(std.path.join(state, "deadlock-build-sync/traces"))?.len() == before
+
+    let restored = run_isolated_program(variables, ["restore", "--cache-path", cache.clone(), "--account-id", "7"])
+    assert restored.code == 0 && read_bytes(cache)? == original
+}
+
+test "e2e_cli_sync_and_trace" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, deadlock.duckdb.Native, deadlock.steam.NewName, deadlock.curl.Native } {
+        provide { deadlock.curl.CurlTransport } {
+            let root = std.test.TempDir.with_prefix("golden-program")?
+            defer root.close_quiet()
+            let listener = open_seed_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let url = seed_url(listener)?
+            let program_result = scope {
+                let task = fork { serve_seed(listener, SEED_PATCH_TITLE) }
+                let result = check_seeded_program(root.path(), url)
+                stop_seed(listener)
+                std.tasks.Task.join_ok(move task)
+                result
+            }
+            assert program_result == ""
+            let _ = verify_steps("cli_sync_and_trace", 0, [
+                "start_trace", "sync_pre_guard", "sync_generate_artifacts", "sync_post_guard", "sync_install_steam", "finish_trace_and_exit",
+            ])?
+            let _ = verify_steps("cli_sync_and_trace", 2, ["skip_trace_for_summary", "render_summary", "finish_trace_and_exit"])?
+        }
+    }
+}

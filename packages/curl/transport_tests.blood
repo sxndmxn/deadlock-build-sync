@@ -54,3 +54,25 @@ test "redirects and rate limits are responses" {
         assert limited is .Ok(response) && response.status == 429 && response.retry_after == .Some("86400")
     } }
 }
+
+test "a large body, an empty body, and a closed connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } { provide { CurlTransport } {
+        let body: Vec<u8> = []
+        for index in 0..300_000 { body.push((index % 251).to_u8()) }
+        assert exchange(Reply { status: "200 OK", body: body.clone() }, 300_000)? is .Ok(response) && response.body == body
+        assert exchange(Reply { status: "200 OK\r\nretry-after:  7 " }, 0)? is .Ok(response) && response.body.is_empty() && response.retry_after == .Some("7")
+        // The server closes the connection before the last chunk.
+        assert exchange(Reply { status: "200 OK\r\nTransfer-Encoding: chunked" }, 64)? is .Err(problem) && problem.failure == .Connection && !problem.message.is_empty()
+    } }
+}
+
+test "a refused connection and an unsafe scheme are final" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } { provide { CurlTransport } {
+        for url in ["http://127.0.0.1:1/", "file:///etc/hostname", "http://127.0.0.1/\0a"] {
+            let request = deadlock.input.HttpRequest {
+                url: url.clone(), headers: [], connect_timeout: std.time.seconds(5), total_timeout: std.time.seconds(5), maximum_body_bytes: 64,
+            }
+            assert (try deadlock.input.HttpTransport.get(request)) is .Err(problem) && problem.failure == .Other && !problem.message.is_empty()
+        }
+    } }
+}

@@ -3,9 +3,8 @@ Package {
     version: "0.2.0"
     deps: [Dep { name: "deadlock.input" }]
     ffi: Ffi {
-        symbols: ["deadlock_http_*"]
+        symbols: ["curl_*", "pthread_*", "calloc", "realloc", "free", "strlen", "memcpy", "deadlock_receive_body"]
         linux: Link {
-            c_sources: ["native/http_get.c"]
             libs: ["curl", "pthread"]
         }
     }

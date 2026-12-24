@@ -1,0 +1,43 @@
+// Writes the SQL files into a Blood source file, because Blood cannot include a file at build time.
+namespace deadlock.checks
+
+const ANALYSIS_DIRECTORY: str = "packages/analysis"
+const SQL_RESOURCES: str = "packages/analysis/sql_resources.blood"
+
+/// Returns the names and texts of the SQL files in one directory, in byte order.
+priv fn read_sql_files(root: str, directory: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let path = std.path.join(root, "$ANALYSIS_DIRECTORY/$directory")
+    let entries = std.sys.Fs.list(path) catch { problem => fail deadlock.data.io_error(problem) }
+    let names = [entry.name.clone() for entry in entries if entry.name.ends_with(".sql")]
+    names.sort()
+    let files: Vec<(str, str)> = []
+    for name in names { files.push((name[..name.len() - 4].clone(), read_file(path, name)?)) }
+    files
+}
+
+priv fn constant_text(name: str, text: str) -> str fails { deadlock.data.Error } {
+    if text.contains("\"##") { fail check_error("The SQL file $name contains the end mark of a Blood text.") }
+    "\nconst ${std.text.ascii_upper_str(name)}: str = r##\"$text\"##\n"
+}
+
+fn render_sql_resources(root: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let output = "// `blood run deadlock.checks.main -- sql-resources` writes this file. Change the files in sql, not this file.\nnamespace deadlock.analysis\n"
+    let extraction = read_sql_files(root, "sql/extract")?
+    for (name, text) in read_sql_files(root, "sql/builds")? { output.push(constant_text(name, text)?) }
+    for (name, text) in extraction { output.push(constant_text(name, text)?) }
+    output.push("\n/// The extraction SQL files in the order of their fingerprint.\n")
+    output.push("pub fn extraction_sql_files() -> Vec<(str, str)> {\n    [\n")
+    for (name, _) in extraction { output.push("        (\"sql/extract/$name.sql\", ${std.text.ascii_upper_str(name)}),\n") }
+    output.push("    ]\n}\n")
+    output
+}
+
+fn write_sql_resources(root: str) needs { std.sys.Fs, std.sys.Random } fails { deadlock.data.Error } {
+    deadlock.data.atomic_write(std.path.join(root, SQL_RESOURCES), render_sql_resources(root)?)?
+}
+
+fn check_sql_resources(root: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    if render_sql_resources(root)? != read_file(root, SQL_RESOURCES)? {
+        fail check_error("$SQL_RESOURCES does not match the SQL files. Fix: run blood run deadlock.checks.main -- sql-resources.")
+    }
+}

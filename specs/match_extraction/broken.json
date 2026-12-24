@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "path": "match_extraction",
+  "description": "Broken mutation that accepts --resume without verifying source fingerprints.",
+  "mutation": {
+    "kind": "replace_transition",
+    "transition": {
+      "name": "accept_resume",
+      "guard": {
+        "and": [
+          { "eq": ["mode", "resume"] },
+          { "eq": ["phase", "locked"] },
+          { "eq": ["manifest", "complete"] },
+          { "eq": ["sql_hash", "valid"] }
+        ]
+      },
+      "updates": { "phase": "resumed" }
+    }
+  },
+  "expected_violated_invariant": "resume_requires_valid_fingerprints_and_sql"
+}

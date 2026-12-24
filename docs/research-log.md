@@ -1285,6 +1285,35 @@ The weighted mean contrast was −0.022 ± 0.012.
 It removes an additional build with a contrast z of −2 or less and labels one with a contrast z of 2 or more as better.
 On `fresh-20261123`, the gate removed 3 of 37 selected additional builds: McGinnis (z = −3.6), Lash (−3.1), and Warden (−2.7). Five additional builds of Bebop, Ivy, and Kelvin tested better than their main build.
 
+## E42. CORE selection with a solver
+
+**Hypothesis.** A solver can select CORE items that predict match results better than selection in item score order.
+
+**Method.** An offline experiment used `microlp` 0.8.0 to maximize the total score of the owned items at each phase.
+It used the production item score, median spend limit, and 12-item limit.
+It kept positive-score items from the previous phase unless a selected upgrade used them as components.
+It excluded simultaneous ownership of an upgrade and its direct components.
+Each solve proved the maximum score within two seconds.
+
+Both selectors used the development matches to select items.
+The paired agreement model of E30 measured each selector's separate signal on held-out matches.
+An additional comparison fit one agreement model per selector.
+Each model fit on one half of the held-out matches and measured prediction error on the other half.
+Match ID parity defined the two halves.
+The comparison used the mean difference in log loss, a measure of prediction error. Lower loss is better.
+The October run used the item catalog available from the API when it downloaded the historical matches.
+
+**Decision rule.** Require lower held-out log loss on both patches before a production trial.
+
+**Result.** A positive loss difference favors the solver. The standard error groups observations by match.
+
+| Patch | Held-out states | Score order z | Solver z | Score order loss minus solver loss |
+| --- | ---: | ---: | ---: | ---: |
+| 2026-10-30 | 338,497 | 3.72 | 2.55 | −0.0000293 ± 0.0000293 |
+| 2026-11-05 | 678,156 | 7.70 | 3.99 | −0.0000561 ± 0.0000257 |
+
+**Decision.** Keep the production CORE selector. The solver added a separate signal, and score order gave lower prediction loss on both patches.
+
 ## E43. Inventory controls and purchase order on two patches
 
 **Hypothesis.** Production can apply the inventory limits and measured purchase timing on both patches while retaining every active hero.

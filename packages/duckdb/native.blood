@@ -1,0 +1,91 @@
+// The DuckDB C interface and the memory that it uses. Other packages do not read this memory.
+namespace deadlock.duckdb
+
+const STATE_SUCCESS: i32 = 0
+
+/// The functions of the DuckDB C interface. A `u64` is an opaque DuckDB handle or an address.
+pub shareable extern service Native {
+    /// Registers the JSON, Parquet, and core function extensions. A later call has no effect.
+    fn register_extensions() -> i32 = "duckdb_register_static_extensions";
+    fn create_config(output: u64) -> i32 = "duckdb_create_config";
+    fn set_config(config: u64, name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "duckdb_set_config";
+    fn destroy_config(config: u64) = "duckdb_destroy_config";
+    fn open(path: std.ffi.CStr, database: u64, config: u64, message: u64) -> i32 = "duckdb_open_ext";
+    fn close(database: u64) = "duckdb_close";
+    fn free(memory: u64) = "duckdb_free";
+    fn connect(database: u64, connection: u64) -> i32 = "duckdb_connect";
+    fn disconnect(connection: u64) = "duckdb_disconnect";
+    fn query(connection: u64, sql: std.ffi.CStr, result: u64) -> i32 = "duckdb_query";
+    fn extract_statements(connection: u64, sql: std.ffi.CStr, statements: u64) -> u64 = "duckdb_extract_statements";
+    fn extract_error(statements: u64) -> u64 = "duckdb_extract_statements_error";
+    fn prepare_extracted(connection: u64, statements: u64, index: u64, statement: u64) -> i32 = "duckdb_prepare_extracted_statement";
+    fn destroy_extracted(statements: u64) = "duckdb_destroy_extracted";
+    fn prepare_error(statement: u64) -> u64 = "duckdb_prepare_error";
+    fn destroy_prepare(statement: u64) = "duckdb_destroy_prepare";
+    fn execute_prepared(statement: u64, result: u64) -> i32 = "duckdb_execute_prepared";
+    fn result_error(result: u64) -> u64 = "duckdb_result_error";
+    fn destroy_result(result: u64) = "duckdb_destroy_result";
+    fn parameter_count(statement: u64) -> u64 = "duckdb_nparams";
+    fn parameter_index(statement: u64, index: u64, name: std.ffi.CStr) -> i32 = "duckdb_bind_parameter_index";
+    fn bind_text(statement: u64, index: u64, value: [u8]) -> i32 = "duckdb_bind_varchar_length";
+    fn bind_unsigned(statement: u64, index: u64, value: u64) -> i32 = "duckdb_bind_uint64";
+    fn bind_signed(statement: u64, index: u64, value: i64) -> i32 = "duckdb_bind_int64";
+    fn bind_boolean(statement: u64, index: u64, value: bool) -> i32 = "duckdb_bind_boolean";
+    /// The C parameter is a structure with one `int64_t`, which has the same register as the integer.
+    fn bind_timestamp(statement: u64, index: u64, microseconds: i64) -> i32 = "duckdb_bind_timestamp";
+    /// The C parameter is the `duckdb_result` structure of 48 bytes, passed by value. Blood 0.0.20
+    /// passes the address of a large structure, which is correct only for the 64-bit ARM convention.
+    /// The x86-64 convention reads the six words after the six integer registers. This declaration
+    /// supplies both: the address in the first register and the words of the structure on the stack.
+    fn fetch_chunk(
+        address: u64, register_2: u64, register_3: u64, register_4: u64, register_5: u64, register_6: u64,
+        word_1: u64, word_2: u64, word_3: u64, word_4: u64, word_5: u64, word_6: u64,
+    ) -> u64 = "duckdb_fetch_chunk";
+    fn destroy_chunk(chunk: u64) = "duckdb_destroy_data_chunk";
+    fn chunk_size(chunk: u64) -> u64 = "duckdb_data_chunk_get_size";
+    fn chunk_columns(chunk: u64) -> u64 = "duckdb_data_chunk_get_column_count";
+    fn chunk_vector(chunk: u64, column: u64) -> u64 = "duckdb_data_chunk_get_vector";
+    fn column_type(result: u64, column: u64) -> u32 = "duckdb_column_type";
+    fn vector_data(vector: u64) -> u64 = "duckdb_vector_get_data";
+    fn vector_validity(vector: u64) -> u64 = "duckdb_vector_get_validity";
+    fn vector_type(vector: u64) -> u64 = "duckdb_vector_get_column_type";
+    fn list_child(vector: u64) -> u64 = "duckdb_list_vector_get_child";
+    fn type_id(logical_type: u64) -> u32 = "duckdb_get_type_id";
+    fn destroy_type(logical_type: u64) = "duckdb_destroy_logical_type";
+    fn allocate(count: u64, size: u64) -> u64 = "calloc";
+    fn release(memory: u64) = "free";
+    fn text_length(text: u64) -> u64 = "strlen";
+    fn copy(@ptr mut output: [u8], source: u64, size: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut output: [u64], source: u64, size: u64) -> u64 = "memcpy";
+    fn copy_in(output: u64, @ptr source: [u64], size: u64) -> u64 = "memcpy";
+}
+
+/// Reads an unsigned value of 1 to 8 bytes.
+fn read_value(address: u64, size: u64) -> u64 needs { Native } {
+    let words: [u64; 1] = [0]
+    let _ = Native.copy_out(mut words, address, size)
+    words[0]
+}
+
+fn read_word(address: u64) -> u64 needs { Native } { read_value(address, 8) }
+
+fn write_word(address: u64, value: u64) needs { Native } { let _ = Native.copy_in(address, [value], 8) }
+
+fn copy_bytes(address: u64, length: u64) -> Vec<u8> needs { Native } {
+    let bytes: Vec<u8> = std.Vec.zeroed_u8(length)
+    if length > 0 { let _ = Native.copy(mut bytes, address, length) }
+    bytes
+}
+
+/// Copies a message of DuckDB before the next call can remove it.
+fn message_error(address: u64) -> Error needs { Native } {
+    if address == 0 { return Error { message: "Unknown DuckDB error" } }
+    Error { message: std.text.from_utf8_lossy(copy_bytes(address, Native.text_length(address))) }
+}
+
+/// Allocates words with the value zero, or stops the program. They keep one address, because DuckDB writes to them.
+fn allocate_words(count: u64) -> u64 needs { Native } {
+    let memory = Native.allocate(count, 8)
+    assert memory != 0
+    memory
+}

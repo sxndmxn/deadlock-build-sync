@@ -5,6 +5,7 @@ namespace deadlock.cli
 pub const CATALOG_FILE: str = "hero-builds.json"
 pub const MANIFEST_FILE: str = "artifact-sha256.json"
 const RETAINED_PREFIX: str = ".deadlock-artifacts."
+const JOURNAL_FIELDS: [str; 6] = ["schema_version", "destination", "directory", "catalog_sha256", "previous_sha256", "had_previous"]
 
 /// The lock of an artifact directory. Release it after use.
 pub linear struct ArtifactLock {
@@ -327,6 +328,9 @@ priv fn recover_pending_artifacts(destination: str) needs { std.sys.Fs } fails {
     let .Some(kind) = file_kind(journal)? else { return }
     if !(kind is .File) { fail deadlock.data.Error.new("Artifact recovery journal must be a regular file") }
     let record = deadlock.data.read_json(journal)?
+    for member in deadlock.data.object(record)? {
+        if !JOURNAL_FIELDS.any({ name => name == member.key }) { fail deadlock.data.Error.new("Artifact recovery journal has the unknown field ${member.key}") }
+    }
     let directory = deadlock.data.text(record, "directory")?.to_owned()
     let recorded: Option<bool> = if record.get("had_previous") is .Some(value) { value.as_bool() } else { .None }
     let .Some(had_previous) = recorded else { fail deadlock.data.Error.new("Artifact recovery journal has no previous-directory state") }

@@ -1,0 +1,106 @@
+// Builds the pinned DuckDB as a static library for packages/duckdb.
+// The source is the archive of the libduckdb-sys crate, which has the amalgamated DuckDB 2.0.0 sources.
+namespace deadlock.checks
+
+const ARCHIVE_NAME: str = "libduckdb-sys-1.20000.0"
+const ARCHIVE_SHA256: str = "ac1dcdcfde48e11bbd46112ed3b0423acd8c644413b3891e7be8104edce7fdda"
+const ARCHIVE_URL: str = "https://static.crates.io/crates/libduckdb-sys/libduckdb-sys-1.20000.0.crate"
+const LIBRARY_DIRECTORY: str = "packages/duckdb/native/lib"
+/// The Blood wrapper registers the extensions, so this C++ start code is not necessary.
+const REGISTRATION_SOURCE: str = "duckdb/extension/loader/static_extension_autoregister.cpp"
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    std.sys.write_text(path, text) catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+fn make_directory(path: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    std.sys.Fs.make_dir_all(path) catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+fn remove_directory(path: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? } } catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+/// The sources and the compiler options of the DuckDB manifest.
+struct DuckdbSources {
+    files: Vec<str>
+    options: Vec<str>
+}
+
+fn DuckdbSources.read(manifest: deadlock.data.Json, source: str) -> DuckdbSources fails { deadlock.data.Error } {
+    let options: Vec<str> = [
+        "-O3", "-fPIC", "-ffunction-sections", "-fdata-sections", "-std=c++17", "-w", "-DNDEBUG", "-DDUCKDB_VERSION=\"v2.0.0\"",
+        "-DDUCKDB_EXTENSION_AUTOINSTALL_DEFAULT=1", "-DDUCKDB_EXTENSION_AUTOLOAD_DEFAULT=1",
+    ]
+    let parts: Vec<deadlock.data.Json> = [deadlock.data.field(manifest, "base")?.to_owned()]
+    for extension in deadlock.data.object(deadlock.data.field(manifest, "extensions")?)? {
+        options.push("-DDUCKDB_EXTENSION_${std.text.ascii_upper_str(extension.key)}_LINKED=1")
+        parts.push(extension.value.clone())
+    }
+    let files: std.BTreeSet<str> = std.BTreeSet.new()
+    let directories: std.BTreeSet<str> = std.BTreeSet.new()
+    for part in parts {
+        for name in read_texts(deadlock.data.field(part, "cpp_files")?)? {
+            if name != REGISTRATION_SOURCE { let _ = files.insert(name.clone()) }
+        }
+        for name in read_texts(deadlock.data.field(part, "include_dirs")?)? { let _ = directories.insert(name.clone()) }
+    }
+    for directory in directories.to_vec_cloned() { options.push("-I$source/$directory") }
+    DuckdbSources { files: files.to_vec_cloned(), options }
+}
+
+/// Returns the object names in the order of the sources.
+priv fn compile_sources(work: str, sources: DuckdbSources, compiler: str, jobs: u64) -> Vec<str> needs { std.sys.Process } fails { deadlock.data.Error } {
+    let commands: Vec<std.sys.Command> = []
+    let objects: Vec<str> = []
+    for file in sources.files {
+        let object = "objects/${file.replace("/", "_")}.o"
+        let arguments = sources.options.clone()
+        for argument in ["-c", file.clone(), "-o", object.clone()] { arguments.push(argument.clone()) }
+        commands.push(make_command(work, compiler, arguments))
+        objects.push(object)
+    }
+    let outputs = std.sys.run_batch(commands, jobs) catch { std.sys.IoError { .. } => fail check_error("Cannot start $compiler. Fix: install a C++ compiler.") }
+    for index in 0..outputs.len() {
+        if !is_success(outputs[index]) { fail check_error("$compiler failed for ${sources.files[index]}.\n${outputs[index].stderr}") }
+    }
+    objects
+}
+
+/// `DUCKDB_ARCHIVE` selects a local copy of the archive. `DUCKDB_JOBS` limits the parallel compilers.
+fn build_duckdb(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let library = std.path.join(root, LIBRARY_DIRECTORY)
+    let stamp = std.path.join(library, "source.sha256")
+    if has_file(root, "$LIBRARY_DIRECTORY/source.sha256")? && read_file(library, "source.sha256")?.trim() == ARCHIVE_SHA256 {
+        print_line("DuckDB is ready: $library")?
+        return
+    }
+    let work = std.path.join(root, "target/duckdb")
+    make_directory(work)?
+    make_directory(library)?
+    let archive = std.sys.Env.var("DUCKDB_ARCHIVE") ?? std.path.join(work, "$ARCHIVE_NAME.crate")
+    if !has_file("", archive)? {
+        show_command(work, "curl", ["--fail", "--location", "--proto", "=https", "--output", "$archive.part", ARCHIVE_URL])?
+        std.sys.Fs.rename("$archive.part", archive) catch { problem => fail deadlock.data.io_error(problem) }
+    }
+    if deadlock.data.file_sha256(archive)? != ARCHIVE_SHA256 { fail check_error("The DuckDB archive has another digest. Fix: remove $archive and try again.") }
+    show_command(work, "tar", ["-xzf", archive.clone(), "$ARCHIVE_NAME/duckdb.tar.gz"])?
+    show_command(work, "tar", ["-xzf", "$ARCHIVE_NAME/duckdb.tar.gz"])?
+    let source = std.path.join(work, "duckdb")
+    let sources = DuckdbSources.read(deadlock.data.parse_json(read_file(source, "manifest.json")?)?, source)?
+    let objects = std.path.join(work, "objects")
+    remove_directory(objects)?
+    make_directory(objects)?
+    let jobs = if std.sys.Env.var("DUCKDB_JOBS") is .Some(text) {
+        std.num.parse_u64(text) catch { _ => fail check_error("DUCKDB_JOBS must be a positive number.") }
+    } else { std.tasks.Tasks.width() }
+    print_line("DuckDB has ${sources.files.len()} source files. $jobs compilers run.")?
+    let archive_arguments: Vec<str> = ["rcs", "libduckdb.a"]
+    for object in compile_sources(work, sources, std.sys.Env.var("CXX") ?? "c++", std.num.max(jobs, 1))? { archive_arguments.push(object.clone()) }
+    show_command(work, "ar", archive_arguments)?
+    // The stamp is the last write, so an incomplete library has no stamp.
+    std.sys.Fs.rename(std.path.join(work, "libduckdb.a"), std.path.join(library, "libduckdb.a")) catch { problem => fail deadlock.data.io_error(problem) }
+    write_file(stamp, "$ARCHIVE_SHA256\n")?
+    remove_directory(work)?
+    print_line("DuckDB is ready: $library")?
+}

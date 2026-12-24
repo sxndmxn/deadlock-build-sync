@@ -6,6 +6,20 @@ The project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+Put the original Steam cache back after a failed installation. If the recovery also fails, the error names the cache and the backup to check.
+Specify the seven golden paths as state machines in `specs`. A model checker, an end-to-end test, and a hostile input test verify each path.
+Enforce the four decision records in `docs/adr` with the guard and drift lock checks.
+
+### Fixed
+
+Do not create a run directory when a resume names a run that does not exist.
+Do not start a new trace for `trace-summary`, because a new trace can remove an old one.
+Refuse an artifact recovery journal with an unknown field, and an API address with a fragment.
+Accept a space between the date and the time of a timestamp.
+State that no installation backup exists when a restore has no backup directory.
+
 ### Changed
 
 Read the match data from the Vortex files that `v2/manifest.json` lists. The data provider removed the DuckLake catalog on 2026-12-20.
@@ -18,7 +32,9 @@ Use catalog schema 14 with method `purchase-windows-v3`. Schema 13 and earlier c
 
 Rewrite the command, the analysis, the Steam cache code, and the research program in Blood 0.0.20. The options, the file formats, the exit codes, and the build method stay the same.
 Use the libcurl system library and its certificate store for HTTPS requests. The texts of connection errors differ from version 0.2.0.
-Build DuckDB 2.0.0 from a pinned source archive with `scripts/build_duckdb.sh`.
+Build DuckDB 2.0.0 from a pinned source archive with `blood run deadlock.checks.main -- build-duckdb`.
+Call libcurl and DuckDB from Blood. The repository has no C files.
+Replace the shell scripts with the Blood program `deadlock.checks`. Only `scripts/install_blood.sh` remains.
 
 Test each additional build against the main build of its hero on held-out matches. Remove an additional build that tests worse, with a contrast z of −2 or less (E39, E41).
 Mark the BEST build of a hero with several builds. Its Steam title starts with `BEST`.

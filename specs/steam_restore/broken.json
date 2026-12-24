@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "path": "steam_restore",
+  "description": "Broken mutation that overwrites a differing existing Steam cache without first creating a recovery backup.",
+  "mutation": {
+    "kind": "add_transition",
+    "transition": {
+      "name": "unsafe_overwrite_without_backup",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "backup_selected"] },
+          { "eq": ["current_cache", "different"] },
+          { "eq": ["deadlock", "stopped"] }
+        ]
+      },
+      "updates": { "phase": "restored", "cache_state": "restored", "lock": "free" }
+    }
+  },
+  "expected_violated_invariant": "existing_cache_backed_up_before_overwrite"
+}

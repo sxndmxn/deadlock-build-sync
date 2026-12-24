@@ -79,6 +79,8 @@ priv fn read_candidate(directory: str, location: CacheLocation, is_specified: bo
     .Some(BackupCandidate { created, directory: directory.clone(), digest: manifest.cache_sha256.clone() })
 }
 
+priv fn missing_backup() -> deadlock.data.Error { deadlock.data.Error.new("No valid installation backup exists for this destination") }
+
 /// Returns the complete backup of this destination with the latest creation time.
 priv fn latest_backup(location: CacheLocation, state_directory: str, backup_id: Option<str>) -> BackupSource
     needs { std.sys.Fs, std.sys.Stdio } fails { deadlock.data.Error } {
@@ -88,7 +90,13 @@ priv fn latest_backup(location: CacheLocation, state_directory: str, backup_id: 
         }
     }
     let parent = backup_directory(state_directory, location)
-    let entries = try { std.sys.Fs.list(parent)? } catch { problem => fail deadlock.data.io_error(problem) }
+    let entries = try { std.sys.Fs.list(parent)? } catch {
+        problem => {
+            // An account without an installation has no backup directory.
+            if problem.kind is .NotFound { fail missing_backup() }
+            fail deadlock.data.io_error(problem)
+        }
+    }
     let candidates: Vec<BackupCandidate> = []
     for entry in entries {
         if backup_id is .Some(identifier) { if identifier != entry.name { continue } }
@@ -116,5 +124,5 @@ priv fn latest_backup(location: CacheLocation, state_directory: str, backup_id: 
             .Err(problem) => std.sys.Stdio.eprintln("Skipping invalid backup ${candidate.directory}: ${problem.message}"),
         }
     }
-    fail deadlock.data.Error.new("No valid installation backup exists for this destination")
+    fail missing_backup()
 }

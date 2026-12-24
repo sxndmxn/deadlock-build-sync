@@ -1,0 +1,291 @@
+{
+  "schema_version": 1,
+  "path": "steam_install",
+  "description": "Formal state machine for guarded Steam hero build cache installation with process checks, freshness checks, backup-before-write, user data preservation, and automatic recovery of the original cache.",
+  "variables": {
+    "phase": [
+      "init",
+      "guard1_passed",
+      "freshness_verified",
+      "update_prepared",
+      "locked_verified",
+      "backed_up",
+      "temp_verified",
+      "replaced",
+      "done_noop",
+      "aborted",
+      "replace_failed",
+      "recovered",
+      "recovery_refused"
+    ],
+    "deadlock": ["stopped", "running"],
+    "freshness": ["fresh", "stale"],
+    "changed": ["no", "yes"],
+    "lock": ["free", "held"],
+    "backup": ["none", "complete"],
+    "temp_valid": ["no", "yes"],
+    "cache": ["original", "replaced", "foreign"],
+    "user_data": ["intact", "lost"]
+  },
+  "initial_states": [
+    {
+      "phase": "init",
+      "deadlock": "stopped",
+      "freshness": "fresh",
+      "changed": "yes",
+      "lock": "free",
+      "backup": "none",
+      "temp_valid": "no",
+      "cache": "original",
+      "user_data": "intact"
+    },
+    {
+      "phase": "init",
+      "deadlock": "stopped",
+      "freshness": "fresh",
+      "changed": "no",
+      "lock": "free",
+      "backup": "none",
+      "temp_valid": "no",
+      "cache": "original",
+      "user_data": "intact"
+    },
+    {
+      "phase": "init",
+      "deadlock": "running",
+      "freshness": "fresh",
+      "changed": "yes",
+      "lock": "free",
+      "backup": "none",
+      "temp_valid": "no",
+      "cache": "original",
+      "user_data": "intact"
+    },
+    {
+      "phase": "init",
+      "deadlock": "stopped",
+      "freshness": "stale",
+      "changed": "yes",
+      "lock": "free",
+      "backup": "none",
+      "temp_valid": "no",
+      "cache": "original",
+      "user_data": "intact"
+    }
+  ],
+  "transitions": [
+    {
+      "name": "env_deadlock_starts",
+      "guard": {
+        "and": [
+          { "eq": ["deadlock", "stopped"] },
+          { "in": ["phase", ["guard1_passed", "freshness_verified", "update_prepared", "locked_verified", "backed_up", "temp_verified", "replace_failed"]] }
+        ]
+      },
+      "updates": { "deadlock": "running" }
+    },
+    {
+      "name": "check_deadlock_initial",
+      "guard": { "and": [{ "eq": ["phase", "init"] }, { "eq": ["deadlock", "stopped"] }] },
+      "updates": { "phase": "guard1_passed" }
+    },
+    {
+      "name": "abort_deadlock_initial",
+      "guard": { "and": [{ "eq": ["phase", "init"] }, { "eq": ["deadlock", "running"] }] },
+      "updates": { "phase": "aborted" }
+    },
+    {
+      "name": "verify_freshness",
+      "guard": { "and": [{ "eq": ["phase", "guard1_passed"] }, { "eq": ["freshness", "fresh"] }] },
+      "updates": { "phase": "freshness_verified" }
+    },
+    {
+      "name": "abort_stale_catalog",
+      "guard": { "and": [{ "eq": ["phase", "guard1_passed"] }, { "eq": ["freshness", "stale"] }] },
+      "updates": { "phase": "aborted" }
+    },
+    {
+      "name": "prepare_update",
+      "guard": { "eq": ["phase", "freshness_verified"] },
+      "updates": { "phase": "update_prepared", "user_data": "intact" }
+    },
+    {
+      "name": "lock_and_verify_cache",
+      "guard": { "and": [{ "eq": ["phase", "update_prepared"] }, { "eq": ["deadlock", "stopped"] }] },
+      "updates": { "phase": "locked_verified", "lock": "held" }
+    },
+    {
+      "name": "abort_deadlock_before_lock",
+      "guard": { "and": [{ "eq": ["phase", "update_prepared"] }, { "eq": ["deadlock", "running"] }] },
+      "updates": { "phase": "aborted" }
+    },
+    {
+      "name": "finish_noop",
+      "guard": { "and": [{ "eq": ["phase", "locked_verified"] }, { "eq": ["changed", "no"] }] },
+      "updates": { "phase": "done_noop", "lock": "free" }
+    },
+    {
+      "name": "create_backup",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "locked_verified"] },
+          { "eq": ["changed", "yes"] },
+          { "eq": ["lock", "held"] }
+        ]
+      },
+      "updates": { "phase": "backed_up", "backup": "complete" }
+    },
+    {
+      "name": "write_and_verify_temp",
+      "guard": { "and": [{ "eq": ["phase", "backed_up"] }, { "eq": ["backup", "complete"] }] },
+      "updates": { "phase": "temp_verified", "temp_valid": "yes" }
+    },
+    {
+      "name": "commit_replace",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "temp_verified"] },
+          { "eq": ["deadlock", "stopped"] },
+          { "eq": ["lock", "held"] },
+          { "eq": ["backup", "complete"] },
+          { "eq": ["temp_valid", "yes"] }
+        ]
+      },
+      "updates": { "phase": "replaced", "cache": "replaced", "lock": "free" }
+    },
+    {
+      "name": "abort_deadlock_before_replace",
+      "guard": { "and": [{ "eq": ["phase", "temp_verified"] }, { "eq": ["deadlock", "running"] }] },
+      "updates": { "phase": "aborted", "lock": "free" }
+    },
+    {
+      "name": "fail_before_exchange",
+      "guard": { "eq": ["phase", "temp_verified"] },
+      "updates": { "phase": "replace_failed" }
+    },
+    {
+      "name": "fail_after_exchange",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "temp_verified"] },
+          { "eq": ["deadlock", "stopped"] },
+          { "eq": ["lock", "held"] },
+          { "eq": ["backup", "complete"] },
+          { "eq": ["temp_valid", "yes"] }
+        ]
+      },
+      "updates": { "phase": "replace_failed", "cache": "replaced" }
+    },
+    {
+      "name": "env_other_program_writes_cache",
+      "guard": { "and": [{ "eq": ["phase", "replace_failed"] }, { "ne": ["cache", "foreign"] }] },
+      "updates": { "cache": "foreign" }
+    },
+    {
+      "name": "keep_original_after_failure",
+      "guard": { "and": [{ "eq": ["phase", "replace_failed"] }, { "eq": ["cache", "original"] }] },
+      "updates": { "phase": "recovered", "lock": "free" }
+    },
+    {
+      "name": "restore_original_after_failure",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "replace_failed"] },
+          { "eq": ["cache", "replaced"] },
+          { "eq": ["deadlock", "stopped"] },
+          { "eq": ["lock", "held"] }
+        ]
+      },
+      "updates": { "phase": "recovered", "cache": "original", "lock": "free" }
+    },
+    {
+      "name": "refuse_recovery",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "replace_failed"] },
+          { "or": [{ "eq": ["cache", "foreign"] }, { "and": [{ "eq": ["cache", "replaced"] }, { "eq": ["deadlock", "running"] }] }] }
+        ]
+      },
+      "updates": { "phase": "recovery_refused", "lock": "free" }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "replace_requires_backup",
+      "expr": { "implies": [{ "eq": ["cache", "replaced"] }, { "eq": ["backup", "complete"] }] }
+    },
+    {
+      "name": "replace_requires_fresh_catalog",
+      "expr": { "implies": [{ "eq": ["cache", "replaced"] }, { "eq": ["freshness", "fresh"] }] }
+    },
+    {
+      "name": "user_data_always_intact",
+      "expr": { "eq": ["user_data", "intact"] }
+    },
+    {
+      "name": "noop_never_backs_up_or_writes",
+      "expr": {
+        "implies": [
+          { "eq": ["phase", "done_noop"] },
+          { "and": [{ "eq": ["backup", "none"] }, { "eq": ["cache", "original"] }] }
+        ]
+      }
+    },
+    {
+      "name": "recovered_cache_is_original",
+      "expr": { "implies": [{ "eq": ["phase", "recovered"] }, { "eq": ["cache", "original"] }] }
+    },
+    {
+      "name": "refused_recovery_keeps_backup",
+      "expr": { "implies": [{ "eq": ["phase", "recovery_refused"] }, { "eq": ["backup", "complete"] }] }
+    }
+  ],
+  "transition_invariants": [
+    {
+      "name": "commit_replace_requires_stopped_and_verified",
+      "when_action": "commit_replace",
+      "expr": {
+        "and": [
+          { "prev_eq": ["deadlock", "stopped"] },
+          { "prev_eq": ["lock", "held"] },
+          { "prev_eq": ["backup", "complete"] },
+          { "prev_eq": ["temp_valid", "yes"] }
+        ]
+      }
+    },
+    {
+      "name": "recovery_requires_stopped_and_own_bytes",
+      "when_action": "restore_original_after_failure",
+      "expr": {
+        "and": [
+          { "prev_eq": ["deadlock", "stopped"] },
+          { "prev_eq": ["lock", "held"] },
+          { "prev_eq": ["cache", "replaced"] },
+          { "prev_eq": ["backup", "complete"] }
+        ]
+      }
+    }
+  ],
+  "required_reachable": [
+    {
+      "name": "install_completed",
+      "expr": { "and": [{ "eq": ["phase", "replaced"] }, { "eq": ["cache", "replaced"] }, { "eq": ["backup", "complete"] }] }
+    },
+    {
+      "name": "idempotent_noop_completed",
+      "expr": { "eq": ["phase", "done_noop"] }
+    },
+    {
+      "name": "aborted_when_deadlock_runs",
+      "expr": { "and": [{ "eq": ["phase", "aborted"] }, { "eq": ["cache", "original"] }] }
+    },
+    {
+      "name": "original_cache_recovered",
+      "expr": { "eq": ["phase", "recovered"] }
+    },
+    {
+      "name": "other_program_cache_kept",
+      "expr": { "and": [{ "eq": ["phase", "recovery_refused"] }, { "eq": ["cache", "foreign"] }] }
+    }
+  ]
+}

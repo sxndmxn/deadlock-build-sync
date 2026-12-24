@@ -1,0 +1,446 @@
+// The model checker of the golden paths. It reads the state machines in the `specs` directory.
+namespace deadlock.cli
+
+/// The value of each variable of a state machine.
+struct ModelState {
+    values: std.BTreeMap<str, str>
+}
+
+priv enum Expression {
+    Equal(str, str)
+    NotEqual(str, str)
+    Member(str, Vec<str>)
+    PreviousEqual(str, str)
+    NextEqual(str, str)
+    All(Vec<Expression>)
+    Any(Vec<Expression>)
+    /// The list has one expression.
+    Not(Vec<Expression>)
+    /// The list has the condition and the conclusion.
+    Implies(Vec<Expression>)
+}
+
+priv struct ModelTransition {
+    name: str
+    guard: Expression
+    updates: std.BTreeMap<str, str>
+}
+
+/// A state invariant or a goal.
+priv struct NamedPredicate {
+    name: str
+    expression: Expression
+}
+
+priv struct TransitionInvariant {
+    name: str
+    when_action: str
+    expression: Expression
+}
+
+struct ModelSpec {
+    schema_version: u64
+    path: str
+    description: str
+    variables: std.BTreeMap<str, Vec<str>>
+    initial_states: Vec<ModelState>
+    transitions: Vec<ModelTransition>
+    invariants: Vec<NamedPredicate>
+    transition_invariants: Vec<TransitionInvariant>
+    required_reachable: Vec<NamedPredicate>
+}
+
+/// A change that must make the model checker find a violation.
+priv struct BrokenConfig {
+    schema_version: u64
+    path: str
+    description: str
+    replaces: bool
+    transition: ModelTransition
+    expected_violated_invariant: str
+}
+
+priv struct Violation {
+    invariant: str
+    trace: Vec<str>
+}
+
+priv struct Exploration {
+    states: u64
+    transitions: u64
+    violation: Option<Violation> = .None
+    missing_goals: Vec<str> = []
+}
+
+priv fn model_error(message: str) -> deadlock.data.Error { deadlock.data.Error.new(message) }
+
+/// Reads the text fields of a JSON object. Each member must be a text.
+priv fn read_assignments(value: deadlock.data.Json) -> std.BTreeMap<str, str> fails { deadlock.data.Error } {
+    let result: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for member in deadlock.data.object(value)? {
+        let .Some(text) = member.value.as_text() else { fail model_error("Invalid value of ${member.key}") }
+        result.insert(member.key.clone(), text.to_owned())
+    }
+    result
+}
+
+priv fn read_texts(value: deadlock.data.Json) -> Vec<str> fails { deadlock.data.Error } {
+    let result: Vec<str> = []
+    for item in deadlock.data.array(value)? {
+        let .Some(text) = item.as_text() else { fail model_error("Expected a list of texts") }
+        result.push(text.to_owned())
+    }
+    result
+}
+
+/// Reads the variable and the value of a comparison.
+priv fn read_pair(value: deadlock.data.Json) -> (str, str) fails { deadlock.data.Error } {
+    let texts = read_texts(value)?
+    if texts.len() != 2 { fail model_error("A comparison requires a variable and a value") }
+    (texts[0].clone(), texts[1].clone())
+}
+
+priv fn read_expressions(value: deadlock.data.Json) -> Vec<Expression> fails { deadlock.data.Error } {
+    let result: Vec<Expression> = []
+    for item in deadlock.data.array(value)? { result.push(Expression.read(item)?) }
+    result
+}
+
+priv fn Expression.read(value: deadlock.data.Json) -> Expression fails { deadlock.data.Error } {
+    let members = deadlock.data.object(value)?
+    if members.len() != 1 { fail model_error("An expression requires exactly one operator") }
+    let operand = members[0].value
+    match members[0].key {
+        "eq" => {
+            let (name, expected) = read_pair(operand)?
+            .Equal(name, expected)
+        }
+        "ne" => {
+            let (name, expected) = read_pair(operand)?
+            .NotEqual(name, expected)
+        }
+        "prev_eq" => {
+            let (name, expected) = read_pair(operand)?
+            .PreviousEqual(name, expected)
+        }
+        "next_eq" => {
+            let (name, expected) = read_pair(operand)?
+            .NextEqual(name, expected)
+        }
+        "in" => {
+            let parts = deadlock.data.array(operand)?
+            if parts.len() != 2 { fail model_error("The operator in requires a variable and a list") }
+            let .Some(name) = parts[0].as_text() else { fail model_error("The operator in requires a variable") }
+            .Member(name.to_owned(), read_texts(parts[1])?)
+        }
+        "and" => .All(read_expressions(operand)?),
+        "or" => .Any(read_expressions(operand)?),
+        "not" => .Not([Expression.read(operand)?]),
+        "implies" => {
+            let parts = read_expressions(operand)?
+            if parts.len() != 2 { fail model_error("The operator implies requires two expressions") }
+            .Implies(move parts)
+        }
+        unknown => fail model_error("Unknown operator: $unknown"),
+    }
+}
+
+priv fn read_transition(value: deadlock.data.Json) -> ModelTransition fails { deadlock.data.Error } {
+    deadlock.data.reject_unknown_fields(value, ["name", "guard", "updates"])?
+    ModelTransition {
+        name: deadlock.data.text(value, "name")?.to_owned(),
+        guard: Expression.read(deadlock.data.field(value, "guard")?)?,
+        updates: read_assignments(deadlock.data.field(value, "updates")?)?,
+    }
+}
+
+priv fn read_predicates(value: deadlock.data.Json) -> Vec<NamedPredicate> fails { deadlock.data.Error } {
+    let result: Vec<NamedPredicate> = []
+    for row in deadlock.data.array(value)? {
+        deadlock.data.reject_unknown_fields(row, ["name", "expr"])?
+        result.push(NamedPredicate {
+            name: deadlock.data.text(row, "name")?.to_owned(),
+            expression: Expression.read(deadlock.data.field(row, "expr")?)?,
+        })
+    }
+    result
+}
+
+fn ModelSpec.read(value: deadlock.data.Json) -> ModelSpec fails { deadlock.data.Error } {
+    deadlock.data.reject_unknown_fields(value, [
+        "schema_version", "path", "description", "variables", "initial_states", "transitions", "invariants",
+        "transition_invariants", "required_reachable",
+    ])?
+    let variables: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for member in deadlock.data.object(deadlock.data.field(value, "variables")?)? {
+        variables.insert(member.key.clone(), read_texts(member.value)?)
+    }
+    let initial_states: Vec<ModelState> = []
+    for row in deadlock.data.array(deadlock.data.field(value, "initial_states")?)? {
+        initial_states.push(ModelState { values: read_assignments(row)? })
+    }
+    let transitions: Vec<ModelTransition> = []
+    for row in deadlock.data.array(deadlock.data.field(value, "transitions")?)? { transitions.push(read_transition(row)?) }
+    let transition_invariants: Vec<TransitionInvariant> = []
+    for row in deadlock.data.array(deadlock.data.field(value, "transition_invariants")?)? {
+        deadlock.data.reject_unknown_fields(row, ["name", "when_action", "expr"])?
+        transition_invariants.push(TransitionInvariant {
+            name: deadlock.data.text(row, "name")?.to_owned(),
+            when_action: deadlock.data.text(row, "when_action")?.to_owned(),
+            expression: Expression.read(deadlock.data.field(row, "expr")?)?,
+        })
+    }
+    let spec = ModelSpec {
+        schema_version: deadlock.data.integer(value, "schema_version")?,
+        path: deadlock.data.text(value, "path")?.to_owned(),
+        description: deadlock.data.text(value, "description")?.to_owned(),
+        variables: move variables,
+        initial_states: move initial_states,
+        transitions: move transitions,
+        invariants: read_predicates(deadlock.data.field(value, "invariants")?)?,
+        transition_invariants: move transition_invariants,
+        required_reachable: read_predicates(deadlock.data.field(value, "required_reachable")?)?,
+    }
+    spec.validate()?
+    spec
+}
+
+priv fn load_spec(path_id: str) -> ModelSpec needs { std.sys.Fs } fails { deadlock.data.Error } {
+    ModelSpec.read(deadlock.data.read_json("specs/$path_id/spec.json")?)?
+}
+
+priv fn load_broken_config(path_id: str) -> BrokenConfig needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let value = deadlock.data.read_json("specs/$path_id/broken.json")?
+    deadlock.data.reject_unknown_fields(value, ["schema_version", "path", "description", "mutation", "expected_violated_invariant"])?
+    let mutation = deadlock.data.field(value, "mutation")?
+    deadlock.data.reject_unknown_fields(mutation, ["kind", "transition"])?
+    let kind = deadlock.data.text(mutation, "kind")?
+    if kind != "replace_transition" && kind != "add_transition" { fail model_error("Unknown mutation: $kind") }
+    let broken = BrokenConfig {
+        schema_version: deadlock.data.integer(value, "schema_version")?,
+        path: deadlock.data.text(value, "path")?.to_owned(),
+        description: deadlock.data.text(value, "description")?.to_owned(),
+        replaces: kind == "replace_transition",
+        transition: read_transition(deadlock.data.field(mutation, "transition")?)?,
+        expected_violated_invariant: deadlock.data.text(value, "expected_violated_invariant")?.to_owned(),
+    }
+    if broken.schema_version != 1 || broken.path != path_id || broken.description.trim().is_empty() {
+        fail model_error("Broken config for $path_id has invalid metadata")
+    }
+    broken
+}
+
+priv fn ModelSpec.check_value(spec: ModelSpec, name: str, value: str) fails { deadlock.data.Error } {
+    let .Some(domain) = spec.variables.get_view(name) else { fail model_error("Unknown variable $name in spec ${spec.path}") }
+    if !domain.contains(value) { fail model_error("Value $value is outside the domain of $name in spec ${spec.path}") }
+}
+
+priv fn ModelSpec.check_state(spec: ModelSpec, state: ModelState) fails { deadlock.data.Error } {
+    if state.values.len() != spec.variables.len() { fail model_error("A state in spec ${spec.path} does not assign all variables") }
+    state.values.for_each { name, value => spec.check_value(name, value)? }
+}
+
+/// Checks the variables and values. Only a transition invariant can compare the previous and the next state.
+priv fn ModelSpec.check_expression(spec: ModelSpec, expression: Expression, has_next: bool) fails { deadlock.data.Error } {
+    match expression {
+        .Equal(name, value) => spec.check_value(name, value)?,
+        .NotEqual(name, value) => spec.check_value(name, value)?,
+        .Member(name, values) => for value in values { spec.check_value(name, value)? },
+        .PreviousEqual(name, value) => {
+            if !has_next { fail model_error("prev_eq requires a transition invariant") }
+            spec.check_value(name, value)?
+        }
+        .NextEqual(name, value) => {
+            if !has_next { fail model_error("next_eq requires a transition invariant") }
+            spec.check_value(name, value)?
+        }
+        .All(parts) => for part in parts { spec.check_expression(part, has_next)? },
+        .Any(parts) => for part in parts { spec.check_expression(part, has_next)? },
+        .Not(parts) => for part in parts { spec.check_expression(part, has_next)? },
+        .Implies(parts) => for part in parts { spec.check_expression(part, has_next)? },
+    }
+}
+
+priv fn ModelSpec.validate(spec: ModelSpec) fails { deadlock.data.Error } {
+    if spec.schema_version != 1 || spec.path.trim().is_empty() || spec.description.trim().is_empty() || spec.variables.is_empty()
+        || spec.initial_states.is_empty() || spec.transitions.is_empty() || spec.invariants.is_empty() || spec.required_reachable.is_empty() {
+        fail model_error("Spec ${spec.path} lacks required sections of the model")
+    }
+    spec.variables.for_each { name, domain =>
+        if domain.is_empty() { fail model_error("Variable $name in spec ${spec.path} has an empty domain") }
+    }
+    for state in spec.initial_states { spec.check_state(state)? }
+    for transition in spec.transitions {
+        spec.check_expression(transition.guard, false)?
+        transition.updates.for_each { name, value => spec.check_value(name, value)? }
+    }
+    for invariant in spec.invariants { spec.check_expression(invariant.expression, false)? }
+    for invariant in spec.transition_invariants { spec.check_expression(invariant.expression, true)? }
+    for goal in spec.required_reachable { spec.check_expression(goal.expression, false)? }
+}
+
+fn ModelState.get(state: ModelState, name: str) -> str fails { deadlock.data.Error } {
+    let .Some(value) = state.values.get_cloned(name) else { fail model_error("The state lacks variable $name") }
+    value
+}
+
+/// Returns the state as one text. Equal states have equal texts.
+priv fn ModelState.describe(state: ModelState) -> str {
+    let result = ""
+    state.values.for_each { name, value => result.push("$name=$value;") }
+    result
+}
+
+priv fn ModelState.apply(state: ModelState, updates: std.BTreeMap<str, str>) -> ModelState {
+    let values = state.values.clone()
+    updates.for_each { name, value => values.insert(name.clone(), value.clone()) }
+    ModelState { values: move values }
+}
+
+priv fn Expression.evaluate(expression: Expression, current: ModelState, next: Option<ModelState>) -> bool fails { deadlock.data.Error } {
+    match expression {
+        .Equal(name, value) => current.get(name)? == value,
+        .PreviousEqual(name, value) => current.get(name)? == value,
+        .NotEqual(name, value) => current.get(name)? != value,
+        .Member(name, values) => values.contains(current.get(name)?),
+        .NextEqual(name, value) => {
+            let .Some(state) = next else { fail model_error("next_eq has no next state") }
+            state.get(name)? == value
+        }
+        .All(parts) => {
+            for part in parts {
+                if !part.evaluate(current, next)? { return false }
+            }
+            true
+        }
+        .Any(parts) => {
+            for part in parts {
+                if part.evaluate(current, next)? { return true }
+            }
+            false
+        }
+        .Not(parts) => !parts[0].evaluate(current, next)?,
+        .Implies(parts) => !parts[0].evaluate(current, next)? || parts[1].evaluate(current, next)?,
+    }
+}
+
+/// Returns the name of the first state invariant that the state violates.
+priv fn ModelSpec.state_violation(spec: ModelSpec, state: ModelState) -> Option<str> fails { deadlock.data.Error } {
+    for invariant in spec.invariants {
+        if !invariant.expression.evaluate(state, .None)? { return .Some(invariant.name.clone()) }
+    }
+    .None
+}
+
+/// Returns the name of the first violated invariant. A transition invariant precedes a state invariant.
+priv fn ModelSpec.step_violation(spec: ModelSpec, previous: ModelState, action: str, next: ModelState) -> Option<str> fails { deadlock.data.Error } {
+    for invariant in spec.transition_invariants {
+        if invariant.when_action == action && !invariant.expression.evaluate(previous, .Some(next.clone()))? {
+            return .Some(invariant.name.clone())
+        }
+    }
+    spec.state_violation(next)?
+}
+
+/// Visits each reachable state in breadth-first order, and stops at the first violation.
+priv fn ModelSpec.explore(spec: ModelSpec) -> Exploration fails { deadlock.data.Error } {
+    let visited: Set<str> = Set.new()
+    let queue: Vec<(ModelState, Vec<str>)> = []
+    let transitions: u64 = 0
+    for initial in spec.initial_states {
+        if spec.state_violation(initial)? is .Some(invariant) {
+            return Exploration { states: visited.len() + 1, transitions, violation: .Some(Violation { invariant, trace: [] }) }
+        }
+        if visited.insert(initial.describe()) { queue.push((initial.clone(), [])) }
+    }
+    let position: u64 = 0
+    while position < queue.len() {
+        let (state, trace) = queue[position].clone()
+        position += 1
+        for transition in spec.transitions {
+            if !transition.guard.evaluate(state, .None)? { continue }
+            transitions += 1
+            let next = state.apply(transition.updates)
+            let next_trace = trace.clone()
+            next_trace.push(transition.name.clone())
+            if spec.step_violation(state, transition.name, next)? is .Some(invariant) {
+                return Exploration { states: visited.len(), transitions, violation: .Some(Violation { invariant, trace: move next_trace }) }
+            }
+            if visited.insert(next.describe()) { queue.push((move next, move next_trace)) }
+        }
+    }
+    let missing_goals: Vec<str> = []
+    for goal in spec.required_reachable {
+        let reached = false
+        for (state, _) in queue {
+            if goal.expression.evaluate(state, .None)? {
+                reached = true
+                break
+            }
+        }
+        if !reached { missing_goals.push(goal.name.clone()) }
+    }
+    Exploration { states: visited.len(), transitions, missing_goals: move missing_goals }
+}
+
+/// Returns the specification with the broken transition.
+priv fn ModelSpec.break_with(spec: ModelSpec, broken: BrokenConfig) -> ModelSpec fails { deadlock.data.Error } {
+    let changed = spec.clone()
+    if !broken.replaces {
+        changed.transitions.push(broken.transition.clone())
+        return changed
+    }
+    for index in 0..changed.transitions.len() {
+        if changed.transitions[index].name == broken.transition.name {
+            changed.transitions[index] = broken.transition.clone()
+            return changed
+        }
+    }
+    fail model_error("The broken config changes the missing transition ${broken.transition.name}")
+}
+
+/// Fails when the specification has a violation, when a goal is not reachable,
+/// or when the broken config does not violate exactly the expected invariant.
+priv fn verify_spec_and_broken_config(path_id: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let spec = load_spec(path_id)?
+    let result = spec.explore()?
+    if result.violation is .Some(violation) {
+        fail model_error("Spec $path_id violated ${violation.invariant} after ${std.text.join(violation.trace, ", ")}")
+    }
+    if !result.missing_goals.is_empty() {
+        fail model_error("Spec $path_id did not reach these goals: ${std.text.join(result.missing_goals, ", ")}")
+    }
+    if result.states < 3 || result.transitions == 0 { fail model_error("Spec $path_id has too few states: ${result.states}") }
+    let broken = load_broken_config(path_id)?
+    let changed = spec.break_with(broken)?
+    changed.validate()?
+    let expected = broken.expected_violated_invariant
+    let .Some(violation) = changed.explore()?.violation else { fail model_error("Broken config for $path_id did not violate $expected") }
+    if violation.invariant != expected {
+        fail model_error("Broken config for $path_id violated ${violation.invariant} instead of $expected")
+    }
+}
+
+/// Runs the actions from the initial state, checks all invariants, and returns the last state.
+fn ModelSpec.verify_trace(spec: ModelSpec, initial: ModelState, actions: [str]) -> ModelState fails { deadlock.data.Error } {
+    spec.check_state(initial)?
+    if spec.state_violation(initial)? is .Some(invariant) { fail model_error("The initial state violates $invariant in spec ${spec.path}") }
+    let current = initial.clone()
+    for step in 0..actions.len() {
+        let action = actions[step].clone()
+        let next: Option<ModelState> = .None
+        for transition in spec.transitions {
+            if transition.name == action && transition.guard.evaluate(current, .None)? {
+                next = .Some(current.apply(transition.updates))
+                break
+            }
+        }
+        let .Some(state) = move next else {
+            fail model_error("Trace step $step ($action) is not enabled in spec ${spec.path} for state ${current.describe()}")
+        }
+        spec.check_state(state)?
+        if spec.step_violation(current, action, state)? is .Some(invariant) { fail model_error("$action violates $invariant in spec ${spec.path}") }
+        current = move state
+    }
+    current
+}

@@ -1,61 +1,265 @@
+// One HTTPS GET with libcurl. Each thread keeps its connections in one curl handle.
 namespace deadlock.curl
 
-const FAILURE_NONE: i32 = 0
-const FAILURE_TIMEOUT: i32 = 1
-const FAILURE_CONNECTION: i32 = 2
-const FAILURE_SIZE: i32 = 3
-const ERROR_TEXT: i32 = 0
-const RETRY_AFTER_TEXT: i32 = 1
+// The option and result codes of `curl/curl.h`. They are a fixed part of the libcurl interface.
+const OPTION_URL: i32 = 10002
+const OPTION_PROTOCOLS: i32 = 10318
+const OPTION_FOLLOW_LOCATION: i32 = 52
+const OPTION_HTTP_VERSION: i32 = 84
+const HTTP_VERSION_1_1: u64 = 2
+const OPTION_ACCEPT_ENCODING: i32 = 10102
+const OPTION_HEADERS: i32 = 10023
+const OPTION_TIMEOUT_MS: i32 = 155
+const OPTION_NO_SIGNAL: i32 = 99
+const OPTION_VERIFY_PEER: i32 = 64
+const OPTION_VERIFY_HOST: i32 = 81
+const OPTION_ERROR_BUFFER: i32 = 10010
+const OPTION_WRITE_FUNCTION: i32 = 20011
+const OPTION_WRITE_DATA: i32 = 10001
+const INFO_RESPONSE_CODE: i32 = 2_097_154
+const CODE_OK: i32 = 0
+const CODE_PARTIAL_FILE: i32 = 18
+const CODE_TIMED_OUT: i32 = 28
+const CODE_TLS_CONNECT: i32 = 35
+const CODE_BAD_ARGUMENT: i32 = 43
+const CODE_GOT_NOTHING: i32 = 52
+const CODE_SEND: i32 = 55
+const CODE_RECEIVE: i32 = 56
+const GLOBAL_DEFAULT: u64 = 3
+const HEADER_ORIGIN: u32 = 1
+const LAST_REQUEST: i32 = -1
+/// The callback returns this count to stop the transfer.
+const WRITE_ERROR: u64 = 4_294_967_295
+const ERROR_TEXT_BYTES: u64 = 256
+const FIRST_CAPACITY: u64 = 65_536
 
-/// The C functions of `native/http_get.c`.
+/// The response body in C memory. The callback has only its address.
+@repr(C)
+@derive(Copy)
+struct BodyBuffer {
+    data: u64
+    length: u64
+    capacity: u64
+    limit: u64
+    exceeded: u64
+}
+const BUFFER_WORDS: u64 = 5
+
+/// The functions of libcurl and the C library. A `u64` is an opaque handle or an address.
 pub shareable extern service Native {
-    fn get(url: [u8], headers: [u8], timeout_ms: u64, limit: u64) -> u64 = "deadlock_http_get";
-    fn failure(response: u64) -> i32 = "deadlock_http_failure";
-    fn status(response: u64) -> i32 = "deadlock_http_status";
-    fn body_length(response: u64) -> u64 = "deadlock_http_body_length";
-    fn body_copy(response: u64, mut output: [u8]) = "deadlock_http_body_copy";
-    fn text_length(response: u64, kind: i32) -> u64 = "deadlock_http_text_length";
-    fn text_copy(response: u64, kind: i32, mut output: [u8]) = "deadlock_http_text_copy";
-    fn free(response: u64) = "deadlock_http_free";
+    fn global_init(flags: u64) -> i32 = "curl_global_init";
+    fn easy_init() -> u64 = "curl_easy_init";
+    fn easy_reset(curl: u64) = "curl_easy_reset";
+    fn easy_cleanup(curl: u64) = "curl_easy_cleanup";
+    fn easy_perform(curl: u64) -> i32 = "curl_easy_perform";
+    fn easy_option(curl: u64, option: i32, ...value: u64) -> i32 = "curl_easy_setopt";
+    fn easy_info(curl: u64, info: i32, ...output: u64) -> i32 = "curl_easy_getinfo";
+    fn easy_error(code: i32) -> u64 = "curl_easy_strerror";
+    fn easy_header(curl: u64, name: std.ffi.CStr, index: u64, origin: u32, request: i32, output: u64) -> i32 = "curl_easy_header";
+    fn append_header(list: u64, header: std.ffi.CStr) -> u64 = "curl_slist_append";
+    fn free_headers(list: u64) = "curl_slist_free_all";
+    fn key_create(@ptr mut key: [u32], destructor: u64) -> i32 = "pthread_key_create";
+    fn key_delete(key: u32) -> i32 = "pthread_key_delete";
+    fn key_get(key: u32) -> u64 = "pthread_getspecific";
+    fn key_set(key: u32, value: u64) -> i32 = "pthread_setspecific";
+    fn allocate(count: u64, size: u64) -> u64 = "calloc";
+    fn resize(memory: u64, size: u64) -> u64 = "realloc";
+    fn release(memory: u64) = "free";
+    fn text_length(text: u64) -> u64 = "strlen";
+    fn move_bytes(output: u64, source: u64, size: u64) -> u64 = "memcpy";
+    fn copy(@ptr mut output: [u8], source: u64, size: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut output: [u64], source: u64, size: u64) -> u64 = "memcpy";
+    fn copy_in(output: u64, @ptr source: [u64], size: u64) -> u64 = "memcpy";
+    @c_symbol("curl_easy_cleanup")
+    fn cleanup_address() -> std.ffi.Ptr<u8>;
+    @c_symbol("deadlock_receive_body")
+    fn receive_address() -> std.ffi.Ptr<u8>;
+}
+
+/// Adds a part of the decoded body. A part that exceeds the limit stops the transfer.
+@c_fn("deadlock_receive_body")
+priv fn receive_body(data: u64, size: u64, count: u64, context: u64) -> u64 {
+    provide { Native, std.Unsafe } {
+        let place: std.ffi.MutPtr<BodyBuffer> = std.ffi.MutPtr.from_raw(context)
+        let buffer = place.read()
+        let length = size * count
+        if length > buffer.limit - buffer.length {
+            buffer.exceeded = 1
+            place.write(buffer)
+            return WRITE_ERROR
+        }
+        if length > buffer.capacity - buffer.length {
+            let capacity = std.num.max(buffer.capacity, FIRST_CAPACITY)
+            while capacity - buffer.length < length { capacity *= 2 }
+            let memory = Native.resize(buffer.data, capacity)
+            if memory == 0 { return WRITE_ERROR }
+            buffer.data = memory
+            buffer.capacity = capacity
+        }
+        if length > 0 { let _ = Native.move_bytes(buffer.data + buffer.length, data, length) }
+        buffer.length += length
+        place.write(buffer)
+        length
+    }
+}
+
+/// Makes the key of the curl handle of each thread. A thread that ends closes its handle.
+priv fn open_key() -> u32 needs { Native } {
+    let _ = Native.global_init(GLOBAL_DEFAULT)
+    let key: [u32; 1] = [0]
+    assert Native.key_create(mut key, Native.cleanup_address().raw()) == 0
+    key[0]
+}
+
+priv fn close_key(key: u32) needs { Native } {
+    let curl = Native.key_get(key)
+    if curl != 0 { Native.easy_cleanup(curl) }
+    let _ = Native.key_delete(key)
 }
 
 /// Sends the requests with libcurl. Each thread keeps its own connections.
 pub layer CurlTransport: deadlock.input.HttpTransport needs { Native } {
+    let key: u32 = open_key()
+    defer close_key(key)
     fn get(request: deadlock.input.HttpRequest) -> deadlock.input.HttpResponse fails { deadlock.input.TransportError } {
-        send_request(request)?
+        send_request(key, request)?
     }
 }
 
-priv fn send_request(request: deadlock.input.HttpRequest) -> deadlock.input.HttpResponse needs { Native } fails { deadlock.input.TransportError } {
-    let headers = ""
-    for (name, value) in request.headers { headers.push("$name: $value\n") }
+priv fn thread_handle(key: u32) -> u64 needs { Native } {
+    let curl = Native.key_get(key)
+    if curl != 0 {
+        Native.easy_reset(curl)
+        return curl
+    }
+    let created = Native.easy_init()
+    assert created != 0 && Native.key_set(key, created) == 0
+    created
+}
+
+priv fn allocate(bytes: u64) -> u64 needs { Native } {
+    let memory = Native.allocate(1, bytes)
+    assert memory != 0
+    memory
+}
+
+/// Reads a C text. The address zero has no text.
+priv fn read_text(address: u64) -> Option<str> needs { Native } {
+    if address == 0 { return .None }
+    let length = Native.text_length(address)
+    let bytes: Vec<u8> = std.Vec.zeroed_u8(length)
+    let _ = Native.copy(mut bytes, address, length)
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+priv fn read_word(address: u64) -> u64 needs { Native } {
+    let words: [u64; 1] = [0]
+    let _ = Native.copy_out(mut words, address, 8)
+    words[0]
+}
+
+priv fn other_failure(message: str) -> deadlock.input.TransportError {
+    deadlock.input.TransportError { failure: .Other, message: message.clone() }
+}
+
+/// Sets all options of the request. The caller keeps the memory of the options during the transfer.
+priv fn set_options(curl: u64, request: deadlock.input.HttpRequest, headers: u64, error_text: u64, buffer: u64) -> bool
+    needs { Native } fails { std.Malformed } {
     let timeout_ms = std.num.max(request.total_timeout.ns / 1_000_000, 1).to_u64()
-    let response = Native.get(request.url, headers, timeout_ms, request.maximum_body_bytes)
-    defer Native.free(response)
-    let failure = Native.failure(response)
-    let status = std.num.max(Native.status(response), 0).to_u16()
-    // The client does not read the body of an unsuccessful status, so a body fault has no effect.
-    let is_unsuccessful = status != 0 && (status < 200 || status > 299)
-    if failure != FAILURE_NONE && !is_unsuccessful {
-        fail deadlock.input.TransportError {
-            failure: match failure {
-                FAILURE_TIMEOUT => .TimeLimit,
-                FAILURE_CONNECTION => .Connection,
-                FAILURE_SIZE => .Size,
-                _ => .Other,
-            },
-            message: read_text(response, ERROR_TEXT) ?? "The request failed",
+    provide { std.mem.Arena } {
+        let url = std.ffi.CStr.from_str(request.url)?
+        let options: [(i32, u64); 13] = [
+            (OPTION_URL, url.as_ptr()),
+            (OPTION_PROTOCOLS, c"http,https".as_ptr()),
+            (OPTION_FOLLOW_LOCATION, 0),
+            (OPTION_HTTP_VERSION, HTTP_VERSION_1_1),
+            (OPTION_ACCEPT_ENCODING, c"gzip".as_ptr()),
+            (OPTION_HEADERS, headers),
+            (OPTION_TIMEOUT_MS, timeout_ms),
+            (OPTION_NO_SIGNAL, 1),
+            (OPTION_VERIFY_PEER, 1),
+            (OPTION_VERIFY_HOST, 2),
+            (OPTION_ERROR_BUFFER, error_text),
+            (OPTION_WRITE_FUNCTION, Native.receive_address().raw()),
+            (OPTION_WRITE_DATA, buffer),
+        ]
+        for (option, value) in options {
+            if Native.easy_option(curl, option, value) != CODE_OK { return false }
         }
     }
-    let body = std.Vec.filled<u8>(Native.body_length(response), 0)
-    Native.body_copy(response, mut body)
-    deadlock.input.HttpResponse { status, retry_after: read_text(response, RETRY_AFTER_TEXT), body: move body }
+    true
 }
 
-priv fn read_text(response: u64, kind: i32) -> Option<str> needs { Native } {
-    let length = Native.text_length(response, kind)
-    if length == 0 { return .None }
-    let bytes = std.Vec.filled<u8>(length - 1, 0)
-    Native.text_copy(response, kind, mut bytes)
-    (try std.text.from_utf8(bytes)).ok()
+/// The client repeats a request after `TimeLimit` and `Connection` only.
+priv fn classify_failure(code: i32, status: u64, message: str) -> deadlock.input.TransportFailure {
+    match code {
+        // A time limit during the body is final.
+        CODE_TIMED_OUT => if status == 0 { .TimeLimit } else { .Other },
+        // OpenSSL names a connection that closes during the handshake only in the error text.
+        // Other handshake errors, such as an unsupported protocol, are permanent.
+        CODE_TLS_CONNECT => if message.contains("SSL_ERROR_SYSCALL") || message.contains("unexpected eof") || message.contains("reset by peer") {
+            .Connection
+        } else { .Other },
+        CODE_GOT_NOTHING | CODE_PARTIAL_FILE | CODE_RECEIVE | CODE_SEND => .Connection,
+        _ => .Other,
+    }
+}
+
+priv fn send_request(key: u32, request: deadlock.input.HttpRequest) -> deadlock.input.HttpResponse needs { Native } fails { deadlock.input.TransportError } {
+    let curl = thread_handle(key)
+    // The reset removes each address below from the handle before the memory is free.
+    let error_text = allocate(ERROR_TEXT_BYTES)
+    defer Native.release(error_text)
+    let buffer = allocate(BUFFER_WORDS * 8)
+    defer release_buffer(buffer)
+    let _ = Native.copy_in(buffer, [0, 0, 0, request.maximum_body_bytes, 0], BUFFER_WORDS * 8)
+    let headers: u64 = 0
+    for (name, value) in request.headers {
+        provide { std.mem.Arena } {
+            let header = std.ffi.CStr.from_str("$name: $value") catch { std.Malformed { .. } => {
+                Native.free_headers(headers)
+                fail other_failure("A request header contains a zero byte")
+            } }
+            headers = Native.append_header(headers, header)
+        }
+    }
+    defer Native.free_headers(headers)
+    defer Native.easy_reset(curl)
+    let is_valid = set_options(curl, request, headers, error_text, buffer) catch { std.Malformed { .. } =>
+        fail other_failure("The request address contains a zero byte")
+    }
+    let code = if is_valid { Native.easy_perform(curl) } else { CODE_BAD_ARGUMENT }
+    read_response(curl, code, error_text, buffer)?
+}
+
+priv fn release_buffer(buffer: u64) needs { Native } {
+    Native.release(read_word(buffer))
+    Native.release(buffer)
+}
+
+/// Reads the result of the transfer before the handle has a reset.
+priv fn read_response(curl: u64, code: i32, error_text: u64, buffer: u64) -> deadlock.input.HttpResponse
+    needs { Native } fails { deadlock.input.TransportError } {
+    // One allocation holds the status and the address of the header.
+    let words = allocate(16)
+    defer Native.release(words)
+    let _ = Native.easy_info(curl, INFO_RESPONSE_CODE, words)
+    let status = read_word(words)
+    // The client does not read the body of an unsuccessful status, so a body fault has no effect.
+    let is_unsuccessful = status != 0 && (status < 200 || status > 299)
+    if code != CODE_OK && !is_unsuccessful {
+        let detail = read_text(error_text) ?? ""
+        let message = if detail.is_empty() { read_text(Native.easy_error(code)) ?? "The request failed" } else { detail }
+        let exceeded = read_word(buffer + 32) != 0
+        fail deadlock.input.TransportError { failure: if exceeded { .Size } else { classify_failure(code, status, message) }, message }
+    }
+    let retry_after: Option<str> = .None
+    if Native.easy_header(curl, c"Retry-After", 0, HEADER_ORIGIN, LAST_REQUEST, words + 8) == CODE_OK {
+        // The second word of the header structure is the address of the value.
+        retry_after = read_text(read_word(read_word(words + 8) + 8))
+    }
+    let length = read_word(buffer + 8)
+    let body: Vec<u8> = std.Vec.zeroed_u8(length)
+    if length > 0 { let _ = Native.copy(mut body, read_word(buffer), length) }
+    deadlock.input.HttpResponse { status: status.to_u16(), retry_after, body: move body }
 }

@@ -50,11 +50,18 @@ priv fn extract_tables(paths: RunPaths, cohort: Cohort, resources: ExtractionRes
     read_source_manifest(database, paths)?
     load_item_assets(database, paths)?
     extract_source_players(database, paths, cohort, resources)?
+    create_match_tables(database, cohort)?
+}
+
+/// Creates the analysis tables from the rows in `source_players`, and returns the row counts.
+///
+/// Fails when the cohort has no matches or a statement fails.
+pub fn create_match_tables(database: AnalysisDatabase, cohort: Cohort) -> ExtractionRecord
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     std.sys.Stdio.eprintln("Preparing match tables")
     database.execute(CREATE_ELIGIBLE_MATCHES, bind_parameters([("as_of_epoch_s", .Signed(cohort.as_of))]))?
     database.run(CREATE_PLAYER_MATCHES)?
-    let query = "SELECT count(DISTINCT match_id) FROM source_players ANTI JOIN eligible_matches USING (match_id)"
-    let rejected = database.count(query, bind_parameters([]))?
+    let rejected = database.count(COUNT_REJECTED_MATCHES, bind_parameters([]))?
     std.sys.Stdio.eprintln("Rejected matches: $rejected")
     create_match_folds(database, cohort)?
     database.run(CREATE_PLAYER_SNAPSHOTS)?
@@ -238,7 +245,8 @@ priv fn set_threads(database: AnalysisDatabase, threads: u64)
     database.execute(SET_THREADS, bind_parameters([("threads", .Unsigned(threads))]))?
 }
 
-priv fn load_item_assets(database: AnalysisDatabase, paths: RunPaths)
+/// Writes the shop items of the captured sources into the `item_assets` table.
+pub fn load_item_assets(database: AnalysisDatabase, paths: RunPaths)
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Fs } fails { deadlock.data.Error } {
     let document = deadlock.data.read_json(paths.raw_file(SHOP_ITEMS_FILE))?
     let items = deadlock.data.array(document)?

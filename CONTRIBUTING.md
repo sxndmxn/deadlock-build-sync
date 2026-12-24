@@ -6,11 +6,12 @@ See [Architecture](docs/architecture.md) for package and state ownership.
 ## Development setup
 
 Use Linux and the Blood version that `workspace.blood` pins.
-Install Clang 16 or later, `jaq`, and the libcurl development files.
+`sh scripts/install_blood.sh` installs that version. It is a shell script, because it runs before the compiler exists.
+Install Clang 16 or later, a C++ compiler, and the libcurl development files.
 Build the pinned DuckDB once, then build the command:
 
 ```bash
-bash scripts/build_duckdb.sh
+blood run deadlock.checks.main -- build-duckdb
 blood build deadlock.cli.main -o target/deadlock-build-sync
 ```
 
@@ -19,15 +20,22 @@ blood build deadlock.cli.main -o target/deadlock-build-sync
 Run the shared local and CI checks before opening a pull request:
 
 ```bash
-bash scripts/check_repository.sh
+blood run deadlock.checks.main -- repository
 ```
 
 Install `uv` before running the checks.
-Use the same tool setup as CI. It installs `jaq` with `cargo`, so install Rust first:
+`blood run deadlock.checks.main -- --help` lists the separate checks.
+The four [decision records](docs/adr/README.md) state the rules that the checks enforce.
+
+To run only the tests that your changes need, use this command:
 
 ```bash
-bash scripts/check_repository.sh --install-tools
+blood run deadlock.checks.main -- selected-tests
 ```
+
+When you change a file of a golden path, update its `specs/<path>/spec.json` in the same change.
+When you add a SQL file, run `blood run deadlock.checks.main -- sql-resources` before you use its constant.
+Blood loads the complete workspace, so the command cannot start while a constant is missing.
 
 SQLFluff runs through `uvx` at version 4.3.0.
 The shared checks run the Blood checker, the linter, the tests, the SQL checks, and the default CLI.
@@ -51,7 +59,7 @@ Fixture checks do not certify live builds.
 For release validation, run:
 
 ```bash
-bash scripts/check_repository.sh --release
+blood run deadlock.checks.main -- repository --release
 ```
 
 This option also builds the release and checks its archive outside the checkout.

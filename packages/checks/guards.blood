@@ -1,0 +1,103 @@
+// Enforces the decision records: code rules, no bypass, and present guard files.
+namespace deadlock.checks
+
+const REGISTRY: str = "specs/golden-paths.json"
+
+/// Files of another implementation language. All code in this repository is Blood or SQL.
+const PROHIBITED_ENDINGS: [str; 22] = [
+    ".py", ".pyi", ".pyc", ".pyo", ".whl", ".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp",
+    ".sh", ".bash", ".js", ".mjs", ".ts", ".go", ".lua", ".pl", ".rb",
+]
+/// This script runs before the Blood compiler exists.
+const INSTALLER: str = "scripts/install_blood.sh"
+const PROHIBITED_NAMES: [str; 5] = ["pyproject.toml", "uv.lock", ".python-version", "Cargo.toml", "Cargo.lock"]
+
+/// Settings that a guard file must keep.
+const REQUIRED_SETTINGS: [(str, str); 5] = [
+    (".sqlfluff", "\nrules = all\n"),
+    (".sqlfluff", "\nexclude_rules =\n"),
+    (".sqlfluff", "\ndisable_noqa = True\n"),
+    (".sqlfluff", "\ndisable_noqa_except = PRS\n"),
+    ("workspace.blood", "toolchain: \""),
+]
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn find_prohibited_files(names: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for name in names {
+        if name == INSTALLER { continue }
+        let last = file_name(name)
+        if PROHIBITED_ENDINGS.any({ ending => last.ends_with(ending) }) || PROHIBITED_NAMES.any({ other => last == other }) {
+            found.push("$name: ADR-0002 permits only Blood and SQL code. Fix: write this part in Blood.")
+        } else if last == "blood-lint.json" {
+            found.push("$name: ADR-0004 forbids lint suppression. Fix: remove the file and correct the code.")
+        }
+    }
+    found
+}
+
+/// Returns true for a bypass option or a construct that hides a failure.
+fn is_bypass(line: str) -> bool {
+    let compact = line.replace(" ", "").replace("\t", "")
+    for option in ["--no-verify", "--allow-dirty", "--skip-checks"] { if compact.contains(option) { return true } }
+    if compact.contains("continue-on-error:true") || compact.starts_with("if:false") || compact.starts_with("-if:false") { return true }
+    for part in line.split("||").slice(1, line.split("||").len()) {
+        let command = part.trim()
+        for mask in ["true", ":"] {
+            if command == mask || command.starts_with(mask) && !is_word_byte(command.byte(mask.len())) { return true }
+        }
+    }
+    false
+}
+
+fn find_bypass_lines(name: str, text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    [
+        "$name:${index + 1}: ADR-0004 forbids bypass options and hidden failures. Fix: remove the option or the failure mask."
+        for index in 0..lines.len() if is_bypass(lines[index])
+    ]
+}
+
+/// SQLFluff accepts only the exception for the administration syntax of DuckDB.
+fn find_sql_exceptions(name: str, text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    [
+        "$name:${index + 1}: ADR-0004 permits only the exception `noqa: PRS`. Fix: correct the SQL."
+        for index in 0..lines.len() if lines[index].contains("noqa") && !lines[index].ends_with("-- noqa: PRS")
+    ]
+}
+
+fn check_guards(root: str) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
+    let registry = deadlock.data.parse_json(read_file(root, REGISTRY)?)?
+    for name in read_texts(deadlock.data.field(registry, "protected_guard_files")?)? {
+        if !has_file(root, name)? { fail check_error("Protected guard file is missing: $name. Fix: restore $name.") }
+    }
+    let names = list_files(root)?
+    let violations = find_prohibited_files(names)
+    for name in names {
+        let found: Vec<str> = if name.starts_with("packages/") && name.ends_with("/package.blood") {
+            find_manifest_violations(name, read_file(root, name)?)
+        } else if name.ends_with(".blood") {
+            let source = read_file(root, name)?
+            let code = find_code_violations(name, source)
+            // This file names the bypass options. The other check programs cannot use them.
+            if name.starts_with("packages/checks/") && !is_test_file(name) && name != "packages/checks/guards.blood" {
+                for line in find_bypass_lines(name, source) { code.push(line.clone()) }
+            }
+            code
+        } else if name.starts_with("scripts/") || name.starts_with(".github/workflows/") {
+            find_bypass_lines(name, read_file(root, name)?)
+        } else if name.ends_with(".sql") {
+            find_sql_exceptions(name, read_file(root, name)?)
+        } else { [] }
+        for violation in found { violations.push(violation.clone()) }
+    }
+    for (name, setting) in REQUIRED_SETTINGS {
+        if !read_file(root, name)?.contains(setting) { violations.push("$name: The guard setting ${setting.trim()} is missing. Fix: restore the setting.") }
+    }
+    if !violations.is_empty() { fail check_error(std.text.join(violations, "\n")) }
+}

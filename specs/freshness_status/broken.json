@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "path": "freshness_status",
+  "description": "Broken mutation that reports exit code 2 when one stage is stale and the other is malformed.",
+  "mutation": {
+    "kind": "replace_transition",
+    "transition": {
+      "name": "report_sync_needed",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "cache_checked"] },
+          { "or": [{ "eq": ["hero_builds", "stale"] }, { "eq": ["installed_cache", "stale"] }] }
+        ]
+      },
+      "updates": { "phase": "reported", "exit_code": "2" }
+    }
+  },
+  "expected_violated_invariant": "error_beats_stale"
+}

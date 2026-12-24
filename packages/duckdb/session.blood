@@ -1,37 +1,5 @@
 namespace deadlock.duckdb
 
-/// The C functions of `native/duckdb_session.c`.
-pub shareable extern service Native {
-    fn open(path: [u8], threads: [u8], memory: [u8], temporary: [u8], read_only: i32) -> u64 = "duckdb_session_open";
-    fn clone(session: u64) -> u64 = "duckdb_session_clone";
-    fn ready(session: u64) -> i32 = "duckdb_session_ready";
-    fn close(session: u64) = "duckdb_session_close";
-    fn error_length(session: u64) -> u64 = "duckdb_session_error_length";
-    fn error_copy(session: u64, mut output: [u8]) = "duckdb_session_error_copy";
-    fn run(session: u64, sql: [u8]) -> i32 = "duckdb_session_run";
-    fn prepare(session: u64, sql: [u8]) -> i32 = "duckdb_session_prepare";
-    fn parameter_count(session: u64) -> u64 = "duckdb_session_parameter_count";
-    fn parameter_index(session: u64, name: [u8]) -> u64 = "duckdb_session_parameter_index";
-    fn bind_text(session: u64, index: u64, value: [u8]) -> i32 = "duckdb_session_bind_text";
-    fn bind_unsigned(session: u64, index: u64, value: u64) -> i32 = "duckdb_session_bind_unsigned";
-    fn bind_signed(session: u64, index: u64, value: i64) -> i32 = "duckdb_session_bind_signed";
-    fn bind_boolean(session: u64, index: u64, value: i32) -> i32 = "duckdb_session_bind_boolean";
-    fn bind_timestamp(session: u64, index: u64, microseconds: i64) -> i32 = "duckdb_session_bind_timestamp";
-    fn execute(session: u64) -> i32 = "duckdb_session_execute";
-    fn next(session: u64) -> i32 = "duckdb_session_next";
-    fn read_unsigned(session: u64, column: u64) -> i32 = "duckdb_session_read_unsigned";
-    fn read_signed(session: u64, column: u64) -> i32 = "duckdb_session_read_signed";
-    fn read_float(session: u64, column: u64) -> i32 = "duckdb_session_read_float";
-    fn read_text(session: u64, column: u64) -> i32 = "duckdb_session_read_text";
-    fn read_list(session: u64, column: u64) -> i32 = "duckdb_session_read_list";
-    fn unsigned(session: u64) -> u64 = "duckdb_session_unsigned";
-    fn signed(session: u64) -> i64 = "duckdb_session_signed";
-    fn float(session: u64) -> f64 = "duckdb_session_float";
-    fn text_length(session: u64) -> u64 = "duckdb_session_text_length";
-    fn text_copy(session: u64, mut output: [u8]) = "duckdb_session_text_copy";
-    fn list_copy(session: u64, mut output: [u64]) = "duckdb_session_list_copy";
-}
-
 /// A message from DuckDB.
 @derive(Eq)
 pub struct Error {
@@ -57,127 +25,222 @@ pub enum Value {
     Timestamp(i64)
 }
 
-/// One connection to a database. Use a session on one task at a time.
+/// The words of a cursor. The first six words are the `duckdb_result` structure.
+const RESULT_WORDS: u64 = 6
+const STATEMENT: u64 = 6
+const HAS_RESULT: u64 = 7
+const CHUNK: u64 = 8
+const CHUNK_ROWS: u64 = 9
+const ROW: u64 = 10
+const CONNECTION: u64 = 11
+const CURSOR_WORDS: u64 = 12
+
+/// One connection to a database, one statement, and the current row of its result.
+/// Use a session on one task at a time.
 pub linear struct Session {
-    priv handle: u64
+    /// The address of the cursor.
+    priv cursor: u64
+    /// The address of the database handle. The last session closes the database.
+    priv database: std.sync.Shared<u64>
 }
 
-priv fn session_error(handle: u64) -> Error needs { Native } {
-    let length = Native.error_length(handle)
-    let bytes: Vec<u8> = std.Vec.zeroed_u8(length)
-    Native.error_copy(handle, mut bytes)
-    Error { message: std.text.from_utf8_lossy(bytes) }
+fn Session.address(session: Session, word: u64) -> u64 { session.cursor + word * 8 }
+fn Session.word(session: Session, word: u64) -> u64 needs { Native } { read_word(session.address(word)) }
+fn Session.set_word(session: Session, word: u64, value: u64) needs { Native } { write_word(session.address(word), value) }
+
+priv fn close_database(database: u64) needs { Native } {
+    Native.close(database)
+    Native.release(database)
 }
 
-priv fn check(handle: u64, status: i32) needs { Native } fails { Error } {
-    if status < 0 { fail session_error(handle) }
+/// Gives a text to C. A text with a zero byte is an error.
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail Error { message: "A DuckDB text contains a zero byte" } }
 }
 
-priv fn take_session(handle: u64) -> Session needs { Native } fails { Error } {
-    if Native.ready(handle) == 0 {
-        let problem = session_error(handle)
-        Native.close(handle)
+priv fn set_option(config: u64, name: str, value: str) needs { Native } fails { Error } {
+    let state = provide { std.mem.Arena } { Native.set_config(config, c_text(name)?, c_text(value)?) }
+    if state != STATE_SUCCESS { fail Error { message: "Invalid DuckDB configuration option" } }
+}
+
+priv fn open_database(path: str, options: Options) -> u64 needs { Native } fails { Error } {
+    // The words are the configuration and the message.
+    let words = allocate_words(2)
+    defer Native.release(words)
+    if Native.create_config(words) != STATE_SUCCESS { fail Error { message: "Cannot create the DuckDB configuration" } }
+    defer Native.destroy_config(words)
+    let config = read_word(words)
+    set_option(config, "threads", "${options.threads}")?
+    set_option(config, "max_memory", "${options.memory_limit_mb}MB")?
+    set_option(config, "duckdb_api", "blood")?
+    if options.read_only { set_option(config, "access_mode", "READ_ONLY")? }
+    if !options.temporary.is_empty() { set_option(config, "temp_directory", options.temporary)? }
+    let database = allocate_words(1)
+    errdefer close_database(database)
+    let state = provide { std.mem.Arena } { Native.open(c_text(path)?, database, config, words + 8) }
+    if state != STATE_SUCCESS {
+        let address = read_word(words + 8)
+        let problem = message_error(address)
+        if address != 0 { Native.free(address) }
         fail problem
     }
-    Session { handle }
+    database
+}
+
+/// Takes one share of the database. A connection fault releases the share.
+priv fn connect(move database: std.sync.Shared<u64>) -> Session needs { Native } fails { Error } {
+    let session = Session { cursor: allocate_words(CURSOR_WORDS), database: move database }
+    let handle = session.database.with { address => read_word(address) }
+    if Native.connect(handle, session.address(CONNECTION)) != STATE_SUCCESS {
+        Session.close(move session)
+        fail Error { message: "Cannot connect to the DuckDB database" }
+    }
+    session
 }
 
 pub fn Session.open(path: str, options: Options) -> Session needs { Native } fails { Error } {
-    let mode: i32 = if options.read_only { 1 } else { 0 }
-    take_session(Native.open(path, "${options.threads}", "${options.memory_limit_mb}MB", options.temporary, mode))?
+    if Native.register_extensions() != 0 { fail Error { message: "Cannot register the DuckDB extensions" } }
+    connect(std.sync.Shared.new(open_database(path, options)?))?
 }
 
 /// Opens one more connection to the same database.
-pub fn Session.try_clone(session: Session) -> Session needs { Native } fails { Error } { take_session(Native.clone(session.handle))? }
+pub fn Session.try_clone(session: Session) -> Session needs { Native } fails { Error } { connect(session.database.share())? }
 
 pub fn Session.close(move session: Session) needs { Native } {
-    let Session { handle } = move session
-    Native.close(handle)
+    session.clear_statement()
+    if session.word(CONNECTION) != 0 { Native.disconnect(session.address(CONNECTION)) }
+    let Session { cursor, database } = move session
+    Native.release(cursor)
+    std.sync.Shared.release_with(move database) { move address => close_database(address) }
+}
+
+priv fn Session.clear_result(session: Session) needs { Native } {
+    if session.word(CHUNK) != 0 { Native.destroy_chunk(session.address(CHUNK)) }
+    if session.word(HAS_RESULT) != 0 { Native.destroy_result(session.cursor) }
+    for word in [CHUNK, CHUNK_ROWS, ROW, HAS_RESULT] { session.set_word(word, 0) }
+}
+
+priv fn Session.clear_statement(session: Session) needs { Native } {
+    session.clear_result()
+    if session.word(STATEMENT) != 0 { Native.destroy_prepare(session.address(STATEMENT)) }
+    session.set_word(STATEMENT, 0)
 }
 
 /// Runs all statements of the text without parameters.
-pub fn Session.run(session: Session, sql: str) needs { Native } fails { Error } { check(session.handle, Native.run(session.handle, sql))? }
+pub fn Session.run(session: Session, sql: str) needs { Native } fails { Error } {
+    session.clear_statement()
+    let result = allocate_words(RESULT_WORDS)
+    defer Native.release(result)
+    let state = provide { std.mem.Arena } { Native.query(session.word(CONNECTION), c_text(sql)?, result) }
+    defer Native.destroy_result(result)
+    if state != STATE_SUCCESS { fail message_error(Native.result_error(result)) }
+}
+
+/// Prepares the last statement of the text and runs the statements before it.
+priv fn Session.prepare(session: Session, sql: str) needs { Native } fails { Error } {
+    session.clear_statement()
+    let connection = session.word(CONNECTION)
+    let statements = allocate_words(1)
+    defer Native.release(statements)
+    let count = provide { std.mem.Arena } { Native.extract_statements(connection, c_text(sql)?, statements) }
+    defer Native.destroy_extracted(statements)
+    if count == 0 {
+        let message = Native.extract_error(read_word(statements))
+        fail if message == 0 { Error { message: "The SQL text has no statement" } } else { message_error(message) }
+    }
+    for index in 0..count {
+        if Native.prepare_extracted(connection, read_word(statements), index, session.address(STATEMENT)) != STATE_SUCCESS {
+            fail message_error(Native.prepare_error(session.word(STATEMENT)))
+        }
+        if index + 1 < count {
+            session.execute()?
+            session.clear_statement()
+        }
+    }
+}
+
+priv fn Session.execute(session: Session) needs { Native } fails { Error } {
+    session.clear_result()
+    let state = Native.execute_prepared(session.word(STATEMENT), session.cursor)
+    session.set_word(HAS_RESULT, 1)
+    if state != STATE_SUCCESS { fail message_error(Native.result_error(session.cursor)) }
+}
+
+/// Returns the position of a named parameter, or zero when the statement does not have it.
+priv fn Session.parameter_index(session: Session, name: str) -> u64 needs { Native } fails { Error } {
+    let index = allocate_words(1)
+    defer Native.release(index)
+    let state = provide { std.mem.Arena } { Native.parameter_index(session.word(STATEMENT), index, c_text(name)?) }
+    if state == STATE_SUCCESS { read_word(index) } else { 0 }
+}
 
 /// Runs one statement. Each parameter must occur in the statement as `$name`.
 pub fn Session.query(session: Session, sql: str, parameters: std.BTreeMap<str, Value>) needs { Native } fails { Error } {
-    let handle = session.handle
-    check(handle, Native.prepare(handle, sql))?
+    session.prepare(sql)?
     parameters.for_each { name, value =>
-        let index = Native.parameter_index(handle, name)
+        let index = session.parameter_index(name)?
         if index == 0 { fail Error { message: "Invalid parameter name: $name" } }
-        bind(handle, index, value)?
+        session.bind(index, value)?
     }
-    check(handle, Native.execute(handle))?
+    session.execute()?
 }
 
 /// Runs one statement for each row. The values have the order of the statement parameters.
 pub fn Session.insert(session: Session, sql: str, rows: [Vec<Value>]) needs { Native } fails { Error } {
-    let handle = session.handle
-    check(handle, Native.prepare(handle, sql))?
-    let expected = Native.parameter_count(handle)
+    session.prepare(sql)?
+    let expected = Native.parameter_count(session.word(STATEMENT))
     for row in rows {
         if row.len() != expected {
             fail Error { message: "Invalid number of parameters. Statement needs $expected, got ${row.len()}" }
         }
-        for index in 0..row.len() { bind(handle, index + 1, row[index])? }
-        check(handle, Native.execute(handle))?
+        for index in 0..row.len() { session.bind(index + 1, row[index])? }
+        session.execute()?
     }
 }
 
-priv fn bind(handle: u64, index: u64, value: Value) needs { Native } fails { Error } {
-    let status = match value {
-        .Text(text) => Native.bind_text(handle, index, text),
-        .Unsigned(number) => Native.bind_unsigned(handle, index, number),
-        .Signed(number) => Native.bind_signed(handle, index, number),
-        .Boolean(flag) => Native.bind_boolean(handle, index, if flag { 1 } else { 0 }),
+priv fn Session.bind(session: Session, index: u64, value: Value) needs { Native } fails { Error } {
+    let statement = session.word(STATEMENT)
+    let state = match value {
+        .Text(text) => Native.bind_text(statement, index, text),
+        .Unsigned(number) => Native.bind_unsigned(statement, index, number),
+        .Signed(number) => Native.bind_signed(statement, index, number),
+        .Boolean(flag) => Native.bind_boolean(statement, index, flag),
         .Timestamp(seconds) => {
             if seconds > std.i64.MAX / 1_000_000 || seconds < std.i64.MIN / 1_000_000 {
                 fail Error { message: "Timestamp is outside the supported range" }
             }
-            Native.bind_timestamp(handle, index, seconds * 1_000_000)
+            Native.bind_timestamp(statement, index, seconds * 1_000_000)
         }
     }
-    check(handle, status)?
+    if state != STATE_SUCCESS { fail message_error(Native.prepare_error(statement)) }
 }
 
 /// Moves to the next row of the query. The result is false after the last row.
 pub fn Session.next(session: Session) -> bool needs { Native } fails { Error } {
-    let status = Native.next(session.handle)
-    check(session.handle, status)?
-    status == 1
-}
-
-priv fn check_cell(status: i32, column: u64) fails { Error } {
-    if status == 1 { fail Error { message: "Column $column has a null value" } }
-    if status != 0 { fail Error { message: "Column $column has another type or an excessive value" } }
-}
-
-pub fn Session.unsigned(session: Session, column: u64) -> u64 needs { Native } fails { Error } {
-    check_cell(Native.read_unsigned(session.handle, column), column)?
-    Native.unsigned(session.handle)
-}
-
-pub fn Session.signed(session: Session, column: u64) -> i64 needs { Native } fails { Error } {
-    check_cell(Native.read_signed(session.handle, column), column)?
-    Native.signed(session.handle)
-}
-
-pub fn Session.float(session: Session, column: u64) -> f64 needs { Native } fails { Error } {
-    check_cell(Native.read_float(session.handle, column), column)?
-    Native.float(session.handle)
-}
-
-pub fn Session.text(session: Session, column: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
-    check_cell(Native.read_text(session.handle, column), column)?
-    let bytes: Vec<u8> = std.Vec.zeroed_u8(Native.text_length(session.handle))
-    Native.text_copy(session.handle, mut bytes)
-    std.bytes.Bytes.from_vec(move bytes)
-}
-
-/// Reads a list of unsigned 64-bit integers.
-pub fn Session.unsigned_list(session: Session, column: u64) -> Vec<u64> needs { Native } fails { Error } {
-    check_cell(Native.read_list(session.handle, column), column)?
-    let members: Vec<u64> = std.Vec.filled<u64>(Native.unsigned(session.handle), 0)
-    Native.list_copy(session.handle, mut members)
-    members
+    if session.word(HAS_RESULT) == 0 { return false }
+    if session.word(CHUNK) != 0 && session.word(ROW) + 1 < session.word(CHUNK_ROWS) {
+        session.set_word(ROW, session.word(ROW) + 1)
+        return true
+    }
+    loop {
+        if session.word(CHUNK) != 0 { Native.destroy_chunk(session.address(CHUNK)) }
+        let chunk = Native.fetch_chunk(
+            session.cursor, 0, 0, 0, 0, 0,
+            session.word(0), session.word(1), session.word(2), session.word(3), session.word(4), session.word(5),
+        )
+        session.set_word(CHUNK, chunk)
+        if chunk == 0 {
+            let message = Native.result_error(session.cursor)
+            let problem: Option<Error> = if message == 0 || Native.text_length(message) == 0 { .None } else { .Some(message_error(message)) }
+            session.clear_result()
+            if problem is .Some(found) { fail found.clone() }
+            return false
+        }
+        let rows = Native.chunk_size(chunk)
+        if rows > 0 {
+            session.set_word(CHUNK_ROWS, rows)
+            session.set_word(ROW, 0)
+            return true
+        }
+    }
 }

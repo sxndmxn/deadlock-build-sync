@@ -1,0 +1,114 @@
+// Packs the program with its notices, and checks the archive outside the checkout.
+namespace deadlock.checks
+
+const PROGRAM: str = "deadlock-build-sync"
+const PACKAGED_FILES: [(str, str); 4] = [
+    ("LICENSE", "LICENSE"),
+    ("README.md", "README.md"),
+    ("packages/steam/THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
+    ("packages/duckdb/DUCKDB_NOTICES.txt", "DUCKDB_NOTICES.txt"),
+]
+const PROGRAM_COMMANDS: [str; 6] = ["sync", "build", "install", "status", "restore", "trace-summary"]
+
+/// Returns true for a text of letters, digits, and the given marks.
+fn is_plain_name(text: str, marks: str) -> bool {
+    let bytes: [u8] = text
+    for byte in bytes {
+        let is_letter = byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9'
+        if !is_letter && !marks.contains(std.text.from_utf8_lossy([byte])) { return false }
+    }
+    !text.is_empty()
+}
+
+/// Reads the version from the answer of the program.
+fn parse_version(answer: str) -> str fails { deadlock.data.Error } {
+    if !answer.starts_with("$PROGRAM ") { fail check_error("The program has an invalid version response.") }
+    let version = answer[PROGRAM.len() + 1..].trim().clone()
+    if !is_plain_name(version, ".+-") { fail check_error("The package version is invalid.") }
+    version
+}
+
+fn check_program_help(directory: str, program: str) needs { std.sys.Process } fails { deadlock.data.Error } {
+    let _ = read_command(directory, program, ["--help"])?
+    for command in PROGRAM_COMMANDS { let _ = read_command(directory, program, [command.clone(), "--help"])? }
+}
+
+/// Runs the real program in an isolated home. The tests of the CLI package do not run its `main`.
+fn check_program_run(program: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { deadlock.data.Error } {
+    let home = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "deadlock-program-${deadlock.data.random_suffix()?}")
+    make_directory(home)?
+    let result = try run_isolated_commands(home, program)
+    remove_directory(home)?
+    result?
+}
+
+/// Checks the exit status, the trace, and the state directory of the program.
+priv fn run_isolated_commands(home: str, program: str) needs { std.sys.Process } fails { deadlock.data.Error } {
+    let state = std.path.join(home, "state")
+    let refused = run_isolated(home, program, ["no-such-command"])?
+    if !(refused.status is .Code { code } && code == 2) { fail check_error("The program accepted an unknown command.") }
+    let missing = std.path.join(home, "absent/cached_hero_builds.kv3")
+    let failed = run_isolated(home, program, ["--trace", "stages", "restore", "--account-id", "7", "--cache-path", missing])?
+    let trace = ""
+    for line in failed.stderr.lines() { if line.starts_with("Trace: ") { trace = line[7..].clone() } }
+    if !(failed.status is .Code { code } && code == 1) || !trace.starts_with("$state/deadlock-build-sync/traces/") {
+        fail check_error("The program did not report a failed restore correctly.\n${failed.stderr}")
+    }
+    let summary = run_isolated(home, program, ["trace-summary", trace])?
+    if !is_success(summary) || !summary.stdout.contains("Command: restore") { fail check_error("The program did not read its trace.\n${summary.stderr}") }
+}
+
+priv fn run_isolated(home: str, program: str, arguments: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { deadlock.data.Error } {
+    let complete: Vec<str> = [
+        "-i", "PATH=/usr/bin:/bin", "HOME=$home", "XDG_STATE_HOME=$home/state", "XDG_CACHE_HOME=$home/cache", "XDG_DATA_HOME=$home/data", program.clone(),
+    ]
+    for argument in arguments { complete.push(argument.clone()) }
+    run_command(make_command(home, "env", complete))?
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let _ = std.sys.Fs.copy_file(from, to) catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+priv fn write_archive(root: str, work: str, program: str, target: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { deadlock.data.Error } {
+    let answer = read_command(root, program, ["--version"])?
+    let package = "$PROGRAM-${parse_version(answer)?}-$target"
+    let source = std.path.join(work, "source")
+    make_directory(std.path.join(source, package))?
+    // The copy keeps the permission to run the program.
+    let _ = read_command(root, "cp", [program.clone(), std.path.join(source, "$package/$PROGRAM")])?
+    for (from, to) in PACKAGED_FILES { copy_file(std.path.join(root, from), std.path.join(source, "$package/$to"))? }
+    let output = std.path.join(root, "dist")
+    make_directory(output)?
+    let archive = std.path.join(output, "$package.tar.gz")
+    let _ = read_command(source, "tar", ["-czf", archive.clone(), package.clone()])?
+
+    let inspection = std.path.join(work, "inspection")
+    make_directory(inspection)?
+    let _ = read_command(inspection, "tar", ["-xzf", archive.clone()])?
+    let directory = std.path.join(inspection, package)
+    for (from, to) in PACKAGED_FILES {
+        let text = read_file(directory, to)?
+        if text.is_empty() || text != read_file(root, from)? { fail check_error("The release archive has another $to.") }
+    }
+    let unpacked = std.path.join(directory, PROGRAM)
+    if read_command(directory, unpacked, ["--version"])? != answer { fail check_error("The program in the release archive has another version.") }
+    check_program_help(directory, unpacked)?
+    deadlock.data.atomic_write("$archive.sha256", "${deadlock.data.file_sha256(archive)?}  $package.tar.gz\n")?
+    archive
+}
+
+fn package_release(root: str, program: str, target: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { deadlock.data.Error } {
+    if !program.starts_with("/") { fail check_error("The program path must be absolute.") }
+    if !is_plain_name(target, "_-") { fail check_error("The target name is invalid.") }
+    let work = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "deadlock-release-${deadlock.data.random_suffix()?}")
+    make_directory(work)?
+    let result = try write_archive(root, work, program, target)
+    remove_directory(work)?
+    match result {
+        .Ok(archive) => print_line("Verified release archive: $archive")?,
+        .Err(problem) => fail problem,
+    }
+}

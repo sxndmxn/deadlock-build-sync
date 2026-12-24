@@ -29,13 +29,53 @@ pub fn install_cache_update(location: CacheLocation, update: CacheUpdate, state_
         details.set("operation", .Text("install"))
         details.set("replacement_sha256", .Text(update.replacement.fingerprint()))
         let backup = create_backup(location, update.original_bytes, state_directory, details)?
-        replace_cache(location, .Some(OriginalCache { digest: update.original_fingerprint.clone(), backup: backup.clone() }), update.replacement.bytes)?
+        let previous = OriginalCache { digest: update.original_fingerprint.clone(), backup: backup.clone() }
+        try { replace_cache(location, .Some(move previous), update.replacement.bytes)? } catch {
+            problem => fail recover_installation(location, update, state_directory, problem, backup)
+        }
         saved = .Some(move backup)
     }
     InstallResult {
         cache_path: location.cache_path.clone(), backup_directory: move saved,
         created: update.created, updated: update.updated, removed: update.removed, changed,
     }
+}
+
+/// Puts the original cache back after a failed installation. Returns the error for the caller.
+///
+/// The backup of the original cache stays in all cases.
+priv fn recover_installation(location: CacheLocation, update: CacheUpdate, state_directory: str, failure: deadlock.data.Error, backup: str) -> deadlock.data.Error
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata, ProcessInspection } {
+    match (try restore_original(location, update, state_directory, backup)) {
+        .Ok(record) => {
+            let note = if record is .Some(problem) { " The backup record is not up to date: ${problem.message}." } else { "" }
+            deadlock.data.Error.new("Cache installation failed. The original cache is intact. Cause: ${failure.message}.$note Backup: $backup")
+        }
+        .Err(recovery) => deadlock.data.Error.new("Cache installation failed: ${failure.message}. Recovery failed: ${recovery.message}. Check the cache ${location.cache_path} and the backup $backup"),
+    }
+}
+
+/// Replaces the installed cache with the original bytes. An original cache stays unchanged.
+///
+/// Returns the error of the backup record. This error does not affect the cache.
+priv fn restore_original(location: CacheLocation, update: CacheUpdate, state_directory: str, backup: str) -> Option<deadlock.data.Error>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, FileMetadata, ProcessInspection } fails { deadlock.data.Error } {
+    let current = read_limited(location.cache_path, MAX_BINARY_BYTES)?
+    if current == update.original_bytes { return .None }
+    if current != update.replacement.bytes {
+        fail deadlock.data.Error.new("Steam cache changed after the failed installation")
+    }
+    ProcessInspection.require_stopped()?
+    // Complete the interrupted exchange first. Its record must not describe the next replacement.
+    reconcile_backups(location, state_directory)?
+    let details = deadlock.data.Json.object([
+        ("operation", .Text("automatic_recovery")),
+        ("replacement_sha256", .Text(update.original_fingerprint.clone())),
+    ])
+    let saved = create_backup(location, current, state_directory, details)?
+    replace_cache(location, .Some(OriginalCache { digest: deadlock.data.sha256(current), backup: move saved }), update.original_bytes)?
+    // The installation has no effect now, so a later restore must not select it.
+    (try record_reversal(backup)).err()
 }
 
 /// Locks the cache of the account and completes interrupted writes.

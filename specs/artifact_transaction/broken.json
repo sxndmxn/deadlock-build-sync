@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "path": "artifact_transaction",
+  "description": "Broken mutation that removes the journal before deleting the retained staging directory, leaking orphans after a crash.",
+  "mutation": {
+    "kind": "replace_transition",
+    "transition": {
+      "name": "remove_retained",
+      "guard": { "and": [{ "eq": ["phase", "installed"] }, { "eq": ["journal", "present"] }] },
+      "updates": { "phase": "retained_removed", "journal": "absent" }
+    }
+  },
+  "expected_violated_invariant": "no_orphan_after_journal_removed"
+}

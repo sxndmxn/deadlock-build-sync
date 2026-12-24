@@ -1,0 +1,164 @@
+// Separates Blood source text into code and text literals, so a rule cannot match a comment.
+namespace deadlock.checks
+
+/// One text literal without its delimiters and interpolated expressions.
+struct Literal {
+    line: u64
+    text: str
+}
+
+/// The code has the lines of the source. A literal is an empty pair of quotation marks in the code.
+struct SourceText {
+    code: str
+    literals: Vec<Literal>
+}
+
+priv struct Scanner {
+    source: Vec<u8>
+    at: u64 = 0
+    line: u64 = 1
+    code: std.bytes.Bytes = std.bytes.Bytes.new()
+    literals: Vec<Literal> = []
+}
+
+priv fn Scanner.peek(scanner: Scanner, offset: u64) -> u8 {
+    if scanner.at + offset < scanner.source.len() { scanner.source[scanner.at + offset] } else { 0 }
+}
+
+priv fn Scanner.is_finished(scanner: Scanner) -> bool { scanner.at >= scanner.source.len() }
+
+/// Moves to the next byte. The code keeps each line feed.
+priv fn Scanner.skip(mut scanner: Scanner, count: u64) {
+    for _ in 0..count {
+        if scanner.peek(0) == '\n' {
+            scanner.line += 1
+            scanner.code.push_byte('\n')
+        }
+        scanner.at += 1
+    }
+}
+
+priv fn is_word_byte(byte: u8) -> bool {
+    byte == '_' || byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= 128
+}
+
+priv fn Scanner.starts_with(scanner: Scanner, text: str) -> bool {
+    for index in 0..text.len() { if scanner.peek(index) != text.byte(index) { return false } }
+    true
+}
+
+/// Returns the count of number signs in a raw literal such as `r#"`, or no value for other code.
+priv fn Scanner.raw_marks(scanner: Scanner) -> Option<u64> {
+    if scanner.peek(0) != 'r' || scanner.at > 0 && is_word_byte(scanner.source[scanner.at - 1]) { return .None }
+    let marks: u64 = 0
+    while scanner.peek(marks + 1) == '#' { marks += 1 }
+    if scanner.peek(marks + 1) == '"' { .Some(marks) } else { .None }
+}
+
+priv fn Scanner.add_literal(mut scanner: Scanner, line: u64, move bytes: Vec<u8>) {
+    scanner.literals.push(Literal { line, text: std.text.from_utf8_lossy(bytes) })
+}
+
+priv fn Scanner.read_raw(mut scanner: Scanner, marks: u64) {
+    let line = scanner.line
+    scanner.code.push_str("\"\"")
+    scanner.skip(marks + 2)
+    let ending = "\"${std.text.repeat("#", marks)}"
+    let bytes: Vec<u8> = []
+    while !scanner.is_finished() && !scanner.starts_with(ending) {
+        bytes.push(scanner.peek(0))
+        scanner.skip(1)
+    }
+    scanner.skip(ending.len())
+    scanner.add_literal(line, move bytes)
+}
+
+priv fn Scanner.read_text(mut scanner: Scanner) {
+    let line = scanner.line
+    let ending = if scanner.starts_with("\"\"\"") { "\"\"\"" } else { "\"" }
+    scanner.code.push_str("\"\"")
+    scanner.skip(ending.len())
+    let bytes: Vec<u8> = []
+    while !scanner.is_finished() && !scanner.starts_with(ending) {
+        if scanner.peek(0) == '\\' || scanner.starts_with("$$$$") {
+            bytes.push(if scanner.peek(0) == '\\' && scanner.peek(1) == 'n' { '\n' } else { scanner.peek(1) })
+            scanner.skip(2)
+        } else if scanner.starts_with("$${") {
+            scanner.skip(2)
+            scanner.read_code(true)
+        } else {
+            bytes.push(scanner.peek(0))
+            scanner.skip(1)
+        }
+    }
+    scanner.skip(ending.len())
+    scanner.add_literal(line, move bytes)
+}
+
+/// Returns the length of a character literal, or no value for another apostrophe.
+priv fn Scanner.character_length(scanner: Scanner) -> Option<u64> {
+    let first: u64 = if scanner.peek(1) == '\\' { 3 } else { 2 }
+    for length in first..first + 10 { if scanner.peek(length) == '\'' { return .Some(length + 1) } }
+    .None
+}
+
+/// Reads code to the end, or to the brace that ends an interpolated expression.
+priv fn Scanner.read_code(mut scanner: Scanner, is_expression: bool) {
+    let depth: u64 = 0
+    while !scanner.is_finished() {
+        if scanner.starts_with("//") {
+            while !scanner.is_finished() && scanner.peek(0) != '\n' { scanner.skip(1) }
+            continue
+        }
+        if scanner.raw_marks() is .Some(marks) {
+            scanner.read_raw(marks)
+            continue
+        }
+        let byte = scanner.peek(0)
+        if byte == '"' {
+            scanner.read_text()
+            continue
+        }
+        if byte == '\'' && scanner.character_length() is .Some(length) {
+            scanner.skip(length)
+            continue
+        }
+        if is_expression && byte == '}' && depth == 0 {
+            scanner.skip(1)
+            return
+        }
+        if byte == '{' { depth += 1 }
+        if byte == '}' && depth > 0 { depth -= 1 }
+        if byte != '\n' { scanner.code.push_byte(byte) }
+        scanner.skip(1)
+    }
+}
+
+fn SourceText.read(source: str) -> SourceText {
+    let scanner = Scanner { source: std.bytes.of_str(source) }
+    scanner.read_code(false)
+    SourceText { code: std.text.from_utf8_lossy(scanner.code.view_of()), literals: scanner.literals.clone() }
+}
+
+/// Returns the lines of the code that contain the word. A `*` at the end accepts a longer word.
+fn SourceText.find_word(source: SourceText, word: str) -> Vec<u64> {
+    let is_prefix = word.ends_with("*")
+    let text = if is_prefix { word[..word.len() - 1].clone() } else { word.clone() }
+    let lines = source.code.split("\n")
+    let found: Vec<u64> = []
+    for index in 0..lines.len() {
+        let line = lines[index]
+        let from: u64 = 0
+        while (try line.find_from(text, from)).ok() is .Some(start) {
+            let end = start + text.len()
+            let starts = start == 0 || !is_word_byte(line.byte(start - 1)) && line.byte(start - 1) != '.' || !is_word_byte(text.byte(0))
+            let ends = is_prefix || end == line.len() || !is_word_byte(line.byte(end))
+            if starts && ends {
+                found.push(index + 1)
+                break
+            }
+            from = end
+        }
+    }
+    found
+}

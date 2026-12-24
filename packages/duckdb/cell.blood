@@ -1,0 +1,144 @@
+// The values in the current row of a session.
+namespace deadlock.duckdb
+
+const TYPE_BOOLEAN: u32 = 1
+const TYPE_TINYINT: u32 = 2
+const TYPE_SMALLINT: u32 = 3
+const TYPE_INTEGER: u32 = 4
+const TYPE_BIGINT: u32 = 5
+const TYPE_UTINYINT: u32 = 6
+const TYPE_USMALLINT: u32 = 7
+const TYPE_UINTEGER: u32 = 8
+const TYPE_UBIGINT: u32 = 9
+const TYPE_FLOAT: u32 = 10
+const TYPE_DOUBLE: u32 = 11
+const TYPE_HUGEINT: u32 = 16
+const TYPE_VARCHAR: u32 = 17
+const TYPE_LIST: u32 = 24
+/// DuckDB keeps a text of this length or less in the cell.
+const INLINE_TEXT_BYTES: u64 = 12
+
+/// One value that is not null.
+@derive(Copy)
+priv struct Cell {
+    kind: u32
+    vector: u64
+    /// The address of the first value in the column.
+    data: u64
+    row: u64
+}
+
+/// An integer with its sign. Together the two ranges hold each value that a caller can request.
+@derive(Copy)
+priv enum Integer {
+    Unsigned(u64)
+    Negative(i64)
+}
+
+priv fn type_error(column: u64) -> Error { Error { message: "Column $column has another type or an excessive value" } }
+
+/// The validity mask has one bit for each row. A column without null values has no mask.
+priv fn is_valid(mask: u64, row: u64) -> bool needs { Native } { mask == 0 || (read_word(mask + row / 64 * 8) >> (row % 64)) & 1 == 1 }
+
+priv fn read_cell(session: Session, column: u64) -> Cell needs { Native } fails { Error } {
+    let chunk = session.word(CHUNK)
+    if chunk == 0 || column >= Native.chunk_columns(chunk) { fail type_error(column) }
+    let vector = Native.chunk_vector(chunk, column)
+    let row = session.word(ROW)
+    if !is_valid(Native.vector_validity(vector), row) { fail Error { message: "Column $column has a null value" } }
+    Cell { kind: Native.column_type(session.cursor, column), vector, data: Native.vector_data(vector), row }
+}
+
+/// Reads the bits of the value in a column of fixed size.
+priv fn Cell.bits(cell: Cell, size: u64) -> u64 needs { Native } { read_value(cell.data + cell.row * size, size) }
+
+/// Converts a value with the sign bit to a negative number.
+priv fn negative(bits: u64) -> Integer { .Negative(-1 - (~bits).to_i64()) }
+
+/// Reads a signed value of 1 to 8 bytes.
+priv fn read_signed(cell: Cell, size: u64) -> Integer needs { Native } {
+    let bits = cell.bits(size)
+    let sign: u64 = 1 << (size * 8 - 1)
+    if bits & sign == 0 { .Unsigned(bits) } else { negative(bits | ~(sign - 1)) }
+}
+
+/// The upper word of a HUGEINT is 0 for an unsigned 64-bit value and -1 for a negative 64-bit value.
+priv fn read_huge(cell: Cell) -> Option<Integer> needs { Native } {
+    let address = cell.data + cell.row * 16
+    let lower = read_word(address)
+    let upper = read_word(address + 8)
+    if upper == 0 { return .Some(.Unsigned(lower)) }
+    if upper != std.u64.MAX || lower < 1 << 63 { return .None }
+    .Some(negative(lower))
+}
+
+/// Reads an integer or boolean value.
+priv fn read_integer(cell: Cell) -> Option<Integer> needs { Native } {
+    match cell.kind {
+        TYPE_BOOLEAN | TYPE_UTINYINT => .Some(.Unsigned(cell.bits(1))),
+        TYPE_USMALLINT => .Some(.Unsigned(cell.bits(2))),
+        TYPE_UINTEGER => .Some(.Unsigned(cell.bits(4))),
+        TYPE_UBIGINT => .Some(.Unsigned(cell.bits(8))),
+        TYPE_TINYINT => .Some(read_signed(cell, 1)),
+        TYPE_SMALLINT => .Some(read_signed(cell, 2)),
+        TYPE_INTEGER => .Some(read_signed(cell, 4)),
+        TYPE_BIGINT => .Some(read_signed(cell, 8)),
+        TYPE_HUGEINT => read_huge(cell),
+        _ => .None,
+    }
+}
+
+pub fn Session.unsigned(session: Session, column: u64) -> u64 needs { Native } fails { Error } {
+    let .Some(.Unsigned(value)) = read_integer(read_cell(session, column)?) else { fail type_error(column) }
+    value
+}
+
+pub fn Session.signed(session: Session, column: u64) -> i64 needs { Native } fails { Error } {
+    let .Some(value) = read_integer(read_cell(session, column)?) else { fail type_error(column) }
+    match value {
+        .Negative(number) => number,
+        .Unsigned(number) => if number <= std.i64.MAX.to_u64() { number.to_i64() } else { fail type_error(column) },
+    }
+}
+
+pub fn Session.float(session: Session, column: u64) -> f64 needs { Native } fails { Error } {
+    let cell = read_cell(session, column)?
+    match cell.kind {
+        TYPE_FLOAT => std.f32.from_bits(cell.bits(4).to_u32()).to_f64(),
+        TYPE_DOUBLE => std.f64.from_bits(cell.bits(8)),
+        _ => fail type_error(column),
+    }
+}
+
+pub fn Session.text(session: Session, column: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let cell = read_cell(session, column)?
+    if cell.kind != TYPE_VARCHAR { fail type_error(column) }
+    let address = cell.data + cell.row * 16
+    let length = read_value(address, 4)
+    let start = if length <= INLINE_TEXT_BYTES { address + 4 } else { read_word(address + 8) }
+    std.bytes.Bytes.from_vec(copy_bytes(start, length))
+}
+
+/// Reads a list of unsigned 64-bit integers without null members.
+pub fn Session.unsigned_list(session: Session, column: u64) -> Vec<u64> needs { Native } fails { Error } {
+    let cell = read_cell(session, column)?
+    if cell.kind != TYPE_LIST { fail type_error(column) }
+    let child = Native.list_child(cell.vector)
+    let words = allocate_words(1)
+    defer Native.release(words)
+    write_word(words, Native.vector_type(child))
+    let kind = Native.type_id(read_word(words))
+    Native.destroy_type(words)
+    if kind != TYPE_UBIGINT { fail type_error(column) }
+    let entry = cell.data + cell.row * 16
+    let offset = read_word(entry)
+    let length = read_word(entry + 8)
+    let mask = Native.vector_validity(child)
+    let data = Native.vector_data(child)
+    let members: Vec<u64> = Vec.with_capacity(length)
+    for index in offset..offset + length {
+        if !is_valid(mask, index) { fail type_error(column) }
+        members.push(read_word(data + index * 8))
+    }
+    members
+}

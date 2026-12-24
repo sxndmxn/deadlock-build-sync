@@ -80,10 +80,9 @@ priv fn remove_unlocked_run(path: str) -> bool needs { std.sys.Fs, std.sys.Clock
 pub fn extract_run(request: RefreshRequest) -> ExtractedRun
     needs { deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
     fails { deadlock.data.Error } {
-    if request.resume && request.run_id.is_none() { fail deadlock.data.Error.new("Resume requires --run-id.") }
     request.extraction_resources.validate()?
     request.ranks.validate()?
-    let paths = RunPaths.create(request.root, request.run_id)?
+    let paths = if request.resume { open_resumed_run(request)? } else { RunPaths.create(request.root, request.run_id)? }
     let lock = try { std.sys.Fs.open(std.path.join(paths.run, RUN_LOCK_FILE), .ReadWriteCreate)? } catch {
         problem => fail deadlock.data.io_error(problem)
     }
@@ -97,6 +96,12 @@ pub fn extract_run(request: RefreshRequest) -> ExtractedRun
     }
     if request.resume { validate_resume(paths, request)? } else { capture_run(paths, request)? }
     extracted
+}
+
+/// Opens the run of a resume request. A run that does not exist gets no directory.
+priv fn open_resumed_run(request: RefreshRequest) -> RunPaths needs { std.sys.Fs } fails { deadlock.data.Error } {
+    let .Some(identifier) = request.run_id else { fail deadlock.data.Error.new("Resume requires --run-id.") }
+    RunPaths.open(run_directory(request.root, identifier)?)?
 }
 
 pub fn cohort_start(requested: i64) -> i64 fails { deadlock.data.Error } {

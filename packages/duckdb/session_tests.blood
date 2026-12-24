@@ -90,3 +90,47 @@ test "sixteen sessions operate at the same time" {
         for index in 0..16 { assert counts[index] == .Ok(limits[index]) }
     }
 }
+
+test "each column type gives its extreme values" {
+    provide { Native } {
+        let session = Session.open(":memory:", Options { threads: 1, memory_limit_mb: 256 })?
+        defer Session.close(move session)
+        let none: std.BTreeMap<str, Value> = std.BTreeMap.new()
+        // The first row makes each value read from a row after zero.
+        session.query("SELECT * FROM (VALUES (0::TINYINT, 0::SMALLINT, 0::INTEGER, 0::BIGINT, 0::HUGEINT, 0::HUGEINT), (-128, -32768, -2147483648, -9223372036854775808, -9223372036854775808, -9223372036854775809), (127, 32767, 2147483647, 9223372036854775807, 18446744073709551615, 18446744073709551616)) AS v", none)?
+        assert session.next()? && session.next()?
+        assert [session.signed(column)? for column in 0..5] == [-128, -32768, -2147483648, std.i64.MIN, std.i64.MIN]
+        assert (try session.signed(5)).is_err() && (try session.unsigned(0)).is_err() && (try session.unsigned(4)).is_err()
+        assert session.next()?
+        assert [session.unsigned(column)? for column in 0..5] == [127, 32767, 2147483647, 9223372036854775807, std.u64.MAX]
+        assert session.signed(3)? == std.i64.MAX && (try session.signed(4)).is_err() && (try session.unsigned(5)).is_err()
+
+        session.query("SELECT 255::UTINYINT, 65535::USMALLINT, 4294967295::UINTEGER, false, -1.5::FLOAT, 'inf'::DOUBLE, 'twelve bytes', 'thirteen byte', '', []::UBIGINT[], DATE '2026-01-01'", none)?
+        assert session.next()?
+        assert [session.unsigned(column)? for column in 0..4] == [255, 65535, 4294967295, 0]
+        assert session.float(4)? == -1.5 && session.float(5)? == std.f64.INFINITY && (try session.float(0)).is_err()
+        assert [session.text(column)?.to_str()? for column in 6..9] == ["twelve bytes", "thirteen byte", ""]
+        assert session.unsigned_list(9)?.is_empty()
+        assert (try session.unsigned(10)).is_err() && (try session.text(9)).is_err() && (try session.unsigned_list(8)).is_err()
+    }
+}
+
+test "a result with many chunks and null values gives each row one time" {
+    provide { Native } {
+        let session = Session.open(":memory:", Options { threads: 2, memory_limit_mb: 256 })?
+        defer Session.close(move session)
+        let none: std.BTreeMap<str, Value> = std.BTreeMap.new()
+        // The first two statements run before the query.
+        session.query("CREATE TABLE a AS SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE [i::UBIGINT, (i + 1)::UBIGINT] END AS l FROM range(10000) AS r(i); DELETE FROM a WHERE i >= 9000; SELECT i, l FROM a ORDER BY i", none)?
+        let count: u64 = 0
+        while session.next()? {
+            assert session.unsigned(0)? == count
+            if count % 3 == 0 { assert (try session.unsigned_list(1)).is_err() } else { assert session.unsigned_list(1)? == [count, count + 1] }
+            count += 1
+        }
+        assert count == 9000
+        assert (try session.unsigned(0)).is_err()
+        assert failure_text(session, "SELECT 'a\0b'") == "A DuckDB text contains a zero byte"
+        assert (try session.query("", none)) is .Err(problem) && problem.message == "The SQL text has no statement"
+    }
+}
