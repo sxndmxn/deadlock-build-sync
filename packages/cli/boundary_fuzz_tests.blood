@@ -64,7 +64,7 @@ FROM (VALUES (1, 2, NULL), (1, 2, 42), (2, 1, 42), (2, 2, NULL),
     assert std.text.join(builds, " ") == "42 null null null"
 }
 
-test "hostile text, ranks, times, and patches in an extraction" {
+test "fuzz_match_extraction_data" {
     provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
         let resources = deadlock.analysis.ExtractionResources { memory_limit_mb: 128, threads: 1 }
         let database = deadlock.analysis.AnalysisDatabase.open(":memory:", resources)?
