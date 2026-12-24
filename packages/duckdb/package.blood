@@ -5,7 +5,7 @@ Package {
         symbols: ["duckdb_*", "calloc", "free", "memcpy", "strlen"]
         linux: Link {
             lib_dirs: ["native/lib"]
-            libs: ["duckdb", "duckdb_static_extension_autoregister", "stdc++", "m", "dl", "pthread"]
+            libs: ["duckdb", "stdc++", "m", "dl", "pthread"]
         }
     }
 }

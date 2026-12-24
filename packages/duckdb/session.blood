@@ -99,7 +99,7 @@ priv fn connect(move database: std.sync.Shared<u64>) -> Session needs { Native }
 }
 
 pub fn Session.open(path: str, options: Options) -> Session needs { Native } fails { Error } {
-    if Native.extension_marker().is_null() { fail Error { message: "The DuckDB extensions are not in the program" } }
+    if Native.register_extensions() != 0 { fail Error { message: "Cannot register the DuckDB extensions" } }
     connect(std.sync.Shared.new(open_database(path, options)?))?
 }
 

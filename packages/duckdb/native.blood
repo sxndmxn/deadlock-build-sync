@@ -5,6 +5,8 @@ const STATE_SUCCESS: i32 = 0
 
 /// The functions of the DuckDB C interface. A `u64` is an opaque DuckDB handle or an address.
 pub shareable extern service Native {
+    /// Registers the JSON, Parquet, and core function extensions. A later call has no effect.
+    fn register_extensions() -> i32 = "duckdb_register_static_extensions";
     fn create_config(output: u64) -> i32 = "duckdb_create_config";
     fn set_config(config: u64, name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "duckdb_set_config";
     fn destroy_config(config: u64) = "duckdb_destroy_config";
@@ -56,9 +58,6 @@ pub shareable extern service Native {
     fn copy(@ptr mut output: [u8], source: u64, size: u64) -> u64 = "memcpy";
     fn copy_out(@ptr mut output: [u64], source: u64, size: u64) -> u64 = "memcpy";
     fn copy_in(output: u64, @ptr source: [u64], size: u64) -> u64 = "memcpy";
-    /// This symbol selects the archive member that registers the JSON and Parquet extensions.
-    @c_symbol("duckdb_rs_static_extension_autoregister")
-    fn extension_marker() -> std.ffi.Ptr<i32>;
 }
 
 /// Reads an unsigned value of 1 to 8 bytes.
