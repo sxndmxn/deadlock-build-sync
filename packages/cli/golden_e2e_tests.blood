@@ -379,7 +379,7 @@ priv struct ProgramOutput {
 
 /// Runs the program with its own output and only the given environment variables.
 priv fn run_isolated_program(variables: std.sys.EnvMap, arguments: [str]) -> ProgramOutput
-    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, deadlock.steam.NewName, std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.input.HttpTransport, deadlock.steam.NewName, std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     provide { std.sys.Env.Fixed(variables.clone()), std.sys.Stdio.Capture, deadlock.data.Trace.File, StoppedProcesses } {
         provide { deadlock.steam.SystemFileMetadata } {
             let result = try run_program(arguments)
@@ -422,7 +422,7 @@ priv fn run_seeded_program(root: str, url: str)
     let synced = run_isolated_program(variables, [
         "--trace", "stages", "sync", "--run-id", "seeded-cli", "--resume", "--artifacts", artifacts.clone(), "--cache-path", cache.clone(),
         "--account-id", "7", "--persona", "CliTester", "--api-base-url", url.clone(),
-    ])?
+    ])
     assert "${synced.code} ${synced.err}".starts_with("0 ")
     let result = deadlock.data.parse_json(synced.out)?
     assert member_at(result, "created") == .Unsigned(13) && member_at(result, "changed") == .Bool(true)
@@ -434,17 +434,17 @@ priv fn run_seeded_program(root: str, url: str)
 
     let status = run_isolated_program(variables, [
         "status", "--json", "--artifacts", artifacts.clone(), "--cache-path", cache.clone(), "--account-id", "7", "--api-base-url", url.clone(),
-    ])?
+    ])
     assert "${status.code} ${status.err}" == "0 "
 
     // The summary of a trace starts no trace, because a new trace removes old traces.
     let traced = std.sys.EnvMap.from([("HOME", home.clone()), ("XDG_STATE_HOME", state.clone()), (TRACE_VARIABLE, "stages")])?
     let before = std.sys.Fs.list(std.path.join(state, "deadlock-build-sync/traces"))?.len()
-    let summary = run_isolated_program(traced, ["trace-summary", trace.clone()])?
+    let summary = run_isolated_program(traced, ["trace-summary", trace.clone()])
     assert "${summary.code} ${summary.err}" == "0 " && summary.out.contains("Command: sync")
     assert path_exists(trace)? && std.sys.Fs.list(std.path.join(state, "deadlock-build-sync/traces"))?.len() == before
 
-    let restored = run_isolated_program(variables, ["restore", "--cache-path", cache.clone(), "--account-id", "7"])?
+    let restored = run_isolated_program(variables, ["restore", "--cache-path", cache.clone(), "--account-id", "7"])
     assert restored.code == 0 && read_bytes(cache)? == original
 }
 

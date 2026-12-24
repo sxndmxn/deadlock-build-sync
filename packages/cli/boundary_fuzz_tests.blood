@@ -1,0 +1,388 @@
+// Hostile inputs at the boundary of each golden path. Each group starts from an accepted
+// input, so a refusal shows the effect of the hostile part.
+namespace deadlock.cli
+
+/// Changes the state of the xorshift64 generator and returns it. The inputs are equal in each run.
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+priv fn next_byte(mut state: u64) -> u8 { (next_random(mut state) & 0xff).to_u8() }
+
+test "the generator has the xorshift64 sequence" {
+    let state: u64 = 0x5EED_CAFE_1234_5678
+    assert next_random(mut state) == 4_552_786_540_562_129_108
+    assert next_random(mut state) == 11_083_784_628_768_264_341
+    assert next_random(mut state) == 1_557_491_564_834_259_060
+}
+
+/// Returns the document with another member at the path. A number selects a list member.
+priv fn with_member(document: deadlock.data.Json, path: str, value: deadlock.data.Json) -> deadlock.data.Json {
+    let names = path.split("/")
+    let first = names[0].clone()
+    let rest = std.text.join(names.slice(1, names.len()), "/")
+    if document is .List(rows) {
+        let index = std.num.parse_u64(first) ?? rows.len()
+        let changed: Vec<deadlock.data.Json> = []
+        for at in 0..rows.len() {
+            let replaced = at == index
+            changed.push(if !replaced { rows[at].clone() } else if rest.is_empty() { value.clone() } else { with_member(rows[at], rest, value) })
+        }
+        return .List(move changed)
+    }
+    let changed = document.clone()
+    changed.set(first, if rest.is_empty() { value.clone() } else { with_member(member_at(document, first), rest, value) })
+    changed
+}
+
+/// A tied revision with two public build IDs has none, and an obsolete revision has no effect.
+priv fn check_public_build_revisions(database: deadlock.analysis.AnalysisDatabase)
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Fs } fails { deadlock.data.Error, std.sys.IoError, std.Malformed } {
+    database.run(r#"CREATE SCHEMA remote_cache;
+CREATE TABLE remote_cache.players AS
+SELECT
+    n AS match_id, 1 AS account_id, 0 AS player_slot, 'Team0' AS team,
+    1 AS hero_id, build AS hero_build_id, 80 AS average_badge, true AS won,
+    TIMESTAMP '2026-10-10' AS start_time, 1800 AS duration_s,
+    true AS rewards_eligible, 'Win' AS player_match_outcome,
+    0 AS player_rank_initial_calibration_games,
+    [42] AS "items.item_id", [540] AS "items.game_time_s",
+    [0] AS "items.sold_time_s", [0] AS "items.imbued_ability_id",
+    [540] AS "stats.time_stamp_s", [5000] AS "stats.net_worth",
+    revision AS created_at, true AS in_cohort
+FROM (VALUES (1, 2, NULL), (1, 2, 42), (2, 1, 42), (2, 2, NULL),
+             (3, 2, 42), (3, 2, 99), (4, 2, NULL)) AS changes(n, revision, build);"#)?
+    let parameters: std.BTreeMap<str, deadlock.duckdb.Value> = std.BTreeMap.new()
+    parameters.insert("as_of", .Text("2026-10-11"))
+    database.execute(std.sys.Fs.read_text("packages/analysis/sql/extract/create_source_players.sql")?, parameters)?
+    let rows = database.query_rows("SELECT match_id, hero_build_id FROM source_players ORDER BY match_id", std.BTreeMap.new())?
+    let builds = [deadlock.data.compact_json(member_at(row, "hero_build_id")).to_str() ?? "" for row in rows]
+    assert std.text.join(builds, " ") == "42 null null null"
+}
+
+test "hostile text, ranks, times, and patches in an extraction" {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+        let resources = deadlock.analysis.ExtractionResources { memory_limit_mb: 128, threads: 1 }
+        let database = deadlock.analysis.AnalysisDatabase.open(":memory:", resources)?
+        defer deadlock.analysis.AnalysisDatabase.close(move database)
+        check_public_build_revisions(database)?
+
+        database.run("CREATE TABLE safe_items (item_id UBIGINT, label VARCHAR)")?
+        let payloads = ["'; DROP TABLE safe_items; --", "\" OR 1=1 --", "$$(whoami)", "item\0null", "UNION SELECT * FROM sqlite_master"]
+        for index in 0..payloads.len() {
+            database.insert_rows("INSERT INTO safe_items VALUES (?, ?)", [[.Unsigned(index + 1), .Text(payloads[index].clone())]])?
+        }
+        let rows = database.query_rows("SELECT label FROM safe_items ORDER BY item_id", std.BTreeMap.new())?
+        assert [deadlock.data.text(row, "label")?.to_owned() for row in rows] == payloads
+
+        for text in ["", "0", "999", "oracle-vii", "ritualist-0", "'; DROP TABLE", "999999999999"] {
+            assert "$text ${(try deadlock.data.Rank.parse(text)).is_err()}" == "$text true"
+        }
+        let minimum = deadlock.data.Rank.parse("ritualist-i")?
+        let maximum = deadlock.data.Rank.parse("eternus-v")?
+        let _ = deadlock.data.RankRange { minimum, maximum }.validate()?
+        assert (try deadlock.data.RankRange { minimum: maximum, maximum: minimum }.validate()).is_err()
+
+        for text in ["", "1969-12-31T23:59:59Z", "not-a-date", "2026-13-40", "2026-01-01; DROP"] {
+            assert "$text ${(try deadlock.data.parse_timestamp(text)).is_err()}" == "$text true"
+        }
+        assert deadlock.data.parse_timestamp("2026-10-10T00:00:00Z")? == SEED_COHORT_SINCE
+        assert deadlock.data.parse_timestamp("2026-10-10 00:00:00")? == SEED_COHORT_SINCE
+
+        assert (try deadlock.input.parse_patch_feed(.Object([]), .None)).is_err()
+        assert deadlock.input.parse_patch_feed(seed_patches("Minor Update"), .None)?.title == "Minor Update"
+    }
+}
+
+test "fuzz_match_extraction" {
+    provide { std.sys.Host, deadlock.data.Trace.Off, ReferenceApi([ReferenceReply { path: "/v1/assets/heroes?good=1", body: "[]" }]) } {
+        let timeout = std.time.seconds(5)
+        let addresses = [
+            "", "ftp://example.com", "file:///etc/passwd", "http://user:pass@127.0.0.1:8080", "https://api.deadlock-api.com?admin=true",
+            "https://api.deadlock-api.com#fragment", "https://", "http://127.0.0.1\r\nX-Injected: 1",
+        ]
+        for address in addresses {
+            assert "$address ${error_text(try deadlock.input.JsonHttpClient.new(address, timeout, 1)).is_empty()}" == "$address false"
+        }
+        let _ = deadlock.input.JsonHttpClient.new("https://api.deadlock-api.com", timeout, 1)?
+        let client = deadlock.input.JsonHttpClient.new(REFERENCE_URL, timeout, 1)?
+        let parameters: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
+        parameters.insert("good", .Unsigned(1))
+        let _ = client.get_json("/v1/assets/heroes", parameters)?
+        parameters.insert("bad", deadlock.data.Json.object([("nested", .Bool(true))]))
+        assert (try client.get_json("/v1/assets/heroes", parameters)).is_err()
+        assert ReferenceLog.differences() == []
+
+        let root = std.test.TempDir.with_prefix("fuzz-extraction")?
+        defer root.close_quiet()
+        let identifiers = [
+            "", ".", "..", "../outside", "nested/path", "/etc/passwd", "run;rm -rf /", "run\0null", "space run", std.text.repeat("a", 121),
+        ]
+        for identifier in identifiers {
+            assert "$identifier ${(try deadlock.analysis.RunPaths.create(root.path(), .Some(identifier.clone()))).is_err()}" == "$identifier true"
+        }
+        assert std.sys.Fs.list(root.path())?.is_empty()
+        let paths = deadlock.analysis.RunPaths.create(root.path(), .Some("valid-run_2026"))?
+        assert std.sys.Fs.stat(paths.raw)?.kind is .Dir
+    }
+}
+
+test "fuzz_build_generation" {
+    provide { std.sys.Host } {
+        let not_a_number = std.f64.INFINITY - std.f64.INFINITY
+        let rules = [
+            deadlock.guides.BuildRules { variant_distinct_items: 0, variant_separation: 0.3 },
+            deadlock.guides.BuildRules { variant_distinct_items: 1, variant_separation: -0.01 },
+            deadlock.guides.BuildRules { variant_distinct_items: 1, variant_separation: 1.01 },
+            deadlock.guides.BuildRules { variant_distinct_items: 1, variant_separation: not_a_number },
+            deadlock.guides.BuildRules { variant_distinct_items: 1, variant_separation: std.f64.INFINITY },
+        ]
+        for rule in rules { assert error_text(try rule.validate()) != "" }
+        deadlock.guides.BuildRules {}.validate()?
+
+        let root = std.test.TempDir.with_prefix("fuzz-generation")?
+        defer root.close_quiet()
+        let path = std.path.join(root.path(), "catalog.json")
+        let accepted = reference_catalog()?.to_json()
+        deadlock.data.atomic_write_json(path, accepted)?
+        let _ = deadlock.guides.HeroBuildCatalog.read(path)?
+        // A record without its hostile numbers is valid.
+        let record = deadlock.data.Json.object([("wins", .Unsigned(0)), ("matches", .Unsigned(0))])
+        deadlock.data.atomic_write_json(path, with_member(accepted, "heroes/0/evaluation/core_record", record))?
+        let _ = deadlock.guides.HeroBuildCatalog.read(path)?
+        let changes: [(str, deadlock.data.Json); 6] = [
+            ("heroes/0/evaluation/core_record", deadlock.data.Json.object([("wins", .Unsigned(std.u64.MAX)), ("matches", .Unsigned(0))])),
+            ("injected_field", .Text("evil")),
+            ("schema_version", .Unsigned(0)),
+            ("cohort/minimum_badge", .Unsigned(999)),
+            ("heroes/0/variant_id", .Text("../traversal")),
+            ("heroes/0/core/0/tier", .Unsigned(9)),
+        ]
+        for (name, value) in changes {
+            deadlock.data.atomic_write_json(path, with_member(accepted, name, value))?
+            assert "$name ${(try deadlock.guides.HeroBuildCatalog.read(path)).is_err()}" == "$name true"
+        }
+    }
+}
+
+test "fuzz_artifact_transaction" {
+    provide { std.sys.Host } {
+        let root = std.test.TempDir.with_prefix("fuzz-artifacts")?
+        defer root.close_quiet()
+        let destination = std.path.join(root.path(), "artifacts")
+        let journal = std.path.join(root.path(), ".artifacts.transaction.json")
+        let retained = std.path.join(root.path(), ".deadlock-artifacts.x")
+        let catalog = current_reference_catalog()?
+        std.sys.Fs.make_dir_all(retained)?
+        write_build_artifacts(std.path.join(retained, "new"), catalog)?
+        std.sys.Fs.remove(std.path.join(retained, ".new.lock")) ?? ()
+        let digest = deadlock.data.file_sha256(std.path.join(retained, "new/$CATALOG_FILE"))?
+        let accepted = deadlock.data.Json.object([
+            ("schema_version", .Unsigned(2)), ("destination", .Text("artifacts")), ("directory", .Text(".deadlock-artifacts.x")),
+            ("had_previous", .Bool(false)), ("catalog_sha256", .Text(digest.clone())), ("previous_sha256", .Null),
+        ])
+        let changes: [(str, deadlock.data.Json); 10] = [
+            ("directory", .Text("../outside")),
+            ("directory", .Text(".deadlock-artifacts.")),
+            ("directory", .Text("artifacts/sub")),
+            ("schema_version", .Unsigned(3)),
+            ("destination", .Text("other")),
+            ("had_previous", .Bool(true)),
+            ("had_previous", .Text("no")),
+            ("catalog_sha256", .Text(std.text.repeat("0", 64))),
+            ("previous_sha256", .Text(std.text.repeat("0", 64))),
+            ("extra", .Unsigned(1)),
+        ]
+        for (name, value) in changes {
+            deadlock.data.atomic_write_json(journal, with_member(accepted, name, value))?
+            let text = deadlock.data.compact_json(value).to_str() ?? ""
+            assert "$name $text ${(try recover_artifacts(destination)).is_err()}" == "$name $text true"
+            assert path_exists(journal)? && is_file(std.path.join(retained, "new/$CATALOG_FILE"))? && !path_exists(destination)?
+        }
+        deadlock.data.atomic_write_json(journal, accepted)?
+        assert error_text(try recover_artifacts(destination)) == ""
+        assert !path_exists(journal)? && !path_exists(retained)?
+
+        // A link with the catalog name does not make a directory of the user an artifact directory.
+        let foreign = std.path.join(root.path(), "user-files")
+        std.sys.Fs.make_dir_all(foreign)?
+        std.sys.write_text(std.path.join(foreign, "important.txt"), "keep")?
+        std.sys.write_text(std.path.join(root.path(), "decoy.json"), "{}")?
+        std.sys.Fs.symlink(std.path.join(root.path(), "decoy.json"), std.path.join(foreign, CATALOG_FILE))?
+        assert error_text(try prepare_artifacts(foreign)) != ""
+        assert std.sys.Fs.read_text(std.path.join(foreign, "important.txt"))? == "keep"
+
+        write_build_artifacts(destination, catalog)?
+        assert deadlock.data.file_sha256(std.path.join(destination, CATALOG_FILE))? == digest
+    }
+}
+
+/// Gives the bytes to each decoder. The test fails only when a decoder stops the program.
+priv fn decode_hostile_bytes(bytes: Vec<u8>) {
+    let _ = (try deadlock.steam.decode_kv3(bytes)).is_ok()
+    let _ = (try deadlock.steam.SteamCache.from_bytes(bytes.clone())).is_ok()
+    let _ = (try deadlock.steam.parse_hero_build_metadata(bytes)).is_ok()
+    let _ = (try deadlock.steam.decode_hero_build(bytes)).is_ok()
+    // Short inputs reach the protobuf wire types 3, 4, 6, and 7.
+    let _ = (try deadlock.steam.parse_hero_build_metadata(bytes.slice(0, std.num.min(bytes.len(), 16)))).is_ok()
+}
+
+test "fuzz_steam_install" {
+    provide { std.sys.Host } {
+        let encoded = std.sys.Fs.read_text("tests/fixtures/keyvalues3-v5.kv3.b64")?.replace("\n", "").replace("\r", "")
+        let accepted = std.enc.base64_decode_vec(encoded, .Standard)?
+        assert deadlock.steam.decode_kv3(accepted)?.version == 5
+        let state: u64 = 0x5EED_CAFE_1234_5678
+        let prefixes: [Vec<u8>; 6] = [[], ['V', 'K', 'V', 3], [1, '3', 'V', 'K'], [2, '3', 'V', 'K'], [4, '3', 'V', 'K'], [5, '3', 'V', 'K']]
+        for step in 0..200 {
+            let bytes: Vec<u8> = []
+            if step < 120 {
+                bytes = accepted.clone()
+                for _ in 0..next_random(mut state) % 8 + 1 {
+                    let position = next_random(mut state) % bytes.len()
+                    bytes[position] = bytes[position] ^ (next_byte(mut state) | 1)
+                }
+                if step % 5 == 0 { bytes.truncate(next_random(mut state) % bytes.len()) }
+            } else {
+                bytes = prefixes[step % 6].clone()
+                for _ in 0..next_random(mut state) % 64 { bytes.push(next_byte(mut state)) }
+            }
+            decode_hostile_bytes(bytes)
+        }
+
+        let root = std.test.TempDir.with_prefix("fuzz-persona")?
+        defer root.close_quiet()
+        std.sys.Fs.make_dir_all(std.path.join(root.path(), "config"))?
+        let users = std.path.join(root.path(), "config/loginusers.vdf")
+        let hostile: [Vec<u8>; 3] = [
+            [0xff, 0xfe, 0xfd, ' ', 'i', 'n', 'v', 'a', 'l', 'i', 'd'],
+            std.bytes.of_str(r#""users" { "76561197960265735" { "PersonaName" "   " } }"#),
+            std.bytes.of_str(r#""users" { "broken" { "PersonaName" "\"\"\"\\" } }"#),
+        ]
+        for bytes in hostile {
+            std.sys.Fs.write(users, bytes)?
+            assert deadlock.steam.local_steam_persona(SEED_ACCOUNT_ID, [root.path().clone()]) is .None
+        }
+        std.sys.write_text(users, "\"users\"\n{\n\t\"76561197960265735\"\n\t{\n\t\t\"PersonaName\"\t\t\"Valid\\\\Player\\\"1\"\n\t}\n}\n")?
+        assert deadlock.steam.local_steam_persona(SEED_ACCOUNT_ID, [root.path().clone()]) == .Some("Valid\\Player\"1")
+    }
+}
+
+test "fuzz_steam_restore" {
+    provide { std.sys.Host, std.os.Libc, StoppedProcesses, deadlock.steam.NewName } { provide { deadlock.steam.SystemFileMetadata } {
+        let root = std.test.TempDir.with_prefix("fuzz-restore")?
+        defer root.close_quiet()
+        let location = seed_cache_location(std.path.join(root.path(), "steam"))?
+        let bytes = read_bytes(location.cache_path)?
+        std.sys.write_text(location.cache_path, "not-valid-kv3")?
+        let state = std.path.join(root.path(), "state")
+        let accepted = deadlock.data.Json.object([
+            ("account_id", .Unsigned(SEED_ACCOUNT_ID.to_u64())), ("cache_path", deadlock.data.Json.text(location.cache_path)),
+            ("created_at", .Text("2026-10-10T00:00:00Z")), ("cache_sha256", .Text(deadlock.data.sha256(bytes))), ("remote_cache_sha256", .Null),
+            ("operation", .Text("install")), ("state", .Text("committed")),
+        ])
+        let changes: [(str, deadlock.data.Json); 9] = [
+            ("created_at", .Text("not-rfc3339")),
+            ("cache_sha256", .Text("INVALID")),
+            ("cache_sha256", .Text(std.text.repeat("a", 64))),
+            ("account_id", .Unsigned(99)),
+            ("cache_path", .Text("/another/cached_hero_builds.kv3")),
+            ("operation", .Text("restore")),
+            ("operation", .Unsigned(123)),
+            ("state", .Text("prepared")),
+            // The manifest is valid, but the bytes of this backup are not.
+            ("cache_sha256", .Text(deadlock.data.sha256("corrupt-bytes"))),
+        ]
+        for index in 0..changes.len() {
+            let backup = std.path.join(state, "backups/$SEED_ACCOUNT_ID/20261010T00000${index}Z")
+            std.sys.Fs.make_dir_all(backup)?
+            let (name, value) = changes[index]
+            let file = std.path.join(backup, "cached_hero_builds.kv3")
+            if index + 1 < changes.len() { std.sys.Fs.write(file, bytes)? } else { std.sys.write_text(file, "corrupt-bytes")? }
+            deadlock.data.atomic_write_json(std.path.join(backup, "manifest.json"), with_member(accepted, name, value))?
+            assert "$index ${error_text(try deadlock.steam.restore_latest(location, state))}"
+                == "$index No valid installation backup exists for this destination"
+            assert std.sys.Fs.read_text(location.cache_path)? == "not-valid-kv3"
+        }
+        // The manifest without a change is valid, so each change caused its refusal.
+        let backup = std.path.join(state, "backups/$SEED_ACCOUNT_ID/20261010T000010Z")
+        std.sys.Fs.make_dir_all(backup)?
+        std.sys.Fs.write(std.path.join(backup, "cached_hero_builds.kv3"), bytes)?
+        deadlock.data.atomic_write_json(std.path.join(backup, "manifest.json"), accepted)?
+        assert error_text(try deadlock.steam.restore_latest(location, state)) == ""
+        assert read_bytes(location.cache_path)? == bytes
+    } }
+}
+
+test "fuzz_freshness_status" {
+    provide { std.sys.Host, ReferenceApi([]) } {
+        let marker = deadlock.guides.MANAGED_MARKER
+        let texts = [
+            "", "no marker here", "$marker\nBuild path: ../escape.", "$marker\nBuild path: UPPERCASE.", "$marker\nBuild path: .",
+            "$marker\nBuild path: a;b.",
+        ]
+        for text in texts { assert "$text ${deadlock.guides.ManagedTrailer.parse(text).is_none()}" == "$text true" }
+        let trailer = deadlock.guides.ManagedTrailer { path_id: "hero-1-main", patch_title: "Minor Update", snapshot_id: std.text.repeat("a", 64) }
+        assert deadlock.guides.ManagedTrailer.parse(trailer.render()) is .Some(parsed) && parsed == trailer
+
+        let root = std.test.TempDir.with_prefix("fuzz-status")?
+        defer root.close_quiet()
+        let artifacts = std.path.join(root.path(), "artifacts")
+        std.sys.Fs.make_dir_all(artifacts)?
+        std.sys.write_text(std.path.join(artifacts, CATALOG_FILE), "{not valid json")?
+        assert describe_freshness(artifacts, REFERENCE_URL, .Err(deadlock.data.Error.new("No Steam cache"))) == "1 malformed unavailable"
+        assert ReferenceLog.differences() == []
+    }
+}
+
+/// Returns true when the program refuses the arguments before it runs a command.
+priv fn refuses_arguments(line: str) -> bool {
+    match parse_arguments(line.split(" "), .None) {
+        .Refusal(_) => true,
+        .Information(_) => false,
+        .Run(parsed) => (try Command.from_parsed(parsed)).is_err(),
+    }
+}
+
+test "fuzz_cli_sync_and_trace" {
+    provide { std.sys.Host, deadlock.data.Trace.File } {
+        let lines = [
+            "build --resume", "install --account-id 0", "build --extraction-memory-mb 0", "build --extraction-threads 0",
+            "trace-summary x --max-nodes 0", "build --min-rank not-a-rank", "sync --unknown-bypass-flag", "--trace invalid status",
+        ]
+        for line in lines { assert "$line ${refuses_arguments(line)}" == "$line true" }
+        for line in ["status --json", "build --resume --run-id x", "install --account-id 1", "trace-summary x --max-nodes 1", "--trace calls status"] {
+            assert "$line ${refuses_arguments(line)}" == "$line false"
+        }
+
+        let root = std.test.TempDir.with_prefix("fuzz-trace")?
+        defer root.close_quiet()
+        let path = std.path.join(root.path(), "trace.jsonl")
+        let start = "{\"event\":\"trace_start\",\"schema_version\":1,\"command\":\"status\",\"mode\":\"stages\"}\n"
+        let first = "{\"event\":\"stage_start\",\"stage_id\":1,\"stage\":\"a\",\"depth\":0}\n"
+        let complete = "{\"event\":\"trace_complete\",\"status\":\"success\",\"elapsed_ns\":1}\n"
+        std.sys.write_text(path, "$start$first$complete")?
+        assert error_text(try deadlock.data.render_trace_summary(path, 50)) == ""
+        let traces: [Vec<u8>; 5] = [
+            [0xff, 0xfe, ' ', 'i', 'n', 'v', 'a', 'l', 'i', 'd', '\n'],
+            std.bytes.of_str("$start{not json}\n"),
+            std.bytes.of_str("$first$complete"),
+            std.bytes.of_str("$start{\"event\":\"stage_start\",\"stage_id\":1,\"stage\":\"a\",\"depth\":2000}\n"),
+            std.bytes.of_str("$start$first$first"),
+        ]
+        for index in 0..traces.len() {
+            std.sys.Fs.write(path, traces[index])?
+            assert "$index ${error_text(try deadlock.data.render_trace_summary(path, 50)).is_empty()}" == "$index false"
+        }
+
+        let session = deadlock.data.TraceSession.start(std.path.join(root.path(), "traces"), "status", false)?
+        deadlock.data.trace_operation("test.op", .Some("stage_one")) { => {} }
+        session.finish(0)?
+        let summary = deadlock.data.render_trace_summary(session.directory, 50)?
+        assert summary.contains("Command: status") && summary.contains("stage_one")
+    }
+}
