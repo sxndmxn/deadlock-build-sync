@@ -9,13 +9,13 @@ The CLI installs the builds in Steam's **My Builds** on Linux.
 ## Install
 
 The command is written in [Blood](https://github.com/anomalyco/blood). `workspace.blood` pins the compiler version.
-Install Blood, Clang 16 or later, `jaq`, and the libcurl development files.
+Install Blood, Clang 16 or later, a C++ compiler, and the libcurl development files.
 The first command after the checkout downloads the pinned DuckDB source and compiles it. This step takes about 3 minutes on 10 processor cores.
 
 ```bash
 git clone https://github.com/sxndmxn/deadlock-build-sync.git
 cd deadlock-build-sync
-bash scripts/build_duckdb.sh
+blood run deadlock.checks.main -- build-duckdb
 mkdir -p ~/.local/bin
 blood build deadlock.cli.main -o ~/.local/bin/deadlock-build-sync
 ```
@@ -296,5 +296,5 @@ deadlock-build-sync trace-summary ~/.local/state/deadlock-build-sync/traces/RUN_
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup instructions.
-Run `bash scripts/check_repository.sh` for the shared local and CI checks.
+Run `blood run deadlock.checks.main -- repository` for the shared local and CI checks.
 See [AGENTS.md](AGENTS.md) for repository requirements.

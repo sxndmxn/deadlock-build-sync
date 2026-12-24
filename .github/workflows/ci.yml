@@ -15,54 +15,72 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  vision:
+  records:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Check out repository with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
-      - name: Check that VISION.md is unchanged
-        run: bash scripts/check_vision.sh
+      - name: Cache the Blood toolchain
+        id: tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'scripts/install_blood.sh') }}
+
+      - name: Install the Blood toolchain
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: sh scripts/install_blood.sh
+
+      - name: Add Blood to the search path
+        run: printf '%s\n' "$HOME/.blood/bin" >>"$GITHUB_PATH"
+
+      - name: Check the project vision, the code rules, and the drift lock
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          mkdir -p target
+          blood build deadlock.checks.main -o target/checks
+          ./target/checks vision
+          ./target/checks guards ${BASE:+"$BASE"}
+          ./target/checks drift-lock ${BASE:+"$BASE"}
 
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Check out repository
+      - name: Check out repository with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - name: Install the libcurl headers
         run: |
           sudo apt-get update
           sudo apt-get install --yes libcurl4-openssl-dev
 
-      - name: Cache verification tools
+      - name: Cache the Blood toolchain
         id: tools
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.blood
-            ~/.cargo/bin/jaq
-          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'scripts/check_repository.sh') }}
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('workspace.blood', 'scripts/install_blood.sh') }}
 
-      - name: Cache the DuckDB static libraries
+      - name: Install the Blood toolchain
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: sh scripts/install_blood.sh
+
+      - name: Add Blood to the search path
+        run: printf '%s\n' "$HOME/.blood/bin" >>"$GITHUB_PATH"
+
+      - name: Cache the DuckDB static library
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            packages/duckdb/native/lib
-            packages/duckdb/native/include
-          key: duckdb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build_duckdb.sh') }}
-
-      - name: Install verification tools
-        if: steps.tools.outputs.cache-hit != 'true'
-        run: bash scripts/check_repository.sh --install-tools
-
-      - name: Add the tools to the search path
-        run: |
-          printf '%s\n' "$HOME/.blood/bin" "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+          path: packages/duckdb/native/lib
+          key: duckdb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/checks/duckdb_build.blood') }}
 
       - name: Install the SQL tool runner
         uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
@@ -70,7 +88,9 @@ jobs:
       - name: Check the repository and release archive
         id: verify
         shell: bash
-        run: bash scripts/check_repository.sh --release
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: blood run deadlock.checks.main -- repository --release ${BASE:+--base "$BASE"}
 
       - name: Retain the verified Linux release archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

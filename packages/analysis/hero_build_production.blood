@@ -196,7 +196,7 @@ priv fn read_development_end(paths: RunPaths, resources: ExtractionResources) ->
     needs { deadlock.duckdb.Native, std.sys.Fs } fails { deadlock.data.Error } {
     let database = open_run_database(paths, resources)?
     defer AnalysisDatabase.close(move database)
-    database.count("SELECT floor(development_end)::BIGINT FROM split_boundaries", bind_parameters([]))?.to_i64()
+    database.count(SELECT_DEVELOPMENT_END, bind_parameters([]))?.to_i64()
 }
 
 /// Returns the ability order request of a build. Only a variant build filters by its key item.

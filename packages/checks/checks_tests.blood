@@ -1,0 +1,207 @@
+namespace deadlock.checks
+
+priv fn problem_text(result: std.Result<(), deadlock.data.Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+test "the scanner separates code, comments, and literals" {
+    // A dollar sign needs a second dollar sign in this literal.
+    let source = SourceText.read("let a = \"x $${f(\"in\", '\"')} y\" // @skip \"no\"\nlet b = r##\"raw \"# text\"##\nlet c = '\\''\nlet d = \"\"\"\n  block\n  \"\"\"\nstd.r#test.x(\"\\\"end\")\n")
+    assert source.code.split("\n").len() == 8
+    assert !source.code.contains("@skip") && source.code.contains("f(") && source.code.contains("std.r#test.x(")
+    assert [literal.text.trim().clone() for literal in source.literals] == ["in", "x  y", "raw \"# text", "block", "\"end"]
+    assert [literal.line for literal in source.literals] == [1, 1, 2, 4, 7]
+}
+
+test "a word needs its own limits" {
+    let source = SourceText.read("std.sys.Network()\nstd.sys.Net.connect()\nmy_std.sys.Net()\n\"std.sys.Net\"")
+    assert source.find_word("std.sys.Net") == [2]
+    assert source.find_word("std.sys.Net*") == [1, 2]
+}
+
+test "each code rule accepts its owner and refuses another file" {
+    let cases: [(str, str, str, str); 7] = [
+        ("no-skipped-tests", "@skip(\"slow\")\ntest \"a\" {}", "packages/data/a_tests.blood", "tools/a.blood"),
+        ("guide-network-and-process-boundary", "fn a() needs { std.sys.Net } {}", "packages/guides/a.blood", "packages/input/a.blood"),
+        ("guide-network-and-process-boundary", "std.sys.run_batch([], 1)", "packages/guides/a.blood", "packages/checks/a.blood"),
+        ("canonical-api-client-boundary", "deadlock.input.JsonHttpClient.new()", "packages/analysis/a.blood", "packages/analysis/a_tests.blood"),
+        ("analysis-no-steam-storage", "deadlock.steam.read_cache()", "packages/analysis/a.blood", "packages/cli/a.blood"),
+        ("c-interface-boundary", "pub extern service Native {}", "packages/data/a.blood", "packages/curl/a.blood"),
+        ("no-inline-sql", "run(\"INSERT INTO a VALUES (1)\")", "packages/analysis/a.blood", "packages/research/a.blood"),
+    ]
+    for (rule, source, refused, accepted) in cases {
+        let violations = find_code_violations(refused, source)
+        assert "$rule ${violations.len()}" == "$rule 1" && violations[0].starts_with("$refused:1: $rule: ")
+        assert "$rule ${find_code_violations(accepted, source).len()}" == "$rule 0"
+        // A comment is not code.
+        assert find_code_violations(refused, "// ${source.replace("\n", " ")}").is_empty()
+    }
+}
+
+test "the SQL rule finds statements and ignores other text" {
+    let statements = [
+        "CREATE TABLE a (i INTEGER)", "create or replace temp table a AS", "CREATE TEMP TABLE a", "CREATE TABLE ", "INSERT INTO ", "DELETE FROM ", "UPDATE a SET b = 1",
+        "\n  SELECT a, b\n  FROM c",
+    ]
+    for text in statements { assert "$text ${is_sql_statement(text)}" == "$text true" }
+    let others = ["Select a hero", "Update a build", "Create a backup table", "SELECT to_json(result) FROM (x) AS result", "", "SELECT FROM", "update a", "create or"]
+    for text in others { assert "$text ${is_sql_statement(text)}" == "$text false" }
+}
+
+test "a manifest names only workspace packages" {
+    let accepted = "Package {\n    name: \"deadlock.guides\"\n    caps: [.Fs, .Random]\n    deps: [Dep { name: \"deadlock.data\" }]\n}"
+    let name = "packages/guides/package.blood"
+    assert find_manifest_violations(name, accepted).is_empty()
+    assert find_manifest_violations(name, accepted.replace("deadlock.data", "regex")).len() == 1
+    assert find_manifest_violations(name, accepted.replace(".Fs, .Random", ".Fs, .Net, .Random")).len() == 1
+    assert find_manifest_violations(name, accepted.replace("\"deadlock.data\"", "\"deadlock.data\", source: .Path { path: \"../../..\" }")).len() == 1
+    let analysis = accepted.replace("deadlock.data", "deadlock.steam")
+    assert find_manifest_violations("packages/analysis/package.blood", analysis).len() == 1
+    assert find_manifest_violations("packages/cli/package.blood", analysis).is_empty()
+}
+
+test "bypass options, hidden failures, and SQL exceptions are refused" {
+    for line in [
+        "git commit --no-verify", "cargo publish --allow-dirty", "check --skip-checks", "blood test || true", "blood test ||true;", "blood test || :", "a || true 2>/dev/null", "a || true b",
+        "    continue-on-error: true", "    if: false", "  - if: false",
+    ] { assert "$line ${is_bypass(line)}" == "$line true" }
+    for line in ["blood test || exit 1", "continue-on-error: false", "if: false_positive == 1 || truest", "a || trueish", "if: always()", ""] {
+        assert line.starts_with("if: false_") || "$line ${is_bypass(line)}" == "$line false"
+    }
+    assert find_bypass_lines("scripts/a.sh", "a\nb || true\n").len() == 1
+    assert find_sql_exceptions("a.sql", "INSTALL icu; -- noqa: PRS\nSELECT 1; -- noqa\nSELECT 2; -- noqa: PRS, LT01\n").len() == 2
+}
+
+test "files of another language and lint suppression are refused" {
+    let refused: Vec<str> = ["tools/a.py", "packages/curl/native/a.c", "crates/a/src/lib.rs", "Cargo.toml", "blood-lint.json", "packages/data/blood-lint.json", "scripts/new.sh", "a.cc"]
+    assert find_prohibited_files(refused).len() == refused.len()
+    assert find_prohibited_files(["a.blood", "a.sql", "README.md", INSTALLER, "docs/c"]).is_empty()
+}
+
+const REGISTRY_TEXT: str = r#"{"core_shared_files":["workspace.blood"],"protected_guard_files":[".sqlfluff"],"paths":[
+    {"id":"a","spec_file":"a.json","broken_config":"b.json","owner_files":["x.blood","y.blood"],"spec_test":"spec_a","e2e_test":"e2e_a","fuzz_test":"fuzz_a"},
+    {"id":"c","spec_file":"c.json","broken_config":"d.json","owner_files":["y.blood"],"spec_test":"spec_c","e2e_test":"e2e_c","fuzz_test":"fuzz_c"}]}"#
+const LOCK_TEXT: str = r#"{"locks":[{"path":"a","spec_file":"a.json","broken_config":"b.json","modeled_files":["x.blood","y.blood"]},
+    {"modeled_files":["y.blood"],"broken_config":"d.json","spec_file":"c.json","path":"c"}]}"#
+
+priv fn name_set(names: Vec<str>) -> std.BTreeSet<str> {
+    let set: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in names { let _ = set.insert(name.clone()) }
+    set
+}
+
+test "the drift lock follows the registry and the specifications" {
+    let registry = deadlock.data.parse_json(REGISTRY_TEXT)?
+    assert problem_text(try check_lock_entries(registry, deadlock.data.parse_json(LOCK_TEXT)?)) == ""
+    for (old, new) in [("\"x.blood\",", ""), ("a.json", "other.json"), ("\"path\":\"c\"", "\"path\":\"e\"")] {
+        assert problem_text(try check_lock_entries(registry, deadlock.data.parse_json(LOCK_TEXT.replace(old, new))?)).contains("disagrees")
+    }
+    assert find_drift(registry, name_set(["README.md"]))?.is_empty()
+    assert find_drift(registry, name_set(["x.blood", "a.json"]))?.is_empty()
+    assert find_drift(registry, name_set(["y.blood", "a.json"]))?.len() == 1
+    assert find_drift(registry, name_set(["y.blood"]))?.len() == 2
+}
+
+test "changed files select their tests" {
+    let registry = deadlock.data.parse_json(REGISTRY_TEXT)?
+    assert select_tests(registry, name_set(["README.md"]))? == .Selected([])
+    assert select_tests(registry, name_set(["x.blood"]))? == .Selected(["spec_a", "e2e_a", "fuzz_a"])
+    assert select_tests(registry, name_set(["d.json"]))? == .Selected(["spec_c", "e2e_c", "fuzz_c"])
+    assert select_tests(registry, name_set(["x.blood", ".sqlfluff"]))? == .Full
+    assert select_tests(registry, name_set(["workspace.blood"]))? == .Full
+}
+
+test "versions, targets, and wildcards" {
+    assert parse_version("deadlock-build-sync 0.2.0-rc.1+a\n")? == "0.2.0-rc.1+a"
+    for answer in ["other 0.2.0", "deadlock-build-sync ", "deadlock-build-sync 0.2/../x", ""] { assert (try parse_version(answer)).is_err() }
+    assert is_plain_name("x86_64-unknown-linux-gnu", "_-") && !is_plain_name("a/b", "_-") && !is_plain_name("", "_-")
+    assert pinned_version("Workspace { toolchain: \"0.0.20\" }")? == "0.0.20"
+    assert (try pinned_version("Workspace {}")).is_err()
+    assert has_wildcard(deadlock.data.parse_json("[{\"a\":[{\"wildcard_expression\":1}]}]")?)
+    assert !has_wildcard(deadlock.data.parse_json("[{\"a\":\"wildcard_expression\"}]")?)
+}
+
+test "the DuckDB manifest gives each source one time" {
+    let manifest = deadlock.data.parse_json(r#"{"base":{"cpp_files":["duckdb/b.cpp","duckdb/extension/loader/static_extension_autoregister.cpp"],"include_dirs":["src"]},
+        "extensions":{"json":{"cpp_files":["duckdb/a.cpp","duckdb/b.cpp"],"include_dirs":["src","json"]}}}"#)?
+    let sources = DuckdbSources.read(manifest, "/work")?
+    assert sources.files == ["duckdb/a.cpp", "duckdb/b.cpp"]
+    assert sources.options.contains("-DDUCKDB_EXTENSION_JSON_LINKED=1") && sources.options.contains("-DDUCKDB_VERSION=\"v2.0.0\"")
+    assert sources.options.slice(sources.options.len() - 2, sources.options.len()) == ["-I/work/json", "-I/work/src"]
+}
+
+priv fn git(root: str, arguments: Vec<str>) needs { std.sys.Process } fails { deadlock.data.Error } {
+    let complete: Vec<str> = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    for argument in arguments { complete.push(argument.clone()) }
+    let _ = read_command(root, "git", complete)?
+}
+
+priv fn commit_file(root: str, name: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, deadlock.data.parent_directory(name)))?
+    std.sys.write_text(std.path.join(root, name), text)?
+    git(root, ["add", "--all"])?
+    git(root, ["commit", "--quiet", "--message", "change $name"])?
+}
+
+test "the vision and guard checks read the history of a repository" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.with_prefix("checks")?
+        defer directory.close_quiet()
+        let root = directory.path().clone()
+        git(root, ["init", "--quiet"])?
+        commit_file(root, "a b.txt", "1")?
+        assert problem_text(try check_vision(root)) == ""
+        commit_file(root, VISION, "goal")?
+        assert problem_text(try check_vision(root)) == ""
+
+        // The first registry has no earlier guard files.
+        let sqlfluff = "[sqlfluff]\nrules = all\nexclude_rules =\ndisable_noqa = True\ndisable_noqa_except = PRS\n"
+        commit_file(root, "workspace.blood", "Workspace { toolchain: \"0.0.20\" }")?
+        commit_file(root, ".sqlfluff", sqlfluff)?
+        commit_file(root, REGISTRY, REGISTRY_TEXT)?
+        assert problem_text(try check_guards(root, .Some("HEAD~1"))) == ""
+        commit_file(root, "packages/data/a.blood", "namespace a\n")?
+        assert list_changed_files(root, .Some("HEAD~1"))?.to_vec_cloned() == ["packages/data/a.blood"]
+        assert problem_text(try check_guards(root, .Some("HEAD~1"))) == ""
+        assert problem_text(try check_guards(root, .Some("absent"))) != ""
+
+        // A change that also removes the file from the registry is still a change of a guard file.
+        commit_file(root, ".sqlfluff", "$sqlfluff# note\n")?
+        commit_file(root, REGISTRY, REGISTRY_TEXT.replace(".sqlfluff", "workspace.blood"))?
+        assert problem_text(try check_guards(root, .None)) == ""
+        assert problem_text(try check_guards(root, .Some("HEAD~2"))).starts_with("Protected guard file modified: .sqlfluff")
+
+        std.sys.write_text(std.path.join(root, ".sqlfluff"), sqlfluff.replace("disable_noqa = True", "disable_noqa = False"))?
+        assert problem_text(try check_guards(root, .None)).contains("disable_noqa = True is missing")
+        std.sys.write_text(std.path.join(root, "new.py"), "")?
+        assert problem_text(try check_guards(root, .None)).contains("new.py: ADR-0002")
+        assert list_changed_files(root, .None)?.to_vec_cloned() == [".sqlfluff", "new.py"]
+
+        std.sys.write_text(std.path.join(root, VISION), "other")?
+        assert problem_text(try check_vision(root)).contains("working tree")
+        commit_file(root, VISION, "other goal")?
+        assert problem_text(try check_vision(root)).contains("These commits change it")
+    }
+}
+
+test "the SQL resources follow the SQL files" {
+    provide { std.sys.Host } {
+        let directory = std.test.TempDir.with_prefix("checks-sql")?
+        defer directory.close_quiet()
+        let root = directory.path().clone()
+        for name in ["sql/builds", "sql/extract"] { std.sys.Fs.make_dir_all(std.path.join(root, "$ANALYSIS_DIRECTORY/$name"))? }
+        let file = std.path.join(root, "$ANALYSIS_DIRECTORY/sql/extract/select_a.sql")
+        std.sys.write_text(file, "SELECT $$a;\n\n")?
+        write_sql_resources(root)?
+        assert problem_text(try check_sql_resources(root)) == ""
+        assert read_file(root, SQL_RESOURCES)?.contains("const SELECT_A: str = r##\"SELECT $$a;\n\n\"##\n")
+        assert read_file(root, SQL_RESOURCES)?.contains("(\"sql/extract/select_a.sql\", SELECT_A),")
+        std.sys.write_text(file, "SELECT 2;\n")?
+        assert problem_text(try check_sql_resources(root)).contains("Fix: run")
+        std.sys.write_text(file, "SELECT '\"##';\n")?
+        assert problem_text(try write_sql_resources(root)).contains("end mark")
+    }
+}

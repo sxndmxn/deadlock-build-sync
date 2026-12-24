@@ -1,0 +1,77 @@
+/// The checks and build steps of this repository.
+namespace deadlock.checks
+
+const USAGE: str = """
+    Usage: blood run deadlock.checks.main -- COMMAND
+
+      repository [--release] [--base REF]  Run all checks. --release also makes the release archive
+      guards [REF]                         Check the code rules and the guard files
+      drift-lock [REF]                     Check that changed golden paths have changed specifications
+      selected-tests [REF]                 Run only the tests that the changed files need
+      vision                               Check that VISION.md is unchanged
+      sql-resources [--check]              Write or check packages/analysis/sql_resources.blood
+      build-duckdb                         Build the pinned DuckDB library
+      package-release PROGRAM TARGET       Make and check a release archive
+
+    REF is the base commit. Without it, a check uses the uncommitted changes.
+    """
+
+priv fn optional_reference(arguments: Vec<str>) -> Option<str> fails { deadlock.data.Error } {
+    match arguments.len() {
+        0 => .None,
+        1 if !arguments[0].starts_with("-") => .Some(arguments[0].clone()),
+        _ => fail check_error(USAGE),
+    }
+}
+
+priv fn run_repository_command(root: str, arguments: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let is_release = false
+    let base: Option<str> = .None
+    let index: u64 = 0
+    while index < arguments.len() {
+        if arguments[index] == "--release" {
+            is_release = true
+        } else if arguments[index] == "--base" && index + 1 < arguments.len() {
+            index += 1
+            base = .Some(arguments[index].clone())
+        } else {
+            fail check_error(USAGE)
+        }
+        index += 1
+    }
+    check_repository(root, base, is_release)?
+}
+
+priv fn run_checks(arguments: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    if arguments.is_empty() { fail check_error(USAGE) }
+    if arguments == ["--help"] { return print_line(USAGE.trim_end().clone())? }
+    let root = find_repository()?
+    let options = arguments.slice(1, arguments.len())
+    match arguments[0] {
+        "repository" => return run_repository_command(root, options)?,
+        "guards" => check_guards(root, optional_reference(options)?)?,
+        "drift-lock" => check_drift_lock(root, optional_reference(options)?)?,
+        "selected-tests" => return run_selected_tests(root, optional_reference(options)?)?,
+        "vision" if options.is_empty() => check_vision(root)?,
+        "sql-resources" if options.is_empty() => write_sql_resources(root)?,
+        "sql-resources" if options == ["--check"] => check_sql_resources(root)?,
+        "build-duckdb" if options.is_empty() => return build_duckdb(root)?,
+        "package-release" if options.len() == 2 => return package_release(root, options[0], options[1])?,
+        _ => fail check_error(USAGE),
+    }
+    print_line("${arguments[0]}: passed")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        match (try run_checks(std.os.args())) {
+            .Ok(_) => 0,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln(problem.message.trim_end())
+                1
+            }
+        }
+    }
+}

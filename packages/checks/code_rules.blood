@@ -1,0 +1,121 @@
+// The rules of the decision records for Blood source files.
+namespace deadlock.checks
+
+struct CodeRule {
+    name: str
+    /// The path prefixes that the rule applies to.
+    paths: Vec<str>
+    /// The path prefixes that the rule does not apply to.
+    exceptions: Vec<str> = []
+    includes_tests: bool = true
+    words: Vec<str>
+    message: str
+}
+
+priv fn code_rules() -> Vec<CodeRule> {
+    [
+        CodeRule {
+            name: "no-skipped-tests", paths: ["packages/"], words: ["@skip"],
+            message: "ADR-0004 forbids skipped tests. Fix: correct the test, or remove an obsolete test.",
+        },
+        CodeRule {
+            name: "guide-network-and-process-boundary", paths: ["packages/guides/"],
+            words: ["std.sys.Net*", "std.sys.Process*", "std.sys.run*", "std.sys.spawn*", "std.sys.command", "std.net.*"],
+            message: "ADR-0002: Guide code cannot access the network or start processes. Fix: move the operation to deadlock.input or deadlock.steam.",
+        },
+        CodeRule {
+            name: "canonical-api-client-boundary", paths: ["packages/"], exceptions: ["packages/input/"], includes_tests: false,
+            words: ["deadlock.input.JsonHttpClient*"],
+            message: "ADR-0001: Send Deadlock API requests through deadlock.input.DeadlockApi. Fix: do not use JsonHttpClient.",
+        },
+        CodeRule {
+            name: "analysis-no-steam-storage", paths: ["packages/analysis/"], words: ["deadlock.steam*"],
+            message: "ADR-0002: deadlock.analysis cannot use deadlock.steam. Fix: keep the analysis independent of Steam storage.",
+        },
+        CodeRule {
+            name: "c-interface-boundary", paths: ["packages/"], exceptions: ["packages/curl/", "packages/duckdb/", "packages/steam/"],
+            words: ["extern service", "std.Unsafe", "std.ffi.*", "@c_fn", "@c_symbol", "@export"],
+            message: "ADR-0002: Only deadlock.curl, deadlock.duckdb, and deadlock.steam declare C interfaces. Fix: move the declaration.",
+        },
+    ]
+}
+
+priv fn has_prefix(name: str, prefixes: Vec<str>) -> bool {
+    for prefix in prefixes { if name.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn is_test_file(name: str) -> bool { name.ends_with("_tests.blood") }
+
+priv fn CodeRule.applies(rule: CodeRule, name: str) -> bool {
+    has_prefix(name, rule.paths) && !has_prefix(name, rule.exceptions) && (rule.includes_tests || !is_test_file(name))
+}
+
+/// The research package keeps the SQL of its experiments. The generated file holds the SQL files.
+priv fn can_have_inline_sql(name: str) -> bool {
+    is_test_file(name) || name.starts_with("packages/research/") || name == "packages/analysis/sql_resources.blood" || !name.starts_with("packages/")
+}
+
+/// Returns true for a literal that starts a SQL statement on a table.
+priv fn is_sql_statement(text: str) -> bool {
+    // This text wraps each query of a SQL file.
+    if text.trim().starts_with("SELECT to_json(result) FROM") { return false }
+    let words: Vec<str> = []
+    for line in text.lines() {
+        for word in line.replace("\t", " ").split(" ") { if !word.is_empty() { words.push(std.text.ascii_upper_str(word)) } }
+    }
+    if words.len() < 2 { return false }
+    match words[0] {
+        "INSERT" => words[1] == "INTO",
+        "DELETE" => words[1] == "FROM",
+        "UPDATE" => words.len() > 2 && words[2] == "SET",
+        "SELECT" => words.slice(2, words.len()).contains("FROM"),
+        "CREATE" => {
+            let is_replacement = words.len() > 2 && words[1] == "OR" && words[2] == "REPLACE"
+            let rest = words.slice(if is_replacement { 3 } else { 1 }, words.len())
+            !rest.is_empty() && (rest[0] == "TABLE" || rest.len() > 1 && (rest[0] == "TEMP" || rest[0] == "TEMPORARY") && rest[1] == "TABLE")
+        }
+        _ => false,
+    }
+}
+
+/// Returns one line of text for each violation in a Blood source file.
+fn find_code_violations(name: str, source: str) -> Vec<str> {
+    let text = SourceText.read(source)
+    let violations: Vec<str> = []
+    for rule in code_rules() {
+        if !rule.applies(name) { continue }
+        for word in rule.words {
+            for line in text.find_word(word) { violations.push("$name:$line: ${rule.name}: ${rule.message}") }
+        }
+    }
+    if !can_have_inline_sql(name) {
+        for literal in text.literals {
+            if is_sql_statement(literal.text) {
+                violations.push("$name:${literal.line}: no-inline-sql: ADR-0001 requires SQL in packages/analysis/sql. Fix: move the statement to a .sql file.")
+            }
+        }
+    }
+    violations
+}
+
+/// A manifest can name only packages of this workspace, and guide code keeps its capability limit.
+fn find_manifest_violations(name: str, source: str) -> Vec<str> {
+    let violations: Vec<str> = []
+    let text = SourceText.read(source)
+    if !text.find_word("source").is_empty() || !text.find_word("grants").is_empty() {
+        violations.push("$name: no-external-packages: ADR-0002 permits only workspace packages. Fix: remove the package source or grant.")
+    }
+    for part in source.split("Dep {").slice(1, source.split("Dep {").len()) {
+        let names = part.split("\"")
+        if names.len() < 2 || !names[1].starts_with("deadlock.") {
+            violations.push("$name: no-external-packages: ADR-0002 permits only workspace packages. Fix: remove the dependency.")
+        } else if name == "packages/analysis/package.blood" && names[1] == "deadlock.steam" {
+            violations.push("$name: analysis-no-steam-storage: ADR-0002: deadlock.analysis cannot use deadlock.steam. Fix: remove the dependency.")
+        }
+    }
+    if name == "packages/guides/package.blood" && !source.contains("\n    caps: [.Fs, .Random]\n") {
+        violations.push("$name: guide-network-and-process-boundary: The capability limit changed. Fix: restore caps: [.Fs, .Random].")
+    }
+    violations
+}

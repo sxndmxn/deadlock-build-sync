@@ -61,8 +61,7 @@ pub fn create_match_tables(database: AnalysisDatabase, cohort: Cohort) -> Extrac
     std.sys.Stdio.eprintln("Preparing match tables")
     database.execute(CREATE_ELIGIBLE_MATCHES, bind_parameters([("as_of_epoch_s", .Signed(cohort.as_of))]))?
     database.run(CREATE_PLAYER_MATCHES)?
-    let query = "SELECT count(DISTINCT match_id) FROM source_players ANTI JOIN eligible_matches USING (match_id)"
-    let rejected = database.count(query, bind_parameters([]))?
+    let rejected = database.count(COUNT_REJECTED_MATCHES, bind_parameters([]))?
     std.sys.Stdio.eprintln("Rejected matches: $rejected")
     create_match_folds(database, cohort)?
     database.run(CREATE_PLAYER_SNAPSHOTS)?

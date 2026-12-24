@@ -1,0 +1,17 @@
+// Fails when `VISION.md` changes after the commit that added it.
+namespace deadlock.checks
+
+const VISION: str = "VISION.md"
+
+fn check_vision(root: str) needs { std.sys.Process } fails { deadlock.data.Error } {
+    if read_command(root, "git", ["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
+        fail check_error("The vision check requires the full Git history.")
+    }
+    let changes = read_command(root, "git", ["log", "--full-history", "--format=%h %s", "--diff-filter=MDRTC", "--", VISION])?
+    if !changes.is_empty() { fail check_error("$VISION is immutable. These commits change it:\n$changes") }
+    let additions = read_command(root, "git", ["log", "--full-history", "--format=%H", "--diff-filter=A", "--", VISION])?.lines().len()
+    if additions > 1 { fail check_error("$VISION is immutable. More than one commit adds it.") }
+    if additions == 1 && !read_command(root, "git", ["diff", "--name-only", "HEAD", "--", VISION])?.is_empty() {
+        fail check_error("$VISION is immutable. The working tree changes it.")
+    }
+}

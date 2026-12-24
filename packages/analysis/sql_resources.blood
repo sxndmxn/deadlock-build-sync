@@ -1,5 +1,10 @@
-// scripts/generate_sql_resources.sh writes this file. Change the files in sql, not this file.
+// `blood run deadlock.checks.main -- sql-resources` writes this file. Change the files in sql, not this file.
 namespace deadlock.analysis
+
+const COUNT_REJECTED_MATCHES: str = r##"SELECT count(DISTINCT p.match_id) AS rejected_matches
+FROM source_players AS p
+ANTI JOIN eligible_matches AS e ON p.match_id = e.match_id;
+"##
 
 const SELECT_COMMUNITY_BUILDS: str = r##"-- Each eligible match has exactly one player for each participating hero.
 -- Include players without a public build in the hero comparison rate.
@@ -53,6 +58,10 @@ SELECT
 FROM samples AS s
 INNER JOIN totals AS t ON s.hero_id = t.hero_id
 ORDER BY s.hero_id, s.hero_build_id;
+"##
+
+const SELECT_DEVELOPMENT_END: str = r##"SELECT floor(development_end)::BIGINT AS development_end
+FROM split_boundaries;
 "##
 
 const SELECT_ITEM_ASSETS: str = r##"SELECT

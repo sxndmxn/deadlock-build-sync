@@ -1,0 +1,72 @@
+// The shared local and CI checks.
+namespace deadlock.checks
+
+const SQLFLUFF: str = "sqlfluff==4.3.0"
+const SQL_DIRECTORY: str = "packages/analysis/sql"
+
+/// Reads the compiler version that the workspace pins.
+fn pinned_version(workspace: str) -> str fails { deadlock.data.Error } {
+    let parts = workspace.split("toolchain: \"")
+    if parts.len() != 2 { fail check_error("workspace.blood does not pin the toolchain.") }
+    parts[1].split("\"")[0].clone()
+}
+
+priv fn check_toolchain(root: str) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
+    let required = pinned_version(read_file(root, "workspace.blood")?)?
+    let installed = read_command(root, "blood", ["--version"])?.trim().clone()
+    if !installed.split(" ").contains(required) { fail check_error("Required Blood version: $required. Installed version: $installed") }
+}
+
+/// Returns true when the SQLFluff parse result has a wildcard projection.
+fn has_wildcard(value: deadlock.data.Json) -> bool {
+    match value {
+        .List(members) => members.any({ member => has_wildcard(member) }),
+        .Object(members) => members.any({ member => member.key == "wildcard_expression" || has_wildcard(member.value) }),
+        _ => false,
+    }
+}
+
+priv fn check_sql(root: str) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
+    check_sql_resources(root)?
+    show_command(root, "uvx", ["--from", SQLFLUFF, "sqlfluff", "lint", SQL_DIRECTORY])?
+    let parsed = read_command(root, "uvx", ["--from", SQLFLUFF, "sqlfluff", "parse", SQL_DIRECTORY, "--format", "json", "--code-only"])?
+    if has_wildcard(deadlock.data.parse_json(parsed)?) { fail check_error("A SQL file has a wildcard projection. Fix: name each column.") }
+}
+
+/// The linter reports warnings with the exit status 0.
+priv fn check_lint(root: str) needs { std.sys.Process, std.sys.Stdio } fails { deadlock.data.Error } {
+    let findings = read_command(root, "blood", ["lint"])?
+    print_line(findings.trim_end())?
+    if findings.contains(": warning lint[") { fail check_error("The linter reported warnings.") }
+}
+
+/// Runs the checks that need no compiler for DuckDB.
+fn check_records(root: str, base: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
+    check_vision(root)?
+    check_guards(root, base)?
+    check_drift_lock(root, base)?
+}
+
+fn check_repository(root: str, base: Option<str>, is_release: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
+    check_toolchain(root)?
+    check_records(root, base)?
+    check_sql(root)?
+    build_duckdb(root)?
+    make_directory(std.path.join(root, "target"))?
+    show_command(root, "blood", ["check"])?
+    check_lint(root)?
+    show_command(root, "blood", ["test"])?
+    let program = std.path.join(root, "target/$PROGRAM")
+    let research = std.path.join(root, "target/research")
+    show_command(root, "blood", ["build", "deadlock.cli.main", "-o", program.clone()])?
+    show_command(root, "blood", ["build", "deadlock.research.main", "-o", research.clone()])?
+    let _ = read_command(root, research, ["--help"])?
+    check_program_help(root, program)?
+    check_program_run(program)?
+    if is_release {
+        let machine = read_command(root, "uname", ["-m"])?.trim().clone()
+        package_release(root, program, "$machine-unknown-linux-gnu")?
+    }
+    print_line("Repository checks passed.")?
+}

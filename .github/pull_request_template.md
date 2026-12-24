@@ -4,9 +4,9 @@ Describe the user-visible result and why it is needed.
 
 ## Validation
 
-Run `bash scripts/check_repository.sh`.
+Run `blood run deadlock.checks.main -- repository`.
 This command runs the Blood checker, the linter, and the safety tests.
-Run `bash scripts/check_repository.sh --release` for release or packaging changes.
+Run `blood run deadlock.checks.main -- repository --release` for release or packaging changes.
 State which checks passed, failed, or did not run.
 Record fixture limitations.
 

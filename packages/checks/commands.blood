@@ -1,0 +1,93 @@
+// The external programs that the checks start.
+namespace deadlock.checks
+
+fn check_error(message: str) -> deadlock.data.Error { deadlock.data.Error.new(message) }
+
+fn print_line(text: str) needs { std.sys.Stdio } fails { deadlock.data.Error } {
+    std.sys.Stdio.write_out("$text\n") catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+fn make_command(root: str, program: str, arguments: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command(program)
+    command.args = arguments.clone()
+    command.cwd = root.clone()
+    command
+}
+
+/// Runs a program to its end and returns its complete result.
+fn run_command(command: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { deadlock.data.Error } {
+    std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => output,
+        std.sys.IoError { .. } => fail check_error("Cannot start ${command.program}. Fix: install ${command.program}."),
+    }
+}
+
+fn is_success(output: std.sys.Output) -> bool { output.status is .Code { code } && code == 0 }
+
+/// Returns the standard output of a program that must succeed.
+fn read_command(root: str, program: str, arguments: Vec<str>) -> str needs { std.sys.Process } fails { deadlock.data.Error } {
+    let output = run_command(make_command(root, program, arguments))?
+    if !is_success(output) {
+        fail check_error("$program ${std.text.join(arguments, " ")} failed.\n${output.stdout}${output.stderr}")
+    }
+    output.stdout
+}
+
+/// Runs a program that must succeed. The program writes to the terminal.
+fn show_command(root: str, program: str, arguments: Vec<str>) needs { std.sys.Process } fails { deadlock.data.Error } {
+    let command = make_command(root, program, arguments)
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    if !is_success(run_command(command)?) { fail check_error("$program ${std.text.join(arguments, " ")} failed.") }
+}
+
+/// Splits a Git list in which a zero byte ends each name.
+priv fn split_names(text: str) -> Vec<str> { [name.clone() for name in text.split("\0") if !name.is_empty()] }
+
+fn find_repository() -> str needs { std.sys.Process } fails { deadlock.data.Error } {
+    read_command("", "git", ["rev-parse", "--show-toplevel"])?.trim().clone()
+}
+
+/// Returns the tracked files and the new files that Git does not ignore. A removed file is absent.
+fn list_files(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { deadlock.data.Error } {
+    let names = split_names(read_command(root, "git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"])?)
+    let files: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in names {
+        if has_file(root, name)? { let _ = files.insert(name.clone()) }
+    }
+    files.to_vec_cloned()
+}
+
+/// Returns the files that differ from the base commit, or the uncommitted files when there is no base.
+fn list_changed_files(root: str, base: Option<str>) -> std.BTreeSet<str> needs { std.sys.Process } fails { deadlock.data.Error } {
+    let requests: Vec<Vec<str>> = if base is .Some(reference) {
+        [["diff", "--name-only", "-z", "$reference...HEAD"]]
+    } else {
+        [["diff", "--name-only", "-z", "HEAD"], ["ls-files", "--others", "--exclude-standard", "-z"]]
+    }
+    let files: std.BTreeSet<str> = std.BTreeSet.new()
+    for request in requests {
+        for name in split_names(read_command(root, "git", request)?) { let _ = files.insert(name.clone()) }
+    }
+    files
+}
+
+fn has_file(root: str, name: str) -> bool needs { std.sys.Fs } fails { deadlock.data.Error } {
+    std.sys.Fs.exists(std.path.join(root, name)) catch { problem => fail deadlock.data.io_error(problem) }
+}
+
+fn read_file(root: str, name: str) -> str needs { std.sys.Fs } fails { deadlock.data.Error } {
+    std.sys.Fs.read_text(std.path.join(root, name)) catch {
+        std.sys.IoError { .. } => fail check_error("Cannot read $name. Fix: restore $name."),
+        std.Malformed { .. } => fail check_error("$name is not UTF-8 text."),
+    }
+}
+
+fn read_texts(value: deadlock.data.Json) -> Vec<str> fails { deadlock.data.Error } {
+    let texts: Vec<str> = []
+    for member in deadlock.data.array(value)? {
+        let .Some(text) = member.as_text() else { fail check_error("A list member must be a text") }
+        texts.push(text.to_owned())
+    }
+    texts
+}
