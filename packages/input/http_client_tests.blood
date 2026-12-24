@@ -1,7 +1,7 @@
 namespace deadlock.input
 
 const SECOND: u64 = 1_000_000_000
-const UNSAFE_ADDRESS: str = "Use HTTPS or a loopback URL. Remove credentials and query parameters"
+const UNSAFE_ADDRESS: str = "Use HTTPS or a loopback URL. Remove credentials, query parameters, and fragments"
 
 priv fn test_client(seconds: i64, attempts: u32) -> JsonHttpClient fails { deadlock.data.Error } {
     JsonHttpClient.new("http://127.0.0.1:80", std.time.seconds(seconds), attempts)?
@@ -132,14 +132,14 @@ test "the deadline limits the time of each attempt" {
 
 test "a request has an encoded query and fixed headers" {
     provide { std.sys.Clock.Test, deadlock.data.Trace.Off, TestTransport([ok_reply("{\"a\":1}"), ok_reply("{")]) } {
-        let client = JsonHttpClient.new("https://example.org/base//#part", std.time.seconds(1), 1)?
+        let client = JsonHttpClient.new("https://example.org/base//", std.time.seconds(1), 1)?
         let parameters: std.BTreeMap<str, deadlock.data.Json> = std.BTreeMap.new()
         parameters.insert("z", .List([.Unsigned(1), .Text("a b&\u{e9}~"), .Null]))
         parameters.insert("a+", .Bool(true))
         parameters.insert("n", .Float(1e20))
         assert client.get_json("/path", parameters)? == deadlock.data.parse_json("{\"a\":1}")?
         let request = TestServer.requests()[0].clone()
-        assert request.url == "https://example.org/base//?a%2B=true&n=1e%2B20&z=1&z=a%20b%26%C3%A9~&z="
+        assert request.url == "https://example.org/base/path?a%2B=true&n=1e%2B20&z=1&z=a%20b%26%C3%A9~&z="
         assert request.headers == [("Accept", "application/json"), ("User-Agent", "deadlock-build-sync/0.2.0")]
         assert request.maximum_body_bytes == 536_870_912
         assert get_error(client).starts_with("JSON GET failed: ")
@@ -150,12 +150,12 @@ test "a request has an encoded query and fixed headers" {
 }
 
 test "a client needs a safe base address and positive limits" {
-    for value in ["https://example.org", "HTTPS://example.org:8443/a", "http://127.0.0.1:1", "http://[::1]:1/", "https://example.org/a#b"] {
+    for value in ["https://example.org", "HTTPS://example.org:8443/a", "http://127.0.0.1:1", "http://[::1]:1/"] {
         let _ = JsonHttpClient.new(value, std.time.seconds(1), 1)?
     }
     for (value, expected) in [
         ("http://example.org", UNSAFE_ADDRESS), ("http://localhost", UNSAFE_ADDRESS), ("ftp://127.0.0.1", UNSAFE_ADDRESS), ("example.org", UNSAFE_ADDRESS),
-        ("https://user@example.org", UNSAFE_ADDRESS), ("https://example.org?a", UNSAFE_ADDRESS), ("https://:80", UNSAFE_ADDRESS), ("/path", UNSAFE_ADDRESS), ("://a", UNSAFE_ADDRESS),
+        ("https://user@example.org", UNSAFE_ADDRESS), ("https://example.org?a", UNSAFE_ADDRESS), ("https://example.org/a#b", UNSAFE_ADDRESS), ("https://:80", UNSAFE_ADDRESS), ("/path", UNSAFE_ADDRESS), ("://a", UNSAFE_ADDRESS),
         ("", "Invalid base URL: empty string"), ("https://", "Invalid base URL: empty string"), ("https:///a", "Invalid base URL: invalid format"),
         ("https://a b", "Invalid base URL: invalid uri character"), ("https://a:1:2", "Invalid base URL: invalid authority"),
         ("https://a/ b", "Invalid base URL: invalid uri character"), ("a/b", "Invalid base URL: invalid format"),

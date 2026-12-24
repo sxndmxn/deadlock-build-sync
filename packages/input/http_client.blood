@@ -40,8 +40,8 @@ pub fn JsonHttpClient.new(base_url: str, timeout: std.time.Duration, maximum_att
     let host = url_host(url)
     let is_loopback = host == "127.0.0.1" || host == "[::1]"
     if !(url.scheme == "https" || is_loopback && url.scheme == "http") || host.is_empty() || url.has_query
-        || url.authority.contains("@") {
-        fail deadlock.data.Error.new("Use HTTPS or a loopback URL. Remove credentials and query parameters")
+        || base_url.contains("#") || url.authority.contains("@") {
+        fail deadlock.data.Error.new("Use HTTPS or a loopback URL. Remove credentials, query parameters, and fragments")
     }
     if timeout.ns <= 0 || maximum_attempts == 0 {
         fail deadlock.data.Error.new("Timeout and maximum attempts must be positive")
@@ -95,8 +95,7 @@ priv fn JsonHttpClient.request_json(
 ) -> deadlock.data.Json needs { HttpTransport, std.sys.Clock } fails { deadlock.data.Error } {
     let deadline = checked_time(std.sys.Clock.now(), client.budget, "Request deadline exceeds the clock range")?
     let query = encode_query(parameters)?
-    // The server does not receive a fragment, and the query must precede it.
-    let address = "${client.base_url}/${trim_start_slashes(path)}".split("#")[0].clone()
+    let address = "${client.base_url}/${trim_start_slashes(path)}"
     let url = if query.is_empty() { address } else { "$address?$query" }
     for attempt in 0..client.maximum_attempts {
         client.wait_for_request_slot(deadline)?

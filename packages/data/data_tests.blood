@@ -20,7 +20,7 @@ test "timestamps convert between text and seconds" {
     assert parse_timestamp("2026-12-23T0:34:43")? == 1797986083
     assert parse_timestamp(" 2026-1-5")? == parse_timestamp("2026-01-05")?
     assert parse_timestamp("2026-01-05T23:59:60Z")? == parse_timestamp("2026-01-05T23:59:59Z")?
-    assert (try parse_timestamp("2026-12-23 00:34:43")).is_err()
+    assert parse_timestamp("2026-12-23 00:34:43")? == 1797986083
     assert format_timestamp(1797986083)? == "2026-12-23T00:34:43+00:00"
     assert basic_timestamp(1797986083) == "20261223T003443"
     assert date_text("2026-12-22T23:59:59-08:00")? == "2026-12-23"
