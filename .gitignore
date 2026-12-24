@@ -2,4 +2,3 @@
 /target/
 /.blood/
 /packages/duckdb/native/lib/
-/packages/duckdb/native/include/

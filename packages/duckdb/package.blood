@@ -2,10 +2,8 @@ Package {
     name: "deadlock.duckdb"
     version: "0.2.0"
     ffi: Ffi {
-        symbols: ["duckdb_session_*"]
+        symbols: ["duckdb_*", "calloc", "free", "memcpy", "strlen"]
         linux: Link {
-            c_sources: ["native/duckdb_session.c"]
-            include_dirs: ["native/include"]
             lib_dirs: ["native/lib"]
             libs: ["duckdb", "duckdb_static_extension_autoregister", "stdc++", "m", "dl", "pthread"]
         }
