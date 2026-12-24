@@ -1,0 +1,478 @@
+// The seeded run, the loopback API, and the seeded Steam cache of the end-to-end tests.
+namespace deadlock.cli
+
+priv const SEED_CLIENT_VERSION: u64 = 100
+priv const SEED_PATCH_TITLE: str = "Seeded Balance Update"
+priv const SEED_COHORT_SINCE: i64 = 1_791_590_400
+priv const SEED_COHORT_AS_OF: i64 = 1_791_936_000
+priv const SEED_ACCOUNT_ID: u32 = 7
+priv const SEED_HERO_COUNT: u64 = 13
+/// The stop request of `with_seed_server`. The program never sends it.
+priv const SEED_STOP_PATH: str = "/stop"
+
+priv fn seed_resources() -> deadlock.analysis.ExtractionResources {
+    deadlock.analysis.ExtractionResources { memory_limit_mb: 256, threads: 2 }
+}
+
+priv fn seed_patches(title: str) -> deadlock.data.Json {
+    .List([deadlock.data.Json.object([
+        ("title", deadlock.data.Json.text(title)),
+        ("pub_date", .Text("2026-10-10T00:00:00Z")),
+        ("source", .Text("steam")),
+        ("guid", .Text("guid-$title")),
+        ("link", .Text("")),
+        ("content", .Text("Major game update with item changes.")),
+    ])])
+}
+
+priv fn seed_heroes() -> deadlock.data.Json {
+    let heroes: Vec<deadlock.data.Json> = []
+    for hero_id in 1..=SEED_HERO_COUNT {
+        let signatures: Vec<(str, deadlock.data.Json)> = []
+        for slot in 1..=4 { signatures.push(("signature$slot", .Text("ability_${hero_id * 100 + slot}"))) }
+        heroes.push(deadlock.data.Json.object([
+            ("id", .Unsigned(hero_id)),
+            ("name", .Text("Hero $hero_id")),
+            ("player_selectable", .Bool(true)),
+            ("disabled", .Bool(false)),
+            ("in_development", .Bool(false)),
+            ("game_mode", .Text("normal")),
+            ("items", deadlock.data.Json.object(move signatures)),
+        ]))
+    }
+    .List(move heroes)
+}
+
+priv struct SeedItem {
+    id: u64
+    name: str
+    class_name: str
+    tier: u64
+    slot: str
+    imbue: bool = false
+}
+
+priv fn seed_item_list() -> Vec<SeedItem> {
+    [
+        SeedItem { id: 101, name: "High Velocity Mag", class_name: "upgrade_high_velocity", tier: 1, slot: "weapon" },
+        SeedItem { id: 102, name: "Rapid Rounds", class_name: "upgrade_rapid_rounds", tier: 1, slot: "weapon" },
+        SeedItem { id: 103, name: "Extra Regen", class_name: "upgrade_extra_regen", tier: 1, slot: "vitality" },
+        SeedItem { id: 104, name: "Mystic Burst", class_name: "upgrade_mystic_burst", tier: 1, slot: "spirit", imbue: true },
+        SeedItem { id: 201, name: "Kinetic Dash", class_name: "upgrade_kinetic_dash", tier: 2, slot: "weapon" },
+        SeedItem { id: 202, name: "Bullet Armor", class_name: "upgrade_bullet_armor", tier: 2, slot: "vitality" },
+        SeedItem { id: 203, name: "Spirit Armor", class_name: "upgrade_spirit_armor", tier: 2, slot: "vitality" },
+        SeedItem { id: 204, name: "Healbane", class_name: "upgrade_healbane", tier: 2, slot: "vitality" },
+        SeedItem { id: 301, name: "Burst Fire", class_name: "upgrade_burst_fire", tier: 3, slot: "weapon" },
+        SeedItem { id: 302, name: "Superior Cooldown", class_name: "upgrade_superior_cd", tier: 3, slot: "spirit", imbue: true },
+        SeedItem { id: 303, name: "Toxic Bullets", class_name: "upgrade_toxic_bullets", tier: 3, slot: "weapon" },
+        SeedItem { id: 401, name: "Escalating Exposure", class_name: "upgrade_escalating", tier: 4, slot: "spirit" },
+    ]
+}
+
+/// The shop items. Each tier costs two times the previous tier.
+priv fn seed_shop_items() -> Vec<deadlock.data.Json> {
+    let rows: Vec<deadlock.data.Json> = []
+    for item in seed_item_list() {
+        let row = deadlock.data.Json.object([
+            ("id", .Unsigned(item.id)),
+            ("name", deadlock.data.Json.text(item.name)),
+            ("class_name", deadlock.data.Json.text(item.class_name)),
+            ("type", .Text("upgrade")),
+            ("shopable", .Bool(true)),
+            ("disabled", .Bool(false)),
+            ("item_tier", .Unsigned(item.tier)),
+            ("cost", .Unsigned(400 << item.tier)),
+            ("item_slot_type", deadlock.data.Json.text(item.slot)),
+            ("component_items", .List([])),
+            ("properties", deadlock.data.Json.object([
+                ("CooldownReduction", deadlock.data.Json.object([("value", .Unsigned(16))])),
+            ])),
+        ])
+        if item.imbue { row.set("imbue", .Text("imbue_modifier_value")) }
+        rows.push(move row)
+    }
+    rows
+}
+
+/// The shop items and the abilities of all heroes.
+priv fn seed_all_items() -> deadlock.data.Json {
+    let rows = seed_shop_items()
+    for hero_id in 1..=SEED_HERO_COUNT {
+        for slot in 1..=4 {
+            let ability_id = hero_id * 100 + slot
+            rows.push(deadlock.data.Json.object([
+                ("id", .Unsigned(ability_id)),
+                ("name", .Text("Power $hero_id-$slot")),
+                ("class_name", .Text("ability_$ability_id")),
+                ("type", .Text("ability")),
+                ("hero", .Unsigned(hero_id)),
+                ("ability_type", .Text(if slot == 4 { "ultimate" } else { "signature" })),
+            ]))
+        }
+    }
+    .List(move rows)
+}
+
+priv fn seed_build_tags() -> deadlock.data.Json {
+    let names = [
+        "weapon", "spirit", "vitality", "damage", "utility", "healing", "crowd_control", "mobility", "melee", "headshots",
+        "debuff", "complexity_1", "complexity_2", "complexity_3",
+    ]
+    let rows: Vec<deadlock.data.Json> = []
+    for index in 0..names.len() {
+        rows.push(deadlock.data.Json.object([
+            ("id", .Unsigned(5000 + index)),
+            ("class_name", .Text("citadel_build_tag_${names[index]}")),
+            ("label", .Text("Tag $index")),
+        ]))
+    }
+    .List(move rows)
+}
+
+priv fn seed_ability_orders(hero_id: u64) -> deadlock.data.Json {
+    let slots: [u64; 16] = [1, 2, 3, 4, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]
+    let times: [u64; 16] = [0, 60, 120, 300, 420, 540, 660, 780, 900, 1020, 1140, 1260, 1380, 1500, 1620, 1740]
+    .List([deadlock.data.Json.object([
+        ("abilities", .List([deadlock.data.Json.Unsigned(hero_id * 100 + slot) for slot in slots])),
+        ("matches", .Unsigned(250)),
+        ("wins", .Unsigned(135)),
+        ("losses", .Unsigned(115)),
+        ("avg_upgrade_times_s", .List([deadlock.data.Json.float(time.to_f64()) for time in times])),
+    ])])
+}
+
+/// Returns the value of a query parameter as a number.
+priv fn query_number(target: str, name: str) -> Option<u64> {
+    let .Some(start) = (try target.find("?")).ok() else { return .None }
+    let query = target[start + 1..].clone()
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") { return (try std.num.parse_u64(pair[name.len() + 1..])).ok() }
+    }
+    .None
+}
+
+/// The published builds. Their conflicting counts must never enter the local comparison.
+///
+/// A request for another cohort or another time window gives no rows.
+priv fn seed_public_builds(target: str) -> str {
+    let expected: [(str, u64); 4] = [
+        ("min_average_badge", 61), ("max_average_badge", 115),
+        ("min_unix_timestamp", 1_791_590_400), ("max_unix_timestamp", 1_791_792_000),
+    ]
+    let accepted = target.contains("match_mode=ranked") && target.contains("game_mode=normal")
+    for (name, value) in expected { accepted = accepted && query_number(target, name) == .Some(value) }
+    if !accepted { return "[]" }
+    r#"[{"hero_id":1,"hero_build_id":900,"wins":0,"matches":1},{"hero_id":1,"hero_build_id":900,"wins":0,"matches":1},
+{"hero_id":1,"hero_build_id":901,"wins":999,"matches":999},{"hero_id":2,"hero_build_id":902,"wins":999,"matches":999},
+{"hero_id":4,"hero_build_id":903,"wins":999,"matches":999}]"#
+}
+
+/// Returns the response body, or none for a path that the program must not request.
+priv fn seed_response(target: str, patch_title: str) -> Option<str> {
+    let end = (try target.find("?")).ok() ?? target.len()
+    let document: deadlock.data.Json = match target[..end] {
+        "/v1/assets/client-versions" => .List([deadlock.data.Json.Unsigned(SEED_CLIENT_VERSION)]),
+        "/v2/patches" => seed_patches(patch_title),
+        "/v1/assets/heroes" => seed_heroes(),
+        "/v1/assets/items" => seed_all_items(),
+        "/v1/assets/build-tags" => seed_build_tags(),
+        "/v1/analytics/hero-build-stats" => return .Some(seed_public_builds(target)),
+        "/v1/analytics/ability-order-stats" => {
+            let .Some(hero_id) = query_number(target, "hero_id") else { return .None }
+            seed_ability_orders(hero_id)
+        }
+        _ => return .None,
+    }
+    .Some(deadlock.data.compact_json(document).to_str() ?? "")
+}
+
+/// Answers one request. Returns false after the stop request.
+priv fn answer_seed_request(listener: std.os.Fd, patch_title: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let request = std.bytes.Bytes.new()
+    while !(request.to_str() ?? "").ends_with("\r\n\r\n") {
+        if std.sys.Net.recv(connection, mut request)? == 0 { return true }
+    }
+    let words = (request.to_str() ?? "").split(" ")
+    let target = words.get_cloned(1) ?? ""
+    if target == SEED_STOP_PATH { return false }
+    let (status, body) = if seed_response(target, patch_title) is .Some(text) { ("200 OK", text) } else { ("404 Not Found", "") }
+    std.sys.Net.send(connection, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    true
+}
+
+priv const LOOPBACK: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 2_130_706_433 }
+
+/// Opens a loopback server. Fork `serve_seed` in a scope, and stop it before the scope ends.
+priv fn open_seed_listener() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 }, std.sys.ListenOptions {})?
+}
+
+priv fn seed_url(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+}
+
+/// Answers requests until the stop request.
+priv fn serve_seed(listener: std.os.Fd, patch_title: str) needs { std.sys.Net } {
+    while answer_seed_request(listener, patch_title) ?? true {}
+}
+
+/// Stops the task that serves requests.
+priv fn stop_seed(listener: std.os.Fd) needs { std.sys.Net } {
+    try {
+        let connection = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: std.sys.Net.local_port(listener)? }, .None)?
+        defer std.sys.Net.close_quiet(move connection)
+        std.sys.Net.send(connection, "GET $SEED_STOP_PATH HTTP/1.1\r\n\r\n")?
+    } catch { problem => { assert "$problem" == "" } }
+}
+
+/// Returns the table name at the start of the text.
+priv fn table_name(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) != ' ' && text.byte(end) != '(' { end += 1 }
+    let name = text[..end].clone()
+    name.replace("\"", "")
+}
+
+/// Returns `create:TABLE`, `insert:TABLE`, or `delete:TABLE` for a write statement.
+priv fn classify_statement(statement: str) -> Option<str> {
+    let words = [word.clone() for word in statement.replace("\n", " ").split(" ") if !word.is_empty()]
+    let text = std.text.join(words, " ")
+    let upper = std.text.ascii_upper_str(text)
+    for (prefix, action) in [("INSERT INTO ", "insert"), ("DELETE FROM ", "delete")] {
+        if upper.starts_with(prefix) { return .Some("$action:${table_name(text[prefix.len()..])}") }
+    }
+    if !upper.starts_with("CREATE ") { return .None }
+    let start: u64 = 7
+    for word in ["OR REPLACE ", "TEMPORARY ", "TEMP "] {
+        if upper[start..].starts_with(word) { start += word.len() }
+    }
+    if !upper[start..].starts_with("TABLE ") { return .None }
+    start += 6
+    if upper[start..].starts_with("IF NOT EXISTS ") { start += 14 }
+    .Some("create:${table_name(text[start..])}")
+}
+
+priv fn classify_writes(sql: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in std.text.from_utf8_lossy(sql).split("\n") {
+        let end = (try line.find("--")).ok() ?? line.len()
+        lines.push(line[..end].clone())
+    }
+    let writes: Vec<str> = []
+    for statement in std.text.join(lines, "\n").split(";") {
+        if classify_statement(statement) is .Some(entry) { writes.push(entry) }
+    }
+    writes
+}
+
+test "the write log classifies each statement and ignores comments and reads" {
+    let sql = "-- CREATE TABLE no (a INT);\nCREATE OR REPLACE TEMP TABLE one(a INT); insert into \"two\" SELECT 1;\nDELETE FROM three WHERE TRUE;"
+    assert classify_writes(sql) == ["create:one", "insert:two", "delete:three"]
+    assert classify_writes("CREATE TABLE IF NOT EXISTS four (a INT)") == ["create:four"]
+    assert classify_writes("SELECT 1; WITH a AS (SELECT 1 AS b) SELECT b FROM a; CREATE VIEW five AS SELECT 1") == []
+}
+
+/// Returns the write statements in the query log of the database.
+///
+/// The log has one row for each inserted row, so successive equal statements are one write.
+priv fn read_logged_writes(database: deadlock.analysis.AnalysisDatabase) -> Vec<str>
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock } fails { deadlock.data.Error } {
+    let writes: Vec<str> = []
+    let previous = ""
+    let query = "SELECT message FROM duckdb_logs WHERE type = 'QueryLog' ORDER BY timestamp"
+    for row in database.query_rows(query, std.BTreeMap.new())? {
+        let statement = deadlock.data.text(row, "message")?.to_owned()
+        if statement == previous { continue }
+        for entry in classify_writes(statement) { writes.push(entry.clone()) }
+        previous = move statement
+    }
+    writes
+}
+
+/// 140 matches with 12 heroes. Hero 13 has no match.
+priv const SEED_SOURCE_ROWS: str = r#"
+CREATE OR REPLACE TABLE source_snapshot AS SELECT 1::BIGINT AS "version";
+CREATE OR REPLACE TABLE source_players (
+    match_id UBIGINT,
+    account_id UBIGINT,
+    player_slot UINTEGER,
+    team VARCHAR,
+    hero_id UBIGINT,
+    hero_build_id UBIGINT,
+    average_badge UINTEGER,
+    won BOOLEAN,
+    start_time TIMESTAMP,
+    duration_s UINTEGER,
+    rewards_eligible BOOLEAN,
+    player_match_outcome VARCHAR,
+    player_rank_initial_calibration_games UINTEGER,
+    "items.item_id" UBIGINT[],
+    "items.game_time_s" UINTEGER[],
+    "items.sold_time_s" UINTEGER[],
+    "items.imbued_ability_id" UBIGINT[],
+    "stats.time_stamp_s" UINTEGER[],
+    "stats.net_worth" UINTEGER[]
+);
+INSERT INTO source_players
+SELECT
+    m.match_id::UBIGINT AS match_id,
+    (m.match_id * 100 + s.slot)::UBIGINT AS account_id,
+    s.slot::UINTEGER AS player_slot,
+    CASE WHEN s.slot < 6 THEN 'Team0' ELSE 'Team1' END AS team,
+    (s.slot + 1)::UBIGINT AS hero_id,
+    CASE
+        WHEN s.slot = 0 AND m.match_id > 112 THEN 901
+        WHEN s.slot = 0 AND (m.match_id % 2 = 0 OR m.match_id > 21) THEN 900
+        WHEN s.slot = 1 THEN 902
+        WHEN s.slot = 2 AND (m.match_id % 2 = 0 OR m.match_id > 21) THEN 903
+    END AS hero_build_id,
+    85::UINTEGER AS average_badge,
+    CASE
+        WHEN (m.match_id % 2 = 0) THEN (s.slot < 6)
+        ELSE (s.slot >= 6)
+    END AS won,
+    (epoch_ms((1791590400 + m.match_id * 1800) * 1000))::TIMESTAMP AS start_time,
+    2100::UINTEGER AS duration_s,
+    TRUE AS rewards_eligible,
+    CASE
+        WHEN ((m.match_id % 2 = 0 AND s.slot < 6) OR (m.match_id % 2 = 1 AND s.slot >= 6))
+        THEN 'Win'
+        ELSE 'Loss'
+    END AS player_match_outcome,
+    0::UINTEGER AS player_rank_initial_calibration_games,
+    CASE
+        WHEN (m.match_id % 3 = 0) THEN [101, 102, 103, 104, 201, 202, 301, 302, 401]::UBIGINT[]
+        WHEN (m.match_id % 3 = 1) THEN [101, 103, 104, 201, 203, 204, 302, 303, 401]::UBIGINT[]
+        ELSE [102, 103, 104, 202, 203, 204, 301, 303]::UBIGINT[]
+    END AS "items.item_id",
+    CASE
+        WHEN (m.match_id % 3 = 0) THEN [180, 260, 340, 420, 700, 950, 1150, 1450, 1750]::UINTEGER[]
+        WHEN (m.match_id % 3 = 1) THEN [180, 300, 420, 720, 960, 1080, 1300, 1550, 1780]::UINTEGER[]
+        ELSE [200, 320, 440, 760, 980, 1120, 1360, 1650]::UINTEGER[]
+    END AS "items.game_time_s",
+    CASE
+        WHEN (m.match_id % 3 = 2) THEN [0, 0, 0, 0, 0, 0, 0, 0]::UINTEGER[]
+        ELSE [0, 0, 0, 0, 0, 0, 0, 0, 0]::UINTEGER[]
+    END AS "items.sold_time_s",
+    CASE
+        WHEN (m.match_id % 3 = 0) THEN [0, 0, 0, ((s.slot + 1) * 100 + 1), 0, 0, 0, ((s.slot + 1) * 100 + 1), 0]::UBIGINT[]
+        WHEN (m.match_id % 3 = 1) THEN [0, 0, ((s.slot + 1) * 100 + 1), 0, 0, 0, ((s.slot + 1) * 100 + 1), 0, 0]::UBIGINT[]
+        ELSE [0, 0, ((s.slot + 1) * 100 + 1), 0, 0, 0, 0, 0]::UBIGINT[]
+    END AS "items.imbued_ability_id",
+    [300, 540, 900, 1200, 1500, 1800]::UINTEGER[] AS "stats.time_stamp_s",
+    CASE
+        WHEN ((m.match_id % 2 = 0 AND s.slot < 6) OR (m.match_id % 2 = 1 AND s.slot >= 6))
+        THEN [2800, 6600, 12400, 19200, 26000, 34000]::UINTEGER[]
+        ELSE [2400, 5600, 10200, 15800, 21400, 28000]::UINTEGER[]
+    END AS "stats.net_worth"
+FROM range(1, 141) AS m(match_id)
+CROSS JOIN range(0, 12) AS s(slot);
+"#
+
+priv struct SeededRun {
+    paths: deadlock.analysis.RunPaths
+    extraction: deadlock.analysis.ExtractionRecord
+    /// The write statements of the local extraction steps, in order.
+    writes: Vec<str>
+}
+
+/// Creates a run from local source rows. Only the download of the remote rows does not run.
+priv fn seed_run(root: str, run_id: str, api_origin: str) -> SeededRun
+    needs { deadlock.duckdb.Native, std.sys.Host } fails { deadlock.data.Error } {
+    let paths = deadlock.analysis.RunPaths.create(root, .Some(run_id.clone()))?
+    let shop = seed_shop_items()
+    let payloads: Vec<deadlock.data.Json> = [
+        .List([deadlock.data.Json.Unsigned(SEED_CLIENT_VERSION)]), seed_heroes(), seed_all_items(), .List(shop.clone()), seed_patches(SEED_PATCH_TITLE),
+    ]
+    let hashes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for index in 0..payloads.len() {
+        let name = deadlock.analysis.SOURCE_FILES[index].clone()
+        deadlock.data.atomic_write_json(paths.raw_file(name), payloads[index])?
+        hashes.insert(name, deadlock.data.fingerprint(payloads[index]))
+    }
+    let cohort = deadlock.analysis.Cohort { ranks: deadlock.data.RankRange {}, since: SEED_COHORT_SINCE, as_of: SEED_COHORT_AS_OF }
+    let (extraction, writes) = extract_seed_rows(paths, cohort)?
+    let manifest = deadlock.analysis.RunManifest {
+        schema_version: deadlock.analysis.MANIFEST_SCHEMA_VERSION,
+        run_id: run_id.clone(),
+        api_origin: api_origin.clone(),
+        database_sha256: .Some(deadlock.data.file_sha256(paths.database())?),
+        api_sha256: std.BTreeMap.new(),
+        method: deadlock.guides.HERO_BUILD_METHOD,
+        rules: .None,
+        completed: false,
+        ability_start: SEED_COHORT_SINCE,
+        development_end: .None,
+        cohort: cohort.record()?,
+        sources: deadlock.analysis.SourceRecord {
+            client_version: SEED_CLIENT_VERSION, active_heroes: SEED_HERO_COUNT, shop_items: shop.len(), source_sha256: move hashes,
+        },
+        extraction: .Some(extraction),
+        extraction_sql_sha256: .Some(deadlock.analysis.extraction_sql_sha256()),
+    }
+    manifest.write(paths)?
+    SeededRun { paths: move paths, extraction, writes: move writes }
+}
+
+/// Runs the local extraction steps of `extract_cohort` in their order.
+priv fn extract_seed_rows(paths: deadlock.analysis.RunPaths, cohort: deadlock.analysis.Cohort) -> (deadlock.analysis.ExtractionRecord, Vec<str>)
+    needs { deadlock.duckdb.Native, std.sys.Host } fails { deadlock.data.Error } {
+    provide { deadlock.data.Trace.Off } {
+        cohort.validate()?
+        let database = deadlock.analysis.AnalysisDatabase.open(paths.database(), seed_resources())?
+        defer deadlock.analysis.AnalysisDatabase.close(move database)
+        database.run(SEED_SOURCE_ROWS)?
+        database.run("CALL enable_logging('QueryLog')")?
+        deadlock.analysis.load_item_assets(database, paths)?
+        let extraction = deadlock.analysis.create_match_tables(database, cohort)?
+        (extraction, read_logged_writes(database)?)
+    }
+}
+
+/// Encodes a cache with one private build of the user. The build has no managed marker.
+priv fn seed_steam_cache() -> Vec<u8> fails { deadlock.data.Error } {
+    let categories: Vec<deadlock.guides.PresentationCategory> = []
+    for name in ["MAIN CORE", "TIER 1", "TIER 2", "TIER 3", "TIER 4"] {
+        let items: Vec<deadlock.guides.PresentationItem> = []
+        if categories.is_empty() {
+            items.push(deadlock.guides.PresentationItem {
+                item_id: 101, name: "High Velocity Mag", annotation: "",
+                required_flex_slots: .None, sell_priority: .None, imbue_target_ability_id: .None,
+            })
+        }
+        categories.push(deadlock.guides.PresentationCategory {
+            name: name.clone(), description: "", width: 100.0, height: 100.0, optional: !categories.is_empty(), items: move items,
+        })
+    }
+    let trailer = deadlock.guides.ManagedTrailer {
+        path_id: "user-build", patch_title: SEED_PATCH_TITLE, snapshot_id: deadlock.data.sha256("seeded-user-snapshot"),
+    }
+    let presentation = deadlock.guides.BuildPresentation.new(deadlock.guides.PresentationContent {
+        hero_id: 1, name: "User Private Build", tag_ids: [5000, 5003, 5011], categories: move categories,
+        description: trailer.render(), abilities: .None,
+    })?
+    let blob = deadlock.steam.wrap_hero_build(deadlock.steam.encode_hero_build(presentation, 42, SEED_ACCOUNT_ID, 1)?)?
+    let marker: [u8] = deadlock.guides.MANAGED_MARKER
+    let start: u64 = 0
+    while blob.view_of()[start..start + marker.len()] != marker { start += 1 }
+    for at in start..start + marker.len() { blob[at] = ' ' }
+    let build = deadlock.steam.Kv3Value.new(.Blob(move blob))
+    deadlock.steam.encode_kv3(deadlock.steam.Kv3Document.generic(deadlock.steam.Kv3Value.new(.Object([
+        ("Favorites", deadlock.steam.Kv3Value.new(.Array([build.clone()]))),
+        ("SavedLastUsed", deadlock.steam.Kv3Value.new(.Array([build.clone()]))),
+        ("LastUsedBuilds", deadlock.steam.Kv3Value.new(.Unsigned(999))),
+        ("Unpublished", deadlock.steam.Kv3Value.new(.Array([build.clone()]))),
+    ]))))?
+}
+
+/// Writes the seeded cache below the Steam directory and returns its location.
+priv fn seed_cache_location(steam: str) -> deadlock.steam.CacheLocation needs { std.sys.Fs } fails { deadlock.data.Error, std.sys.IoError } {
+    let app = std.path.join(steam, "userdata/$SEED_ACCOUNT_ID/1422450")
+    let directory = std.path.join(app, "remote/cfg")
+    std.sys.Fs.make_dir_all(directory)?
+    let path = std.path.join(directory, "cached_hero_builds.kv3")
+    std.sys.Fs.write(path, seed_steam_cache()?)?
+    deadlock.steam.CacheLocation { account_id: SEED_ACCOUNT_ID, cache_path: path, app_directory: app }
+}

@@ -2,7 +2,7 @@
 namespace deadlock.cli
 
 /// The value of each variable of a state machine.
-priv struct ModelState {
+struct ModelState {
     values: std.BTreeMap<str, str>
 }
 
@@ -38,7 +38,7 @@ priv struct TransitionInvariant {
     expression: Expression
 }
 
-priv struct ModelSpec {
+struct ModelSpec {
     schema_version: u64
     path: str
     description: str
