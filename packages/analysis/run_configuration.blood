@@ -169,6 +169,14 @@ pub fn RunPaths.create(root: str, run_id: Option<str>) -> RunPaths
     let identifier = if run_id is .Some(identifier) { identifier.clone() } else {
         "${deadlock.data.basic_timestamp(deadlock.data.current_timestamp())}Z"
     }
+    let run = run_directory(root, identifier)?
+    let raw = std.path.join(run, "raw")
+    try { std.sys.Fs.make_dir_all(raw)? } catch { problem => fail deadlock.data.io_error(problem) }
+    RunPaths { raw, run, cache: std.path.join(root, "cache") }
+}
+
+/// Returns the directory of the run. Fails for an invalid run identifier.
+pub fn run_directory(root: str, identifier: str) -> str fails { deadlock.data.Error } {
     let valid = !identifier.is_empty() && identifier.len() <= 120
     for index in 0..identifier.len() {
         let byte = identifier.byte(index)
@@ -177,10 +185,7 @@ pub fn RunPaths.create(root: str, run_id: Option<str>) -> RunPaths
     if !valid {
         fail deadlock.data.Error.new("Run identifier must contain 1 to 120 ASCII letters, digits, hyphens, or underscores")
     }
-    let run = std.path.join(std.path.join(root, "results"), identifier)
-    let raw = std.path.join(run, "raw")
-    try { std.sys.Fs.make_dir_all(raw)? } catch { problem => fail deadlock.data.io_error(problem) }
-    RunPaths { raw, run, cache: std.path.join(root, "cache") }
+    std.path.join(std.path.join(root, "results"), identifier)
 }
 
 /// The manifest file of the run.

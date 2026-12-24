@@ -14,6 +14,8 @@ priv fn run_traced(parsed: ParsedCommand, command: Command) -> u8
         deadlock.duckdb.Native, deadlock.data.Trace, deadlock.input.HttpTransport, deadlock.steam.FileMetadata,
         deadlock.steam.ProcessInspection, std.sys.Host, std.tasks.Tasks
     } fails { deadlock.data.Error } {
+    // A new trace removes old traces, so a summary of a trace starts none.
+    if command is .TraceSummary { .. } { return run_command(command)? }
     let .Some(mode) = parsed.trace else { return run_command(command)? }
     let session = deadlock.data.TraceSession.start(std.path.join(deadlock.data.state_directory()?, "traces"), parsed.name, mode == "calls")?
     let result = try run_command_stage(command)
