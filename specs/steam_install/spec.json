@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "path": "steam_install",
-  "description": "Formal state machine for guarded Steam hero build cache installation with process checks, freshness checks, backup-before-write, and user data preservation.",
+  "description": "Formal state machine for guarded Steam hero build cache installation with process checks, freshness checks, backup-before-write, user data preservation, and automatic recovery of the original cache.",
   "variables": {
     "phase": [
       "init",
@@ -13,7 +13,10 @@
       "temp_verified",
       "replaced",
       "done_noop",
-      "aborted"
+      "aborted",
+      "replace_failed",
+      "recovered",
+      "recovery_refused"
     ],
     "deadlock": ["stopped", "running"],
     "freshness": ["fresh", "stale"],
@@ -21,7 +24,7 @@
     "lock": ["free", "held"],
     "backup": ["none", "complete"],
     "temp_valid": ["no", "yes"],
-    "cache": ["original", "replaced"],
+    "cache": ["original", "replaced", "foreign"],
     "user_data": ["intact", "lost"]
   },
   "initial_states": [
@@ -76,7 +79,7 @@
       "guard": {
         "and": [
           { "eq": ["deadlock", "stopped"] },
-          { "in": ["phase", ["guard1_passed", "freshness_verified", "update_prepared", "locked_verified", "backed_up", "temp_verified"]] }
+          { "in": ["phase", ["guard1_passed", "freshness_verified", "update_prepared", "locked_verified", "backed_up", "temp_verified", "replace_failed"]] }
         ]
       },
       "updates": { "deadlock": "running" }
@@ -154,6 +157,56 @@
       "name": "abort_deadlock_before_replace",
       "guard": { "and": [{ "eq": ["phase", "temp_verified"] }, { "eq": ["deadlock", "running"] }] },
       "updates": { "phase": "aborted", "lock": "free" }
+    },
+    {
+      "name": "fail_before_exchange",
+      "guard": { "eq": ["phase", "temp_verified"] },
+      "updates": { "phase": "replace_failed" }
+    },
+    {
+      "name": "fail_after_exchange",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "temp_verified"] },
+          { "eq": ["deadlock", "stopped"] },
+          { "eq": ["lock", "held"] },
+          { "eq": ["backup", "complete"] },
+          { "eq": ["temp_valid", "yes"] }
+        ]
+      },
+      "updates": { "phase": "replace_failed", "cache": "replaced" }
+    },
+    {
+      "name": "env_other_program_writes_cache",
+      "guard": { "and": [{ "eq": ["phase", "replace_failed"] }, { "ne": ["cache", "foreign"] }] },
+      "updates": { "cache": "foreign" }
+    },
+    {
+      "name": "keep_original_after_failure",
+      "guard": { "and": [{ "eq": ["phase", "replace_failed"] }, { "eq": ["cache", "original"] }] },
+      "updates": { "phase": "recovered", "lock": "free" }
+    },
+    {
+      "name": "restore_original_after_failure",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "replace_failed"] },
+          { "eq": ["cache", "replaced"] },
+          { "eq": ["deadlock", "stopped"] },
+          { "eq": ["lock", "held"] }
+        ]
+      },
+      "updates": { "phase": "recovered", "cache": "original", "lock": "free" }
+    },
+    {
+      "name": "refuse_recovery",
+      "guard": {
+        "and": [
+          { "eq": ["phase", "replace_failed"] },
+          { "or": [{ "eq": ["cache", "foreign"] }, { "and": [{ "eq": ["cache", "replaced"] }, { "eq": ["deadlock", "running"] }] }] }
+        ]
+      },
+      "updates": { "phase": "recovery_refused", "lock": "free" }
     }
   ],
   "invariants": [
@@ -177,6 +230,14 @@
           { "and": [{ "eq": ["backup", "none"] }, { "eq": ["cache", "original"] }] }
         ]
       }
+    },
+    {
+      "name": "recovered_cache_is_original",
+      "expr": { "implies": [{ "eq": ["phase", "recovered"] }, { "eq": ["cache", "original"] }] }
+    },
+    {
+      "name": "refused_recovery_keeps_backup",
+      "expr": { "implies": [{ "eq": ["phase", "recovery_refused"] }, { "eq": ["backup", "complete"] }] }
     }
   ],
   "transition_invariants": [
@@ -189,6 +250,18 @@
           { "prev_eq": ["lock", "held"] },
           { "prev_eq": ["backup", "complete"] },
           { "prev_eq": ["temp_valid", "yes"] }
+        ]
+      }
+    },
+    {
+      "name": "recovery_requires_stopped_and_own_bytes",
+      "when_action": "restore_original_after_failure",
+      "expr": {
+        "and": [
+          { "prev_eq": ["deadlock", "stopped"] },
+          { "prev_eq": ["lock", "held"] },
+          { "prev_eq": ["cache", "replaced"] },
+          { "prev_eq": ["backup", "complete"] }
         ]
       }
     }
@@ -205,6 +278,14 @@
     {
       "name": "aborted_when_deadlock_runs",
       "expr": { "and": [{ "eq": ["phase", "aborted"] }, { "eq": ["cache", "original"] }] }
+    },
+    {
+      "name": "original_cache_recovered",
+      "expr": { "eq": ["phase", "recovered"] }
+    },
+    {
+      "name": "other_program_cache_kept",
+      "expr": { "and": [{ "eq": ["phase", "recovery_refused"] }, { "eq": ["cache", "foreign"] }] }
     }
   ]
 }
