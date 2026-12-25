@@ -124,7 +124,8 @@ WHERE target_rank = 1
 ORDER BY hero_id, item_id;
 "##
 
-const SELECT_ITEM_PURCHASE_MEDIANS: str = r##"-- One quantile list keeps one copy of the values. Separate aggregates would keep a copy each.
+const SELECT_ITEM_PURCHASE_MEDIANS: str = r##"-- One quantile list keeps one copy of the values.
+-- Separate aggregates would keep a copy each.
 WITH quantiles AS (
     SELECT
         hero_id,
@@ -349,8 +350,13 @@ GROUP BY p.match_id, p.team_id
 ORDER BY p.match_id, p.team_id;
 "##
 
-const SELECT_TEAM_INVENTORIES: str = r##"-- The team inventories include calibration players, because every enemy player affects a match.
-WITH distinct_items AS (
+const SELECT_TEAM_INVENTORIES: str = r##"-- The team inventories include calibration players.
+-- Every enemy player affects a match.
+WITH landmarks AS (
+    SELECT cast($landmark_s AS INTEGER) AS landmark_s
+),
+
+distinct_items AS (
     SELECT DISTINCT
         p.match_id,
         p.team_id,
@@ -358,14 +364,14 @@ WITH distinct_items AS (
         u.item_id
     FROM player_matches AS p
     INNER JOIN match_folds AS f ON p.match_id = f.match_id
+    INNER JOIN landmarks AS l ON p.duration_s > l.landmark_s
     INNER JOIN purchases AS u
         ON
             p.match_id = u.match_id
             AND p.player_slot = u.player_slot
     WHERE
-        p.duration_s > $landmark_s
-        AND u.buy_time <= $landmark_s
-        AND (u.sold_time = 0 OR u.sold_time > $landmark_s)
+        u.buy_time <= l.landmark_s
+        AND (u.sold_time = 0 OR u.sold_time > l.landmark_s)
 )
 
 SELECT

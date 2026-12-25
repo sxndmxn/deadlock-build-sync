@@ -1,4 +1,5 @@
--- One quantile list keeps one copy of the values. Separate aggregates would keep a copy each.
+-- One quantile list keeps one copy of the values.
+-- Separate aggregates would keep a copy each.
 WITH quantiles AS (
     SELECT
         hero_id,
