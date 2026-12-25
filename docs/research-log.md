@@ -1399,7 +1399,8 @@ With the previous rule, the counted item cost in event matches was higher than t
 The main builds of Violet and Baba have the `strong` label.
 Their held-out agreement coefficients are 0.146 ± 0.072 and 0.432 ± 0.080.
 The catalogs share 61 builds. CORE changed in 30 of them.
+A control with the previous rules and 1.4% more matches changed CORE in 26 of 65 shared builds. Thus, most of the changes can be normal variation.
 The pooled held-out coefficient of the shared builds was 0.134 ± 0.007 before and 0.132 ± 0.007 after.
 
-**Decision.** Accept released heroes and exclude event items. The change corrects the inputs. It does not show better held-out results.
+**Decision.** Accept released heroes and exclude event items. The change corrects the inputs. It does not show better held-out results, and the new item cost also changes the held-out inputs.
 The analysis keeps the event matches. The event can change the value of normal items, and this test did not measure that effect.

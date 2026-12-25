@@ -41,7 +41,7 @@ Commit subject is `docs: record architecture and baseline verification`.
 
 ### Define landmark policy once
 
-The landmark module owns all eight snapshot times and each subset. Production and research use the same query with a bound list. Independent review verified the time order, integer type, and caller migration.
+The landmark module owns all eight snapshot times and each subset. Production and research use the same query, one time for each landmark. Independent review verified the time order, integer type, and caller migration.
 
 The gate reached the existing cargo-deny advisory. The Nov 27 replay produced byte-identical catalog, Markdown, and Steam presentation files.
 
