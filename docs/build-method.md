@@ -70,6 +70,9 @@ It combines identical snapshot values and rejects conflicting net worth values f
 A hero with purchases but no spirit items contributes zero to the team mean spirit share.
 A hero is active when players can select it in the normal game mode and it is not disabled.
 A hero that is in development is active only when its development state is `release`.
+The shop excludes event items, which have an image in the `items/seasonal` asset directory.
+Players receive these items free, but the assets give them a tier and a price.
+With event items in the shop, the owned item cost and the item adoption of an event match are wrong.
 A run records its heroes and shop items at capture, so `--resume` keeps them. Use a new `--run-id` to apply a changed rule.
 The shop must contain 1 to 1,024 items with unique positive IDs and positive integer prices.
 The total cost must fit in an unsigned 32-bit integer.

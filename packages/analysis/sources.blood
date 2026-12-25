@@ -58,10 +58,21 @@ pub fn member_flag(value: deadlock.data.Json, name: str) -> bool {
     member.as_bool() ?? false
 }
 
+/// The asset directory of items that exist only during an event.
+const EVENT_ITEM_PATH: str = "/items/seasonal/"
+
 /// Returns true for an available upgrade in a shop tier.
+///
+/// Event items are not shop items. Players receive them free, but the assets give them a tier
+/// and a price.
 pub fn is_shop_item(row: deadlock.data.Json) -> bool {
     let tier = member_integer(row, "item_tier") ?? 0
-    has_text(row, "type", "upgrade") && member_flag(row, "shopable") && !member_flag(row, "disabled") && tier >= 1 && tier <= 4
+    has_text(row, "type", "upgrade") && member_flag(row, "shopable") && !member_flag(row, "disabled") && tier >= 1 && tier <= 4 && !is_event_item(row)
+}
+
+priv fn is_event_item(row: deadlock.data.Json) -> bool {
+    let .Some(image) = row.get("image") else { return false }
+    if image.as_text() is .Some(path) { path.contains(EVENT_ITEM_PATH) } else { false }
 }
 
 /// Fails for an empty or excessive shop, a duplicate item, or an invalid cost.
