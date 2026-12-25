@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "path": "build_generation",
-  "description": "Prepare builds from development matches. Compare purchase patterns on separate matches. Validate the selected catalog.",
+  "description": "Load the states of one landmark at a time. Prepare builds from development matches. Compare purchase patterns on separate matches. Validate the selected catalog.",
   "variables": {
     "phase": [
       "init",

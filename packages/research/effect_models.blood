@@ -22,7 +22,7 @@ pub struct ItemEffectRow {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn estimate_split_item_effects(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> Vec<ItemEffectRow>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let development = deadlock.analysis.development_states(inputs.states.rows)
     let samples = ResearchSample.open(paths, resources, inputs.states.rows, development)?
@@ -31,7 +31,7 @@ pub fn estimate_split_item_effects(paths: deadlock.analysis.RunPaths, resources:
 }
 
 priv fn fit_split_samples(states: [deadlock.analysis.LandmarkState], development: [u64], samples: ResearchSample, items: deadlock.analysis.ItemCatalog) -> Vec<ItemEffectRow>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let rows: Vec<ItemEffectRow> = []
     for parity in 0..2 {
         let sample = if parity == 0 { "even" } else { "odd" }
@@ -132,7 +132,7 @@ pub struct ModelResult {
 ///
 /// Fails when the run, the analysis database, or a model fails.
 pub fn compare_effect_models(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources, designs: [EffectModel]) -> Vec<ModelResult>
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let states: [deadlock.analysis.LandmarkState] = inputs.states.rows
     let development = deadlock.analysis.development_states(states)
@@ -170,10 +170,10 @@ priv fn build_model_row(state: deadlock.analysis.LandmarkState, catalog: deadloc
             .Rank => deadlock.analysis.standardized_rank(state.average_badge) - means.rank,
         }
         let offset = deadlock.analysis.COVARIATES + catalog.items.len()
-        row.features.push((offset + catalog.items.len(), value * interaction.kind.main_scale()))
         for item in state.item_ids {
             if catalog.column(item) is .Some(column) { row.features.push((offset + column, value * interaction.scale)) }
         }
+        row.features.push((offset + catalog.items.len(), value * interaction.kind.main_scale()))
     }
     row
 }
@@ -187,7 +187,7 @@ priv struct MatchLoss {
 
 /// Returns the summed log loss and the state count of each test match.
 priv fn measure_match_losses(states: [deadlock.analysis.LandmarkState], catalog: deadlock.analysis.ItemCatalog, means: ConditionMeans, model: EffectModel) -> std.BTreeMap<u64, MatchLoss>
-    fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     let items = catalog.items.len()
     let width = deadlock.analysis.COVARIATES + if model.interaction.is_some() { 2 * items + 1 } else { items }
     let losses: std.BTreeMap<u64, MatchLoss> = std.BTreeMap.new()
@@ -199,7 +199,7 @@ priv fn measure_match_losses(states: [deadlock.analysis.LandmarkState], catalog:
             owners.push(state.hero_id)
             training.push(build_model_row(state, catalog, means, model))
         }
-        let models = deadlock.analysis.fit_landmark_models(owners, training, width, model.penalties)?
+        let models = deadlock.analysis.fit_landmark_models(owners, mut training, width, model.penalties)?
         for state in states {
             if !state.is_test() || state.landmark_s != landmark { continue }
             let row = build_model_row(state, catalog, means, model)

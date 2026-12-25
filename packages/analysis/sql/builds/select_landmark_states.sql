@@ -1,5 +1,5 @@
 WITH landmarks AS (
-    SELECT unnest(cast($landmark_seconds AS INTEGER[])) AS landmark_s
+    SELECT cast($landmark_s AS INTEGER) AS landmark_s
 ),
 
 players AS (
@@ -108,17 +108,6 @@ owned_items AS (
     FROM distinct_items AS d
     INNER JOIN item_assets AS a ON d.item_id = a.item_id
     GROUP BY d.match_id, d.player_slot, d.landmark_s
-),
-
-team_items AS (
-    SELECT
-        d.match_id,
-        p.team_id,
-        d.landmark_s,
-        list(d.item_id ORDER BY d.player_slot, d.item_id) AS item_ids
-    FROM distinct_items AS d
-    INNER JOIN players AS p ON d.match_id = p.match_id AND d.player_slot = p.player_slot
-    GROUP BY d.match_id, p.team_id, d.landmark_s
 )
 
 SELECT
@@ -134,14 +123,8 @@ SELECT
     st.team_lead::DOUBLE AS team_lead,
     coalesce(o.item_ids, [])::UBIGINT[] AS item_ids,
     coalesce(enemy.team_spirit_share, 0.0)::DOUBLE AS enemy_spirit_share,
-    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost,
-    coalesce(t.item_ids, [])::UBIGINT[] AS enemy_item_ids
+    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost
 FROM states AS st
-LEFT JOIN team_items AS t
-    ON
-        st.match_id = t.match_id
-        AND st.team_id <> t.team_id
-        AND st.landmark_s = t.landmark_s
 LEFT JOIN owned_items AS o
     ON
         st.match_id = o.match_id
@@ -154,4 +137,4 @@ LEFT JOIN team_profiles AS enemy
 WHERE
     st.average_badge BETWEEN $minimum_badge AND $maximum_badge
     AND NOT st.calibration
-ORDER BY st.hero_id, st.landmark_s, st.match_id, st.player_slot;
+ORDER BY st.hero_id, st.match_id, st.player_slot;

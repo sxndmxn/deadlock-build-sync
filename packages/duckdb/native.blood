@@ -23,6 +23,8 @@ pub shareable extern service Native {
     fn prepare_error(statement: u64) -> u64 = "duckdb_prepare_error";
     fn destroy_prepare(statement: u64) = "duckdb_destroy_prepare";
     fn execute_prepared(statement: u64, result: u64) -> i32 = "duckdb_execute_prepared";
+    /// The result reads its rows during `fetch_chunk`, so it does not keep all rows in memory.
+    fn execute_streaming(statement: u64, result: u64) -> i32 = "duckdb_execute_prepared_streaming";
     fn result_error(result: u64) -> u64 = "duckdb_result_error";
     fn destroy_result(result: u64) = "duckdb_destroy_result";
     fn parameter_count(statement: u64) -> u64 = "duckdb_nparams";

@@ -191,7 +191,7 @@ ORDER BY h.hero_id, b.item_id;
 "##
 
 const SELECT_LANDMARK_STATES: str = r##"WITH landmarks AS (
-    SELECT unnest(cast($landmark_seconds AS INTEGER[])) AS landmark_s
+    SELECT cast($landmark_s AS INTEGER) AS landmark_s
 ),
 
 players AS (
@@ -300,17 +300,6 @@ owned_items AS (
     FROM distinct_items AS d
     INNER JOIN item_assets AS a ON d.item_id = a.item_id
     GROUP BY d.match_id, d.player_slot, d.landmark_s
-),
-
-team_items AS (
-    SELECT
-        d.match_id,
-        p.team_id,
-        d.landmark_s,
-        list(d.item_id ORDER BY d.player_slot, d.item_id) AS item_ids
-    FROM distinct_items AS d
-    INNER JOIN players AS p ON d.match_id = p.match_id AND d.player_slot = p.player_slot
-    GROUP BY d.match_id, p.team_id, d.landmark_s
 )
 
 SELECT
@@ -326,14 +315,8 @@ SELECT
     st.team_lead::DOUBLE AS team_lead,
     coalesce(o.item_ids, [])::UBIGINT[] AS item_ids,
     coalesce(enemy.team_spirit_share, 0.0)::DOUBLE AS enemy_spirit_share,
-    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost,
-    coalesce(t.item_ids, [])::UBIGINT[] AS enemy_item_ids
+    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost
 FROM states AS st
-LEFT JOIN team_items AS t
-    ON
-        st.match_id = t.match_id
-        AND st.team_id <> t.team_id
-        AND st.landmark_s = t.landmark_s
 LEFT JOIN owned_items AS o
     ON
         st.match_id = o.match_id
@@ -346,7 +329,7 @@ LEFT JOIN team_profiles AS enemy
 WHERE
     st.average_badge BETWEEN $minimum_badge AND $maximum_badge
     AND NOT st.calibration
-ORDER BY st.hero_id, st.landmark_s, st.match_id, st.player_slot;
+ORDER BY st.hero_id, st.match_id, st.player_slot;
 "##
 
 const SELECT_TEAM_HEROES: str = r##"SELECT
@@ -356,6 +339,33 @@ const SELECT_TEAM_HEROES: str = r##"SELECT
 FROM player_matches AS p
 GROUP BY p.match_id, p.team_id
 ORDER BY p.match_id, p.team_id;
+"##
+
+const SELECT_TEAM_INVENTORIES: str = r##"-- The team inventories include calibration players, because every enemy player affects a match.
+WITH distinct_items AS (
+    SELECT DISTINCT
+        p.match_id,
+        p.team_id,
+        p.player_slot,
+        u.item_id
+    FROM player_matches AS p
+    INNER JOIN match_folds AS f ON p.match_id = f.match_id
+    INNER JOIN purchases AS u
+        ON
+            p.match_id = u.match_id
+            AND p.player_slot = u.player_slot
+    WHERE
+        p.duration_s > $landmark_s
+        AND u.buy_time <= $landmark_s
+        AND (u.sold_time = 0 OR u.sold_time > $landmark_s)
+)
+
+SELECT
+    match_id,
+    team_id,
+    list(item_id ORDER BY player_slot, item_id)::UBIGINT[] AS item_ids
+FROM distinct_items
+GROUP BY match_id, team_id;
 "##
 
 const ATTACH_CACHE: str = r##"-- SQLFluff 4.3 does not parse DuckDB ATTACH.

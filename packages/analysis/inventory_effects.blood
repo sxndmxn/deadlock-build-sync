@@ -26,19 +26,29 @@ pub struct InventoryDesign {
 }
 
 pub fn InventoryDesign.from_states(states: [LandmarkState], selected: [u64], catalog: ItemCatalog) -> InventoryDesign {
-    let counts: Map<(u64, u64), u64> = Map.new()
+    let known = ItemSet {}
     for position in selected {
-        let items: [u64] = states[position].item_ids
-        for index in 0..items.len() {
-            for other in index + 1..items.len() {
-                let pair = (std.num.min(items[index], items[other]), std.num.max(items[index], items[other]))
-                counts.insert(pair, (counts.lookup(pair) ?? 0) + 1)
+        for id in states[position].item_ids { known.insert(id) }
+    }
+    // The line of the smaller position in `known` has the count of each pair.
+    let width = known.len()
+    let counts = std.Vec.filled<u64>(width * width, 0)
+    let columns: Vec<u64> = []
+    for position in selected {
+        columns.clear()
+        for id in states[position].item_ids { columns.push(find_position(known.ids, id)) }
+        for index in 0..columns.len() {
+            for other in index + 1..columns.len() {
+                counts[std.num.min(columns[index], columns[other]) * width + std.num.max(columns[index], columns[other])] += 1
             }
         }
     }
     let common: Vec<PairCount> = []
-    counts.for_each { pair, count =>
-        if count >= MINIMUM_OBSERVATIONS { common.push(PairCount { first: pair.0, second: pair.1, count }) }
+    for first in 0..width {
+        for second in first..width {
+            let count = counts[first * width + second]
+            if count >= MINIMUM_OBSERVATIONS { common.push(PairCount { first: known.ids[first], second: known.ids[second], count }) }
+        }
     }
     common.sort_by { a, b =>
         if a.count != b.count { b.count.cmp(a.count) } else if a.first != b.first { a.first.cmp(b.first) } else { a.second.cmp(b.second) }

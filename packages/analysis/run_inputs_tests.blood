@@ -15,17 +15,33 @@ test "states include calibration inventories and share them within a team" {
         CREATE TABLE purchases AS SELECT m AS match_id,s AS player_slot,s+1 AS hero_id,s=11 AS calibration,1 AS item_purchase_ordinal,42 AS item_id,
         80 AS average_badge, 0 AS imbued_ability_id, n AS own_net_worth_at_buy, 500 AS buy_time,0 AS sold_time
         FROM (VALUES (10,11,9000),(10,0,5000),(1,0,15000)) AS t(m,s,n)"##, empty)?
-        let parameters = bind_parameters([("minimum_badge", .Unsigned(60)), ("maximum_badge", .Unsigned(110)), ("landmark_seconds", .Text("[900]"))])
-        let table = load_landmark_states(db, parameters)?
+        let parameters = bind_parameters([("minimum_badge", .Unsigned(60)), ("maximum_badge", .Unsigned(110))])
+        let table = load_landmark_states(db, parameters, [900])?
         assert table.rows.len() == 11
         assert table.inventories[table.rows[0].enemy_inventory] == [42]
         assert table.rows[0].enemy_inventory == table.rows[1].enemy_inventory
         assert table.rows[0].owned_cost == 3000
+
+        // Player 7 has an item only at the last landmark. No player has an item at the first landmark.
+        db.execute(r##"INSERT INTO player_snapshots SELECT 10, i, t, 10000 FROM range(12) AS p(i) CROSS JOIN (VALUES (300), (1200)) AS l(t);
+        INSERT INTO team_snapshots SELECT 10, i, t, 60000 FROM range(2) AS p(i) CROSS JOIN (VALUES (300), (1200)) AS l(t);
+        INSERT INTO purchases VALUES (10, 7, 8, false, 1, 42, 80, 0, 9000, 1000, 0)"##, empty)?
+        let several = load_landmark_states(db, parameters, [300, 900, 1200])?
+        assert [state.landmark_s for state in several.rows] == [if index < 11 { 300 } else if index < 22 { 900 } else { 1200 } for index in 0..33]
+        let counts: Vec<(u64, u64, u64)> = [(300, 0, 0), (900, 1, 1), (1200, 2, 1)]
+        for (landmark, first, second) in counts {
+            for state in several.rows {
+                if state.landmark_s != landmark { continue }
+                let expected = if state.team_id == 0 { first } else { second }
+                assert several.inventories[state.enemy_inventory] == std.Vec.filled<u64>(expected, 42)
+            }
+        }
+        db.execute("DELETE FROM purchases WHERE player_slot = 7", empty)?
         db.execute("INSERT INTO item_assets VALUES (43, 'weapon', 2000)", empty)?
         db.execute("INSERT INTO purchases SELECT 1, i, i+1, false, 1, item, 80, 0, 5000, 500, 0 FROM range(6,11) AS player(i) CROSS JOIN range(42,44) AS asset(item)", empty)?
         // The sixth hero has no development purchases.
-        assert std.f64.abs(load_landmark_states(db, parameters)?.rows[0].enemy_spirit_share - 0.60) < 1e-10
+        assert std.f64.abs(load_landmark_states(db, parameters, [900])?.rows[0].enemy_spirit_share - 0.60) < 1e-10
         db.execute("INSERT INTO purchases VALUES (1, 11, 12, false, 1, 43, 80, 0, 5000, 500, 0)", empty)?
-        assert std.f64.abs(load_landmark_states(db, parameters)?.rows[0].enemy_spirit_share - 0.50) < 1e-10
+        assert std.f64.abs(load_landmark_states(db, parameters, [900])?.rows[0].enemy_spirit_share - 0.50) < 1e-10
     }
 }

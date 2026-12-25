@@ -143,7 +143,7 @@ fn CommunityCandidate.to_json(candidate: CommunityCandidate) -> deadlock.data.Js
 }
 
 /// The comparison of one hero.
-struct CommunityComparison {
+pub struct CommunityComparison {
     hero_name: str = ""
     generated_best: str = ""
     selected: str = ""
@@ -219,6 +219,22 @@ pub fn CommunityBuilds.write(community: CommunityBuilds, paths: RunPaths)
     std.sys.Stdio.eprintln("Compared $tested public builds. Selected $selected. See $path")
 }
 
+/// Takes the public candidates of one hero, so that a task can compare them.
+pub fn CommunityBuilds.take(mut community: CommunityBuilds, hero_id: u64) -> CommunityComparison {
+    community.heroes.remove(hero_id) ?? CommunityComparison {}
+}
+
+/// Records the finished comparison of one hero for the report.
+pub fn CommunityBuilds.record(mut community: CommunityBuilds, hero_id: u64, move comparison: CommunityComparison) {
+    community.heroes.insert(hero_id, move comparison)
+}
+
+/// The installed builds of one hero, and the path of a selected public build.
+pub struct InstalledBuilds {
+    pub builds: Vec<deadlock.guides.HeroBuild>
+    pub community_path: Option<str> = .None
+}
+
 /// Compares the candidates of one hero and returns the installed builds of the hero.
 ///
 /// `own` has the positions of the hero states. The main build must be in the group.
@@ -226,21 +242,19 @@ pub fn CommunityBuilds.write(community: CommunityBuilds, paths: RunPaths)
 /// hero keeps at most the maximum number of additional builds.
 ///
 /// Fails when the group has no main build or a model fails.
-pub fn CommunityBuilds.select(mut community: CommunityBuilds, move group: Vec<GeneratedBuild>, own: [u64], context: CommunityContext)
-    -> Vec<deadlock.guides.HeroBuild> needs { std.sys.Stdio } fails { deadlock.data.Error } {
-    let hero_id = group[main_position(group)?].build.hero_id
-    let comparison = community.heroes.remove(hero_id) ?? CommunityComparison {}
-    let winner = comparison.compare(group, own, context)?
-    community.heroes.insert(hero_id, move comparison)
-    let .Some(selected) = move winner else { return [entry.build.clone() for entry in group] }
-    std.sys.Stdio.eprintln("Selected ${selected.path_id()} for ${selected.hero_name}")
+pub fn CommunityComparison.select(mut comparison: CommunityComparison, group: [GeneratedBuild], own: [u64], context: CommunityContext)
+    -> InstalledBuilds fails { deadlock.data.Error } {
+    let .Some(selected) = comparison.compare(group, own, context)? else {
+        return InstalledBuilds { builds: [entry.build.clone() for entry in group] }
+    }
+    let path = selected.path_id()
     let builds: Vec<deadlock.guides.HeroBuild> = []
     for entry in group {
         let kept = entry.build.variant_id.is_none() || context.selection.has_distinct_core(selected.core, entry.build.core, context.catalog)
         if kept && builds.len() < context.selection.maximum_additional_builds { builds.push(entry.build.clone()) }
     }
     builds.push(move selected)
-    builds
+    InstalledBuilds { builds: move builds, community_path: .Some(path) }
 }
 
 priv fn main_position(group: [GeneratedBuild]) -> u64 fails { deadlock.data.Error } {

@@ -25,10 +25,7 @@ pub fn rank_parameters(ranks: deadlock.data.RankRange) -> std.BTreeMap<str, dead
 pub fn load_assembly_inputs(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, paths: RunPaths) -> AssemblyInputs
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
     std.sys.Stdio.eprintln("Loading landmark states")
-    let snapshot = parameters.clone()
-    let landmark_text = std.text.join([std.text.show(landmark) for landmark in EVALUATION_LANDMARKS], ",")
-    snapshot.insert("landmark_seconds", .Text("[$landmark_text]"))
-    let states = load_landmark_states(database, snapshot)?
+    let states = load_landmark_states(database, parameters, EVALUATION_LANDMARKS)?
     for landmark in EVALUATION_LANDMARKS {
         let present = for state in states.rows { if state.landmark_s == landmark { break true } } else { false }
         if !present {
@@ -72,30 +69,44 @@ pub fn load_purchase_medians(database: AnalysisDatabase, parameters: std.BTreeMa
     medians
 }
 
-/// Loads the states in database order. States of one team share the inventory of the opposing team.
-pub fn load_landmark_states(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>) -> StateTable
+/// Loads the states by landmark, hero, match, and player. States of one team share the inventory
+/// of the opposing team.
+///
+/// Each landmark has its own queries, because one query for all landmarks needs several times the
+/// memory. The inventories have their own query, because the states of a team need only one copy.
+pub fn load_landmark_states(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, landmarks: [u64]) -> StateTable
     needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
-    let table = StateTable {}
-    let positions: Map<Vec<u64>, u64> = Map.new()
-    database.start_query(SELECT_LANDMARK_STATES, parameters)?
-    while database.next()? {
-        let (state, enemy_items) = try { read_landmark_state(database.session)? } catch { problem => fail database_error(problem.message) }
-        if positions.lookup(enemy_items) is .Some(position) {
-            state.enemy_inventory = position
-        } else {
-            state.enemy_inventory = table.inventories.len()
-            positions.insert(enemy_items.clone(), state.enemy_inventory)
-            table.inventories.push(move enemy_items)
-        }
-        table.rows.push(move state)
-    }
+    // A team without items has the empty inventory at the first position.
+    let table = StateTable { inventories: [[]] }
+    for landmark in landmarks { append_landmark_states(database, parameters, landmark, mut table)? }
     table
 }
 
-priv fn read_landmark_state(session: deadlock.duckdb.Session) -> (LandmarkState, Vec<u64>)
+priv fn append_landmark_states(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, landmark: u64, mut table: StateTable)
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let positions: Map<(u64, i64), u64> = Map.new()
+    database.start_query(SELECT_TEAM_INVENTORIES, bind_parameters([("landmark_s", .Unsigned(landmark))]))?
+    while database.next()? {
+        try {
+            positions.insert((database.session.unsigned(0)?, database.session.signed(1)?), table.inventories.len())
+            table.inventories.push(database.session.unsigned_list(2)?)
+        } catch { problem => fail database_error(problem.message) }
+    }
+    let selected = parameters.clone()
+    selected.insert("landmark_s", .Unsigned(landmark))
+    database.start_query(SELECT_LANDMARK_STATES, selected)?
+    while database.next()? {
+        let state = try { read_landmark_state(database.session)? } catch { problem => fail database_error(problem.message) }
+        // The two teams of a match have the identifiers 0 and 1.
+        state.enemy_inventory = positions.lookup((state.match_id, 1 - state.team_id)) ?? 0
+        table.rows.push(move state)
+    }
+}
+
+priv fn read_landmark_state(session: deadlock.duckdb.Session) -> LandmarkState
     needs { deadlock.duckdb.Native } fails { deadlock.duckdb.Error } {
     let fold = session.text(4)?
-    let state = LandmarkState {
+    LandmarkState {
         match_id: session.unsigned(0)?,
         player_slot: session.unsigned(1)?,
         team_id: session.signed(2)?,
@@ -111,7 +122,6 @@ priv fn read_landmark_state(session: deadlock.duckdb.Session) -> (LandmarkState,
         owned_cost: session.unsigned(12)?,
         enemy_inventory: 0,
     }
-    (move state, session.unsigned_list(13)?)
 }
 
 /// Loads the heroes of each team in the extracted matches of a run, by match and team.
