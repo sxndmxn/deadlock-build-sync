@@ -6,8 +6,15 @@ const CONVERGENCE_STEP: f64 = 1e-7
 /// The Hessian and its Cholesky factor of one fit must fit in this size.
 const MATRIX_BUDGET: u64 = 536_870_912
 
+/// Each task reads all rows, so more tasks than this number do not make a fit faster.
+const MAXIMUM_WORKERS: u64 = 8
+/// A smaller model does not need more than one task.
+const SHARED_MINIMUM_ROWS: u64 = 100_000
+const ROW_CHUNK: u64 = 8_192
+
 /// One observation with sparse feature values and a binary outcome.
 pub struct FeatureRow {
+    /// The column and the value of each feature, in ascending column order.
     pub features: Vec<(u64, f64)>
     pub label: f64
 }
@@ -44,6 +51,39 @@ pub fn RidgeFit.clustered_standard_error(fit: RidgeFit, index: u64, rows: [Featu
     influence_error(fit.match_influences(index, rows, clusters)?)
 }
 
+/// Returns the clustered standard error of each index, as `clustered_standard_error` does, with one pass over the rows.
+pub fn RidgeFit.clustered_standard_errors(fit: RidgeFit, indexes: [u64], rows: [FeatureRow], clusters: [u64]) -> Vec<f64>
+    fails { deadlock.data.Error } {
+    if rows.len() != clusters.len() { fail deadlock.data.Error.new("Each row requires one cluster") }
+    let projections: Vec<Vec<f64>> = [fit.projection(index)? for index in indexes]
+    let ids = clusters.to_vec()
+    ids.sort()
+    ids.dedup()
+    let positions: Map<u64, u64> = Map.with_capacity(ids.len())
+    for position in 0..ids.len() { positions.insert(ids[position], position) }
+    let sums = [std.Vec.filled<f64>(ids.len(), 0.0) for _ in projections]
+    for row in 0..rows.len() {
+        let residual = rows[row].label - logistic(score_row(rows[row], fit.coefficients))
+        let cluster = positions.lookup(clusters[row]) ?? 0
+        for index in 0..projections.len() { sums[index][cluster] += residual * score_row(rows[row], projections[index]) }
+    }
+    let errors: Vec<f64> = []
+    for values in sums {
+        // The clusters are in ascending order, as in `match_influences`.
+        let total = -0.0
+        for value in values { total += value * value }
+        errors.push(std.f64.sqrt(total))
+    }
+    errors
+}
+
+/// The line of the inverse Hessian that belongs to one coefficient.
+priv fn RidgeFit.projection(fit: RidgeFit, index: u64) -> Vec<f64> fails { deadlock.data.Error } {
+    let unit = std.Vec.filled<f64>(fit.coefficients.len(), 0.0)
+    unit[index] = 1.0
+    solve_cholesky(fit.hessian, fit.coefficients.len(), unit)?
+}
+
 /// The square root of the sum of the squared match influences.
 pub fn influence_error(influences: std.BTreeMap<u64, f64>) -> f64 { std.f64.sqrt(sum_squares(influences)) }
 
@@ -56,10 +96,7 @@ pub fn sum_squares(influences: std.BTreeMap<u64, f64>) -> f64 {
 pub fn RidgeFit.match_influences(fit: RidgeFit, index: u64, rows: [FeatureRow], clusters: [u64]) -> std.BTreeMap<u64, f64>
     fails { deadlock.data.Error } {
     if rows.len() != clusters.len() { fail deadlock.data.Error.new("Each row requires one cluster") }
-    let width = fit.coefficients.len()
-    let unit = std.Vec.filled<f64>(width, 0.0)
-    unit[index] = 1.0
-    let projection = solve_cholesky(fit.hessian, width, unit)?
+    let projection = fit.projection(index)?
     let sums: std.BTreeMap<u64, f64> = std.BTreeMap.new()
     for row in 0..rows.len() {
         let residual = rows[row].label - logistic(score_row(rows[row], fit.coefficients))
@@ -84,46 +121,115 @@ priv fn score_row(row: FeatureRow, coefficients: [f64]) -> f64 {
 ///
 /// The penalty pulls each coefficient toward its prior value. A larger penalty pulls harder.
 ///
-/// Fails for inconsistent dimensions, a feature index outside the width,
-/// or a Hessian that is not positive definite.
+/// Fails for inconsistent dimensions, features that are not in ascending order or are outside
+/// the width, or a Hessian that is not positive definite.
 pub fn fit_ridge_logistic(rows: [FeatureRow], prior: [f64], penalty: [f64]) -> RidgeFit
     fails { deadlock.data.Error } {
-    let selected: Vec<u64> = []
-    for index in 0..rows.len() { selected.push(index) }
-    fit_selected_rows(rows, selected, prior, penalty)?
+    fit_selected_rows(rows, all_rows(rows), prior, penalty)?
 }
 
 /// Fits the selected rows, as `fit_ridge_logistic` does.
 pub fn fit_selected_rows(rows: [FeatureRow], selected: [u64], prior: [f64], penalty: [f64]) -> RidgeFit
     fails { deadlock.data.Error } {
+    solve_ridge(
+        rows, selected, prior, penalty,
+        { coefficients, mut derivatives => add_rows(rows, selected, coefficients, mut derivatives) },
+        { coefficients, mut sum => for row in selected { sum.add(row_loss(rows[row], coefficients)) } },
+    )?
+}
+
+/// Fits all rows as `fit_ridge_logistic` does, with several tasks for one large model.
+///
+/// The tasks divide the Hessian, not the rows. Each value has the same order of additions as in
+/// one task, so the number of tasks does not change the result.
+pub fn fit_shared_ridge(rows: [FeatureRow], prior: [f64], penalty: [f64]) -> RidgeFit
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
+    let workers = std.num.clamp(std.tasks.Tasks.width(), 1, MAXIMUM_WORKERS)
+    if workers == 1 || rows.len() < SHARED_MINIMUM_ROWS { return fit_ridge_logistic(rows, prior, penalty)? }
+    let selected = all_rows(rows)
+    let bounds = divide_columns(rows, prior.len(), workers)
+    solve_ridge(
+        rows, selected, prior, penalty,
+        { coefficients, mut derivatives => add_shared_rows(rows, bounds, coefficients, mut derivatives) },
+        { coefficients, mut sum =>
+            let losses = std.tasks.par_map_dynamic(rows, ROW_CHUNK) { row => row_loss(row, coefficients) }
+            for loss in losses { sum.add(loss) }
+        },
+    )?
+}
+
+priv fn all_rows(rows: [FeatureRow]) -> Vec<u64> {
+    let selected: Vec<u64> = Vec.with_capacity(rows.len())
+    for index in 0..rows.len() { selected.push(index) }
+    selected
+}
+
+/// Divides the Hessian lines into ranges with almost equal work. The result has the first line of each range and the end.
+priv fn divide_columns(rows: [FeatureRow], width: u64, workers: u64) -> Vec<u64> {
+    let work = std.Vec.filled<u64>(width, 0)
+    let total: u64 = 0
+    for row in rows {
+        for position in 0..row.features.len() {
+            // The fit rejects a feature outside the width.
+            if row.features[position].0 < width { work[row.features[position].0] += position + 1 }
+            total += position + 1
+        }
+    }
+    let bounds: Vec<u64> = [0]
+    let done: u64 = 0
+    for line in 0..width {
+        if bounds.len() < workers && done * workers >= total * bounds.len() { bounds.push(line) }
+        done += work[line]
+    }
+    bounds.push(width)
+    bounds
+}
+
+priv fn solve_ridge(
+    rows: [FeatureRow], selected: [u64], prior: [f64], penalty: [f64],
+    derive: |[f64], mut Derivatives| -> (), add_losses: |[f64], mut KahanSum| -> (),
+) -> RidgeFit fails { deadlock.data.Error } {
     let width = prior.len()
     let valid = penalty.len() == width && width != 0
     for value in prior { valid = valid && value.is_finite() }
     for value in penalty { valid = valid && value.is_finite() && value > 0.0 }
     if !valid { fail deadlock.data.Error.new("Ridge penalty requires one positive value for each coefficient") }
+    let ordered = true
     for row in selected {
         let label = rows[row].label
         valid = valid && (label == 0.0 || label == 1.0)
-        for (index, value) in rows[row].features { valid = valid && index < width && value.is_finite() }
+        let next: u64 = 0
+        for (index, value) in rows[row].features {
+            valid = valid && index < width && value.is_finite()
+            ordered = ordered && index >= next
+            next = index + 1
+        }
     }
     if !valid { fail deadlock.data.Error.new("Feature index exceeds the coefficient count") }
+    if !ordered { fail deadlock.data.Error.new("Features require an ascending index order") }
     check_matrix_budget(width)?
     let coefficients: Vec<f64> = prior.to_vec()
-    let hessian = std.Vec.filled<f64>(width * width, 0.0)
+    let derivatives = Derivatives { gradient: std.Vec.filled<f64>(width, 0.0), hessian: std.Vec.filled<f64>(width * width, 0.0) }
     for _ in 0..MAXIMUM_ITERATIONS {
-        let gradient = accumulate_derivatives(rows, selected, coefficients, prior, penalty, mut hessian)
-        let step = solve_cholesky(hessian, width, gradient)?
+        for value in mut derivatives.gradient { value = 0.0 }
+        for value in mut derivatives.hessian { value = 0.0 }
+        derive(coefficients, mut derivatives)
+        for index in 0..width {
+            derivatives.gradient[index] += penalty[index] * (coefficients[index] - prior[index])
+            derivatives.hessian[index * width + index] += penalty[index]
+        }
+        let step = solve_cholesky(derivatives.hessian, width, derivatives.gradient)?
         let largest = 0.0
         for value in step { largest = std.f64.max(largest, std.f64.abs(value)) }
-        if largest < CONVERGENCE_STEP { return RidgeFit { coefficients: move coefficients, hessian: move hessian } }
-        let loss = penalized_loss(rows, selected, coefficients, prior, penalty)
+        if largest < CONVERGENCE_STEP { return RidgeFit { coefficients: move coefficients, hessian: derivatives.hessian } }
+        let loss = penalized_loss(coefficients, prior, penalty, add_losses)
         let slope = -0.0
-        for index in 0..width { slope += gradient[index] * step[index] }
+        for index in 0..width { slope += derivatives.gradient[index] * step[index] }
         let scale = 1.0
         let candidate = std.Vec.filled<f64>(width, 0.0)
         loop {
             for index in 0..width { candidate[index] = std.f64.fma(-scale, step[index], coefficients[index]) }
-            let next = penalized_loss(rows, selected, candidate, prior, penalty)
+            let next = penalized_loss(candidate, prior, penalty, add_losses)
             let limit = std.f64.fma(8.0 * std.f64.EPSILON, loss, std.f64.fma(0.0001 * scale, -slope, loss))
             if next.is_finite() && next <= limit {
                 coefficients = move candidate
@@ -150,13 +256,9 @@ priv fn KahanSum.add(mut sum: KahanSum, term: f64) {
     sum.total = next
 }
 
-priv fn penalized_loss(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64]) -> f64 {
+priv fn penalized_loss(coefficients: [f64], prior: [f64], penalty: [f64], add_losses: |[f64], mut KahanSum| -> ()) -> f64 {
     let sum = KahanSum {}
-    for row in selected {
-        let score = score_row(rows[row], coefficients)
-        let margin = if rows[row].label > 0.5 { -score } else { score }
-        sum.add(std.f64.max(margin, 0.0) + std.f64.log1p(std.f64.exp(-std.f64.abs(margin))))
-    }
+    add_losses(coefficients, mut sum)
     for index in 0..coefficients.len() {
         let distance = coefficients[index] - prior[index]
         sum.add(0.5 * penalty[index] * (distance * distance))
@@ -164,63 +266,100 @@ priv fn penalized_loss(rows: [FeatureRow], selected: [u64], coefficients: [f64],
     sum.total
 }
 
+priv fn row_loss(row: FeatureRow, coefficients: [f64]) -> f64 {
+    let score = score_row(row, coefficients)
+    let margin = if row.label > 0.5 { -score } else { score }
+    std.f64.max(margin, 0.0) + std.f64.log1p(std.f64.exp(-std.f64.abs(margin)))
+}
+
 /// Returns the logistic probability for a linear score.
 pub fn logistic(score: f64) -> f64 { 1.0 / (1.0 + std.f64.exp(-score)) }
 
-priv fn accumulate_derivatives(rows: [FeatureRow], selected: [u64], coefficients: [f64], prior: [f64], penalty: [f64], mut hessian: [f64]) -> Vec<f64> {
-    let width = coefficients.len()
-    for value in mut hessian { value = 0.0 }
-    let gradient = std.Vec.filled<f64>(width, 0.0)
-    for row in selected {
-        let features: [(u64, f64)] = rows[row].features
-        let probability = logistic(score_row(rows[row], coefficients))
-        let residual = probability - rows[row].label
-        let weight = probability * (1.0 - probability)
-        for (first, first_value) in features {
-            gradient[first] += residual * first_value
-            let line = first * width
-            let factor = weight * first_value
-            for (second, second_value) in features { hessian[line + second] += factor * second_value }
-        }
-    }
-    for index in 0..width {
-        gradient[index] += penalty[index] * (coefficients[index] - prior[index])
-        hessian[index * width + index] += penalty[index]
-    }
-    gradient
+/// The gradient and the Hessian of the loss. The Hessian is symmetric, so only the values at and
+/// below its diagonal are present.
+priv struct Derivatives {
+    gradient: Vec<f64>
+    hessian: Vec<f64>
 }
 
+/// Returns the residual and the Hessian weight of a row.
+priv fn row_terms(row: FeatureRow, coefficients: [f64]) -> (f64, f64) {
+    let probability = logistic(score_row(row, coefficients))
+    (probability - row.label, probability * (1.0 - probability))
+}
+
+/// Adds one row to the lines `lower..upper`. The first value of `derivatives` belongs to `lower`.
+priv fn add_row(row: FeatureRow, terms: (f64, f64), lower: u64, upper: u64, width: u64, mut derivatives: Derivatives) {
+    let features: [(u64, f64)] = row.features
+    let (residual, weight) = terms
+    for position in 0..features.len() {
+        let (first, first_value) = features[position]
+        if first < lower { continue }
+        if first >= upper { break }
+        derivatives.gradient[first - lower] += residual * first_value
+        let factor = weight * first_value
+        let line = (first - lower) * width
+        for (second, second_value) in features[..position + 1] { derivatives.hessian[line + second] += factor * second_value }
+    }
+}
+
+priv fn add_rows(rows: [FeatureRow], selected: [u64], coefficients: [f64], mut derivatives: Derivatives) {
+    let width = coefficients.len()
+    for row in selected { add_row(rows[row], row_terms(rows[row], coefficients), 0, width, width, mut derivatives) }
+}
+
+/// Adds all rows. Each task adds the Hessian lines of one range.
+priv fn add_shared_rows(rows: [FeatureRow], bounds: [u64], coefficients: [f64], mut derivatives: Derivatives) needs { std.tasks.Tasks } {
+    let width = coefficients.len()
+    let terms = std.tasks.par_map_dynamic(rows, ROW_CHUNK) { row => row_terms(row, coefficients) }
+    let parts = std.tasks.run_workers(bounds.len() - 1) { index =>
+        let lower = bounds[index]
+        let upper = bounds[index + 1]
+        let part = Derivatives { gradient: std.Vec.filled<f64>(upper - lower, 0.0), hessian: std.Vec.filled<f64>((upper - lower) * width, 0.0) }
+        for row in 0..rows.len() { add_row(rows[row], terms[row], lower, upper, width, mut part) }
+        part
+    }
+    derivatives.gradient.clear()
+    derivatives.hessian.clear()
+    for part in parts {
+        derivatives.gradient.append_copy(part.gradient)
+        derivatives.hessian.append_copy(part.hessian)
+    }
+}
+
+/// Solves the equation of a symmetric matrix. The function reads only the values at and below the diagonal.
 priv fn solve_cholesky(matrix: [f64], width: u64, right: [f64]) -> Vec<f64> fails { deadlock.data.Error } {
-    let lower = std.Vec.filled<f64>(width * width, 0.0)
+    // Line `k` of the factor has the values of column `k`, so the inner loops read adjacent values.
+    let factor = std.Vec.filled<f64>(width * width, 0.0)
+    let sums = std.Vec.filled<f64>(width, 0.0)
     for row in 0..width {
-        let start = row * width
-        for column in 0..=row {
-            let other = column * width
-            let sum = -0.0
-            for index in 0..column { sum += lower[start + index] * lower[other + index] }
-            let value = matrix[start + column] - sum
-            if row == column {
-                if value <= 0.0 || !value.is_finite() {
-                    fail deadlock.data.Error.new("Ridge Hessian is not positive definite")
-                }
-                lower[start + column] = std.f64.sqrt(value)
-            } else {
-                lower[start + column] = value / lower[other + column]
-            }
+        for value in mut sums { value = -0.0 }
+        for column in 0..row {
+            let line: [f64] = factor[column * width..(column + 1) * width]
+            let value = (matrix[row * width + column] - sums[column]) / line[column]
+            for index in column + 1..row { sums[index] += value * line[index] }
+            sums[row] += value * value
+            factor[column * width + row] = value
         }
+        let value = matrix[row * width + row] - sums[row]
+        if value <= 0.0 || !value.is_finite() { fail deadlock.data.Error.new("Ridge Hessian is not positive definite") }
+        factor[row * width + row] = std.f64.sqrt(value)
     }
     let forward = std.Vec.filled<f64>(width, 0.0)
+    for value in mut sums { value = -0.0 }
     for row in 0..width {
-        let sum = -0.0
-        for index in 0..row { sum += lower[row * width + index] * forward[index] }
-        forward[row] = (right[row] - sum) / lower[row * width + row]
+        let line: [f64] = factor[row * width..(row + 1) * width]
+        let value = (right[row] - sums[row]) / line[row]
+        forward[row] = value
+        for index in row + 1..width { sums[index] += line[index] * value }
     }
     let solution = std.Vec.filled<f64>(width, 0.0)
     for offset in 0..width {
         let row = width - 1 - offset
+        let line: [f64] = factor[row * width..(row + 1) * width]
         let sum = -0.0
-        for index in row + 1..width { sum += lower[index * width + row] * solution[index] }
-        solution[row] = (forward[row] - sum) / lower[row * width + row]
+        for index in row + 1..width { sum += line[index] * solution[index] }
+        solution[row] = (forward[row] - sum) / line[row]
     }
     solution
 }

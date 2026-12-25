@@ -124,29 +124,38 @@ WHERE target_rank = 1
 ORDER BY hero_id, item_id;
 "##
 
-const SELECT_ITEM_PURCHASE_MEDIANS: str = r##"SELECT
+const SELECT_ITEM_PURCHASE_MEDIANS: str = r##"-- One quantile list keeps one copy of the values.
+-- Separate aggregates would keep a copy each.
+WITH quantiles AS (
+    SELECT
+        hero_id,
+        item_id,
+        median(buy_time) AS buy_time_s,
+        quantile_cont(own_net_worth_at_buy, [0.25, 0.5, 0.75]) AS net_worth
+    FROM purchases
+    WHERE
+        average_badge BETWEEN $minimum_badge AND $maximum_badge
+        AND (
+            $development_only = 0
+            OR match_id IN (
+                SELECT m.match_id
+                FROM match_folds AS m
+                WHERE m.fold <> 'test'
+            )
+        )
+        AND item_purchase_ordinal = 1
+        AND NOT calibration
+    GROUP BY hero_id, item_id
+)
+
+SELECT
     hero_id,
     item_id,
-    median(buy_time)::DOUBLE AS median_buy_time_s,
-    coalesce(round(median(own_net_worth_at_buy)), 0)::UINTEGER AS median_net_worth,
-    coalesce(round(quantile_cont(own_net_worth_at_buy, 0.25)), 0)::UINTEGER
-        AS lower_quartile_net_worth,
-    coalesce(round(quantile_cont(own_net_worth_at_buy, 0.75)), 0)::UINTEGER
-        AS upper_quartile_net_worth
-FROM purchases
-WHERE
-    average_badge BETWEEN $minimum_badge AND $maximum_badge
-    AND (
-        $development_only = 0
-        OR match_id IN (
-            SELECT m.match_id
-            FROM match_folds AS m
-            WHERE m.fold <> 'test'
-        )
-    )
-    AND item_purchase_ordinal = 1
-    AND NOT calibration
-GROUP BY hero_id, item_id
+    buy_time_s::DOUBLE AS median_buy_time_s,
+    coalesce(round(net_worth[2]), 0)::UINTEGER AS median_net_worth,
+    coalesce(round(net_worth[1]), 0)::UINTEGER AS lower_quartile_net_worth,
+    coalesce(round(net_worth[3]), 0)::UINTEGER AS upper_quartile_net_worth
+FROM quantiles
 ORDER BY hero_id, item_id;
 "##
 
@@ -191,7 +200,7 @@ ORDER BY h.hero_id, b.item_id;
 "##
 
 const SELECT_LANDMARK_STATES: str = r##"WITH landmarks AS (
-    SELECT unnest(cast($landmark_seconds AS INTEGER[])) AS landmark_s
+    SELECT cast($landmark_s AS INTEGER) AS landmark_s
 ),
 
 players AS (
@@ -300,17 +309,6 @@ owned_items AS (
     FROM distinct_items AS d
     INNER JOIN item_assets AS a ON d.item_id = a.item_id
     GROUP BY d.match_id, d.player_slot, d.landmark_s
-),
-
-team_items AS (
-    SELECT
-        d.match_id,
-        p.team_id,
-        d.landmark_s,
-        list(d.item_id ORDER BY d.player_slot, d.item_id) AS item_ids
-    FROM distinct_items AS d
-    INNER JOIN players AS p ON d.match_id = p.match_id AND d.player_slot = p.player_slot
-    GROUP BY d.match_id, p.team_id, d.landmark_s
 )
 
 SELECT
@@ -326,14 +324,8 @@ SELECT
     st.team_lead::DOUBLE AS team_lead,
     coalesce(o.item_ids, [])::UBIGINT[] AS item_ids,
     coalesce(enemy.team_spirit_share, 0.0)::DOUBLE AS enemy_spirit_share,
-    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost,
-    coalesce(t.item_ids, [])::UBIGINT[] AS enemy_item_ids
+    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost
 FROM states AS st
-LEFT JOIN team_items AS t
-    ON
-        st.match_id = t.match_id
-        AND st.team_id <> t.team_id
-        AND st.landmark_s = t.landmark_s
 LEFT JOIN owned_items AS o
     ON
         st.match_id = o.match_id
@@ -346,7 +338,7 @@ LEFT JOIN team_profiles AS enemy
 WHERE
     st.average_badge BETWEEN $minimum_badge AND $maximum_badge
     AND NOT st.calibration
-ORDER BY st.hero_id, st.landmark_s, st.match_id, st.player_slot;
+ORDER BY st.hero_id, st.match_id, st.player_slot;
 "##
 
 const SELECT_TEAM_HEROES: str = r##"SELECT
@@ -356,6 +348,38 @@ const SELECT_TEAM_HEROES: str = r##"SELECT
 FROM player_matches AS p
 GROUP BY p.match_id, p.team_id
 ORDER BY p.match_id, p.team_id;
+"##
+
+const SELECT_TEAM_INVENTORIES: str = r##"-- The team inventories include calibration players.
+-- Every enemy player affects a match.
+WITH landmarks AS (
+    SELECT cast($landmark_s AS INTEGER) AS landmark_s
+),
+
+distinct_items AS (
+    SELECT DISTINCT
+        p.match_id,
+        p.team_id,
+        p.player_slot,
+        u.item_id
+    FROM player_matches AS p
+    INNER JOIN match_folds AS f ON p.match_id = f.match_id
+    INNER JOIN landmarks AS l ON p.duration_s > l.landmark_s
+    INNER JOIN purchases AS u
+        ON
+            p.match_id = u.match_id
+            AND p.player_slot = u.player_slot
+    WHERE
+        u.buy_time <= l.landmark_s
+        AND (u.sold_time = 0 OR u.sold_time > l.landmark_s)
+)
+
+SELECT
+    match_id,
+    team_id,
+    list(item_id ORDER BY player_slot, item_id)::UBIGINT[] AS item_ids
+FROM distinct_items
+GROUP BY match_id, team_id;
 "##
 
 const ATTACH_CACHE: str = r##"-- SQLFluff 4.3 does not parse DuckDB ATTACH.

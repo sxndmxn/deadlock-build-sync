@@ -95,7 +95,7 @@ pub fn spirit_conditions(states: [LandmarkState], selected: [u64], spirit_mean: 
 ///
 /// Fails when a condition has the wrong value count, or when the model fails.
 pub fn fit_group_interactions(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, groups: [ItemSet], conditions: [Vec<f64>], hero_terms: bool)
-    -> Vec<CoefficientEstimate> fails { deadlock.data.Error } {
+    -> Vec<CoefficientEstimate> needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     for values in conditions {
         if values.len() != selected.len() { fail deadlock.data.Error.new("Each condition requires one value for each state") }
     }
@@ -142,16 +142,15 @@ pub fn fit_group_interactions(states: [LandmarkState], selected: [u64], catalog:
         }
         rows.push(move row)
     }
-    let fit = fit_ridge_logistic(rows, std.Vec.filled<f64>(width, 0.0), penalty)?
-    let estimates: Vec<CoefficientEstimate> = []
+    let fit = fit_shared_ridge(rows, std.Vec.filled<f64>(width, 0.0), penalty)?
+    let indexes: Vec<u64> = []
     for condition in 0..conditions.len() {
-        for offset in 0..groups.len() {
-            let index = COVARIATES + items + condition * block + 1 + offset
-            estimates.push(CoefficientEstimate {
-                coefficient: fit.coefficients[index],
-                standard_error: fit.clustered_standard_error(index, rows, matches)?,
-            })
-        }
+        for offset in 0..groups.len() { indexes.push(COVARIATES + items + condition * block + 1 + offset) }
+    }
+    let errors = fit.clustered_standard_errors(indexes, rows, matches)?
+    let estimates: Vec<CoefficientEstimate> = []
+    for order in 0..indexes.len() {
+        estimates.push(CoefficientEstimate { coefficient: fit.coefficients[indexes[order]], standard_error: errors[order] })
     }
     estimates
 }
@@ -224,7 +223,7 @@ pub fn measure_counter_groups(table: StateTable, selected: [u64], catalog: ItemC
 
 /// Fits the counter model of one phase. The result is missing when the phase has no states.
 priv fn measure_counter_phase(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups, phase_s: u64, spirit_mean: f64, hero_terms: bool)
-    -> Option<CounterPhaseFit> fails { deadlock.data.Error } {
+    -> Option<CounterPhaseFit> needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     let positions = filter_states(table.rows, selected) { state => state.landmark_s == phase_s }
     if positions.is_empty() { return .None }
     let conditions: Vec<Vec<f64>> = [

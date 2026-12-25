@@ -17,3 +17,67 @@ test "a fit of large grouped outcomes reaches the optimum" {
     let rate = logistic(intercept) + intercept / 65_536.0
     assert std.f64.abs(rate - 0.75) < 2e-8
 }
+
+/// Rows with an intercept, two of eight items, and a value that depends on the row.
+priv fn sample_rows(count: u64) -> Vec<FeatureRow> {
+    let rows: Vec<FeatureRow> = []
+    for index in 0..count {
+        let first = 1 + index * 7 % 4
+        let second = 5 + index * 5 % 4
+        let value = (index % 13).to_f64() / 7.0
+        rows.push(FeatureRow { features: [(0, 1.0), (first, 1.0), (second, value), (9, value - 0.3)], label: if index * 11 % 17 < 8 { 1.0 } else { 0.0 } })
+    }
+    rows
+}
+
+test "several tasks give the derivatives of one task" {
+    provide { std.tasks.PoolTasks } {
+        let rows = sample_rows(20_000)
+        let coefficients: [f64] = [0.1, 0.2, -0.3, 0.4, 0.05, -0.15, 0.25, 0.35, -0.45, 0.55]
+        let expected = Derivatives { gradient: std.Vec.filled<f64>(10, 0.0), hessian: std.Vec.filled<f64>(100, 0.0) }
+        add_rows(rows, all_rows(rows), coefficients, mut expected)
+        for workers in 1u64..=4 {
+            let bounds = divide_columns(rows, 10, workers)
+            assert bounds.len() <= workers + 1 && bounds[0] == 0 && bounds[bounds.len() - 1] == 10
+            let actual = Derivatives { gradient: std.Vec.filled<f64>(10, 0.0), hessian: std.Vec.filled<f64>(100, 0.0) }
+            add_shared_rows(rows, bounds, coefficients, mut actual)
+            assert actual.gradient == expected.gradient && actual.hessian == expected.hessian
+        }
+    }
+}
+
+test "a large shared fit equals the fit of one task" {
+    provide { std.tasks.PoolTasks } {
+        let rows = sample_rows(SHARED_MINIMUM_ROWS)
+        let prior = std.Vec.filled<f64>(10, 0.0)
+        let penalty = std.Vec.filled<f64>(10, 2.0)
+        assert fit_shared_ridge(rows, prior, penalty)?.coefficients == fit_ridge_logistic(rows, prior, penalty)?.coefficients
+    }
+}
+
+test "several standard errors equal the single standard errors" {
+    let rows = sample_rows(3_000)
+    // The clusters are not in ascending order, and each cluster has several rows.
+    let clusters = [900 - index * 31 % 700 for index in 0..rows.len()]
+    let fit = fit_ridge_logistic(rows, std.Vec.filled<f64>(10, 0.0), std.Vec.filled<f64>(10, 2.0))?
+    let errors = fit.clustered_standard_errors([3, 9, 0], rows, clusters)?
+    let single: Vec<f64> = [fit.clustered_standard_error(3, rows, clusters)?, fit.clustered_standard_error(9, rows, clusters)?, fit.clustered_standard_error(0, rows, clusters)?]
+    assert errors == single
+}
+
+test "the solver finds the solution of a symmetric system" {
+    // The values above the diagonal are not valid, because the solver must not read them.
+    let matrix: [f64] = [4.0, 99.0, 99.0, 2.0, 5.0, 99.0, 1.0, 3.0, 6.0]
+    let solution = solve_cholesky(matrix, 3, [11.0, 21.0, 25.0])?
+    for index in 0..3 { assert std.f64.abs(solution[index] - (index + 1).to_f64()) < 1e-12 }
+    assert (try solve_cholesky([1.0, 0.0, 2.0, 1.0], 2, [1.0, 1.0])).is_err()
+}
+
+test "a fit refuses features that are not in ascending order" {
+    let cases: Vec<Vec<(u64, f64)>> = [[(1, 1.0), (0, 1.0)], [(0, 1.0), (0, 1.0)]]
+    for features in cases {
+        let rows = [FeatureRow { features: features.clone(), label: 1.0 }]
+        let result = try fit_ridge_logistic(rows, [0.0, 0.0], [1.0, 1.0])
+        assert result is .Err(problem) && problem.message.contains("ascending")
+    }
+}

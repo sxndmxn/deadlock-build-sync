@@ -52,20 +52,17 @@ pub fn assemble_hero_builds(inputs: AssemblyInputs, heroes: std.BTreeMap<u64, st
     let context = CommunityContext {
         states, catalog: inputs.catalog.clone(), effects: development_effects, medians: inputs.development_medians.clone(), selection: rule,
     }
+    let work = [(hero.clone(), community.take(hero.hero_id)) for hero in selected]
+    let installed = std.tasks.par_map_dynamic(work, 1) { entry =>
+        let hero: TestedHero = entry.0
+        try install_hero(hero, heroes.get_cloned(hero.hero_id) ?? "", entry.1, inputs, positions.get_cloned(hero.hero_id) ?? [], effects, tests, context)
+    }
     let builds: Vec<deadlock.guides.HeroBuild> = []
-    for hero in selected {
-        let name = heroes.get_cloned(hero.hero_id) ?? ""
-        let own = positions.get_cloned(hero.hero_id) ?? []
-        let group: Vec<GeneratedBuild> = []
-        for build in refit_hero(hero, name, inputs, own, effects, tests, rule)? {
-            if build.main_contrast is .Some(contrast) && contrast.is_worse() {
-                let z = std.text.fmt_f64_fixed_ties_even(contrast.z(), 1)
-                std.sys.Stdio.eprintln("Removed an additional build for ${build.hero_name}: item ${build.key_item_id} (tests worse than the main build, z=$z)")
-                continue
-            }
-            group.push(GeneratedBuild { build: build.clone(), development: hero.development_build(build) })
-        }
-        for build in community.select(move group, own, context)? { builds.push(build.clone()) }
+    for result in move installed {
+        let InstalledHero { hero_id, builds: added, comparison, messages } = (move result)?
+        for message in messages { std.sys.Stdio.eprintln(message) }
+        community.record(hero_id, move comparison)
+        builds.append_move(move added)
     }
     std.sys.Stdio.eprintln("Testing counter item groups")
     let groups = CounterGroups.from_catalog(inputs.catalog)
@@ -75,6 +72,33 @@ pub fn assemble_hero_builds(inputs: AssemblyInputs, heroes: std.BTreeMap<u64, st
         build.counters = move panels
     }
     AssembledHeroes { builds: move builds, counter_evidence: move evidence }
+}
+
+/// The installed builds of one hero, its public comparison, and the messages for the user.
+priv struct InstalledHero {
+    hero_id: u64
+    builds: Vec<deadlock.guides.HeroBuild>
+    comparison: CommunityComparison
+    messages: Vec<str>
+}
+
+/// Assembles the installed builds of one hero and compares them with the public builds.
+priv fn install_hero(hero: TestedHero, name: str, candidates: CommunityComparison, inputs: AssemblyInputs, own: [u64], effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, tests: [BuildTest], context: CommunityContext) -> InstalledHero
+    fails { deadlock.data.Error } {
+    let messages: Vec<str> = []
+    let group: Vec<GeneratedBuild> = []
+    for build in refit_hero(hero, name, inputs, own, effects, tests, context.selection, mut messages)? {
+        if build.main_contrast is .Some(contrast) && contrast.is_worse() {
+            let z = std.text.fmt_f64_fixed_ties_even(contrast.z(), 1)
+            messages.push("Removed an additional build for ${build.hero_name}: item ${build.key_item_id} (tests worse than the main build, z=$z)")
+            continue
+        }
+        group.push(GeneratedBuild { build: build.clone(), development: hero.development_build(build) })
+    }
+    let comparison = candidates.clone()
+    let InstalledBuilds { builds, community_path } = comparison.select(group, own, context)?
+    if community_path is .Some(path) { messages.push("Selected $path for $name") }
+    InstalledHero { hero_id: hero.hero_id, builds: move builds, comparison: move comparison, messages: move messages }
 }
 
 /// Selects the builds of one hero from the development fold and tests them on the test fold.
@@ -117,12 +141,12 @@ priv fn find_test(tests: [BuildTest], hero_id: u64, key_item: Option<u64>) -> u6
 }
 
 /// Assembles the installed builds of one hero from all folds.
-priv fn refit_hero(hero: TestedHero, name: str, inputs: AssemblyInputs, own: [u64], effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, tests: [BuildTest], rule: VariantSelection)
-    -> Vec<deadlock.guides.HeroBuild> needs { std.sys.Stdio } fails { deadlock.data.Error } {
+priv fn refit_hero(hero: TestedHero, name: str, inputs: AssemblyInputs, own: [u64], effects: std.BTreeMap<(u64, u64), HeroLandmarkEffects>, tests: [BuildTest], rule: VariantSelection, mut messages: Vec<str>)
+    -> Vec<deadlock.guides.HeroBuild> fails { deadlock.data.Error } {
     let hero_id = hero.hero_id
     let assembly = refit_builds(hero_id, inputs.states.rows, own, effects, inputs.catalog, inputs.medians, rule, hero.variants)?
     for (item, gate) in assembly.dropped {
-        std.sys.Stdio.eprintln("Removed an additional build for $name. Item $item failed the ${gate.name()} check.")
+        messages.push("Removed an additional build for $name. Item $item failed the ${gate.name()} check.")
     }
     let observations: u64 = 0
     for phase in PHASES {
@@ -139,7 +163,7 @@ priv fn refit_hero(hero: TestedHero, name: str, inputs: AssemblyInputs, own: [u6
         build.main_contrast = tests[position].contrast
         builds.push(move build)
     }
-    std.sys.Stdio.eprintln("Selected ${builds.len()} builds for $name")
+    messages.push("Selected ${builds.len()} builds for $name")
     builds
 }
 

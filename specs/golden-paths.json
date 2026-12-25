@@ -160,6 +160,7 @@
         "packages/analysis/sql/builds/select_item_statistics.sql",
         "packages/analysis/sql/builds/select_landmark_states.sql",
         "packages/analysis/sql/builds/select_team_heroes.sql",
+        "packages/analysis/sql/builds/select_team_inventories.sql",
         "packages/guides/ability_focus.blood",
         "packages/guides/ability_order.blood",
         "packages/guides/assets.blood",

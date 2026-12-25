@@ -134,3 +134,32 @@ test "a result with many chunks and null values gives each row one time" {
         assert (try session.query("", none)) is .Err(problem) && problem.message == "The SQL text has no statement"
     }
 }
+
+test "a stream gives all rows, later faults, and a free session" {
+    provide { Native } {
+        let session = Session.open(":memory:", Options { threads: 2, memory_limit_mb: 256 })?
+        defer Session.close(move session)
+        let empty: std.BTreeMap<str, Value> = std.BTreeMap.new()
+        session.stream("SELECT i::UBIGINT, [i::UBIGINT, 7] FROM range(10000) AS t(i) ORDER BY i", empty)?
+        for expected in 0..10_000 {
+            assert session.next()?
+            assert session.unsigned(0)? == expected
+            assert session.unsigned_list(1)? == [expected, 7]
+        }
+        assert !session.next()?
+
+        // A new statement can replace a stream that has more rows.
+        session.stream("SELECT i::UBIGINT FROM range(10000000) AS t(i)", empty)?
+        assert session.next()?
+        session.query("SELECT 5::UBIGINT", empty)?
+        assert session.next()?
+        assert session.unsigned(0)? == 5
+
+        let read = try {
+            session.stream("SELECT CASE WHEN i < 500000 THEN i ELSE error('late fault') END FROM range(1000000) AS t(i)", empty)?
+            while session.next()? {}
+            ""
+        } catch { problem => problem.message }
+        assert read.contains("late fault")
+    }
+}

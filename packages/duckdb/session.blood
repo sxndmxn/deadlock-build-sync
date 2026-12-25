@@ -153,15 +153,16 @@ priv fn Session.prepare(session: Session, sql: str) needs { Native } fails { Err
             fail message_error(Native.prepare_error(session.word(STATEMENT)))
         }
         if index + 1 < count {
-            session.execute()?
+            session.execute(false)?
             session.clear_statement()
         }
     }
 }
 
-priv fn Session.execute(session: Session) needs { Native } fails { Error } {
+priv fn Session.execute(session: Session, streaming: bool) needs { Native } fails { Error } {
     session.clear_result()
-    let state = Native.execute_prepared(session.word(STATEMENT), session.cursor)
+    let statement = session.word(STATEMENT)
+    let state = if streaming { Native.execute_streaming(statement, session.cursor) } else { Native.execute_prepared(statement, session.cursor) }
     session.set_word(HAS_RESULT, 1)
     if state != STATE_SUCCESS { fail message_error(Native.result_error(session.cursor)) }
 }
@@ -176,13 +177,23 @@ priv fn Session.parameter_index(session: Session, name: str) -> u64 needs { Nati
 
 /// Runs one statement. Each parameter must occur in the statement as `$name`.
 pub fn Session.query(session: Session, sql: str, parameters: std.BTreeMap<str, Value>) needs { Native } fails { Error } {
+    session.start(sql, parameters, false)?
+}
+
+/// Starts a SELECT statement as `query` does. DuckDB supplies the rows during `next`, so a large
+/// result does not need memory for all rows. A fault of the statement can also occur during `next`.
+pub fn Session.stream(session: Session, sql: str, parameters: std.BTreeMap<str, Value>) needs { Native } fails { Error } {
+    session.start(sql, parameters, true)?
+}
+
+priv fn Session.start(session: Session, sql: str, parameters: std.BTreeMap<str, Value>, streaming: bool) needs { Native } fails { Error } {
     session.prepare(sql)?
     parameters.for_each { name, value =>
         let index = session.parameter_index(name)?
         if index == 0 { fail Error { message: "Invalid parameter name: $name" } }
         session.bind(index, value)?
     }
-    session.execute()?
+    session.execute(streaming)?
 }
 
 /// Runs one statement for each row. The values have the order of the statement parameters.
@@ -194,7 +205,7 @@ pub fn Session.insert(session: Session, sql: str, rows: [Vec<Value>]) needs { Na
             fail Error { message: "Invalid number of parameters. Statement needs $expected, got ${row.len()}" }
         }
         for index in 0..row.len() { session.bind(index + 1, row[index])? }
-        session.execute()?
+        session.execute(false)?
     }
 }
 

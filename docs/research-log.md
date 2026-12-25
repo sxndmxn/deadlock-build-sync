@@ -1372,3 +1372,35 @@ bash scripts/check_repository.sh
 ```
 
 **Decision.** Use the affordable purchase sequence for MAIN CORE and for the phase inventories in the held-out test.
+
+## E45. Released heroes in development and event items
+
+**Hypothesis.** Two capture rules give wrong inputs. One rule omits heroes that players already use. The other rule accepts free event items as purchases.
+
+**Method.** Use the public asset files and the ranked matches from November 30 to December 23, 2026. Use Ritualist I through Eternus V.
+Compare the counted item cost with the net worth at 30 minutes in the test fold.
+Then generate two catalogs from the same match cache. One uses the previous rules, and the other uses both new rules.
+
+**Result.** Violet and Baba have the development state `release`, but the API also marks them as in development.
+The first event match started on December 22. All 6,074 event matches of the first capture are in the test fold, which has 59,877 matches.
+
+| Test matches | Players at 30 minutes | Mean net worth | Counted item cost | Cost without event items |
+| --- | ---: | ---: | ---: | ---: |
+| No event items | 473,484 | 33,438 | 29,821 | 29,821 |
+| Event items | 75,984 | 33,023 | 38,742 | 28,854 |
+
+With the previous rule, the counted item cost in event matches was higher than the net worth.
+
+| Rules | Shop items | Heroes | Builds |
+| --- | ---: | ---: | ---: |
+| Previous | 225 | 42 | 79 |
+| New | 156 | 44 | 91 |
+
+The main builds of Violet and Baba have the `strong` label.
+Their held-out agreement coefficients are 0.146 ± 0.072 and 0.432 ± 0.080.
+The catalogs share 61 builds. CORE changed in 30 of them.
+A control with the previous rules and 1.4% more matches changed CORE in 26 of 65 shared builds. Thus, most of the changes can be normal variation.
+The pooled held-out coefficient of the shared builds was 0.134 ± 0.007 before and 0.132 ± 0.007 after.
+
+**Decision.** Accept released heroes and exclude event items. The change corrects the inputs. It does not show better held-out results, and the new item cost also changes the held-out inputs.
+The analysis keeps the event matches. The event can change the value of normal items, and this test did not measure that effect.

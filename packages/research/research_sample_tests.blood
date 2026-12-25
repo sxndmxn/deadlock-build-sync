@@ -21,9 +21,7 @@ test "states include calibration inventory and samples use their own purchases" 
             CREATE TABLE purchases AS SELECT m AS match_id,s AS player_slot,s+1 AS hero_id,s=11 AS calibration,1 AS item_purchase_ordinal,42 AS item_id,
             80 AS average_badge, 0 AS imbued_ability_id, n AS own_net_worth_at_buy, 500 AS buy_time,0 AS sold_time
             FROM (VALUES (10,11,9000),(10,0,5000),(1,0,15000)) AS t(m,s,n)")?
-        let snapshot = sample.parameters.clone()
-        snapshot.insert("landmark_seconds", .Text("[900]"))
-        let table = deadlock.analysis.load_landmark_states(sample.database, snapshot)?
+        let table = deadlock.analysis.load_landmark_states(sample.database, sample.parameters, [900])?
         assert table.rows.len() == 11
         assert table.inventories[table.rows[0].enemy_inventory] == [42]
         assert table.rows[0].enemy_inventory == table.rows[1].enemy_inventory
@@ -34,10 +32,10 @@ test "states include calibration inventory and samples use their own purchases" 
             INSERT INTO purchases
             SELECT 1, i, i+1, false, 1, item, 80, 0, 5000, 500, 0
             FROM range(6,11) AS player(i) CROSS JOIN range(42,44) AS asset(item)")?
-        let missing = deadlock.analysis.load_landmark_states(sample.database, snapshot)?
+        let missing = deadlock.analysis.load_landmark_states(sample.database, sample.parameters, [900])?
         assert std.f64.abs(missing.rows[0].enemy_spirit_share - 0.60) < 1e-10
         sample.database.run("INSERT INTO purchases VALUES (1, 11, 12, false, 1, 43, 80, 0, 5000, 500, 0)")?
-        let zero = deadlock.analysis.load_landmark_states(sample.database, snapshot)?
+        let zero = deadlock.analysis.load_landmark_states(sample.database, sample.parameters, [900])?
         assert std.f64.abs(zero.rows[0].enemy_spirit_share - 0.50) < 1e-10
 
         let catalog = deadlock.analysis.ItemCatalog.new([])?

@@ -112,10 +112,10 @@ pub fn AnalysisDatabase.query_rows(database: AnalysisDatabase, sql: str, paramet
     }
 }
 
-/// Starts a query. Call `next` before each row.
+/// Starts a SELECT statement. Call `next` before each row. A fault can also occur in `next`.
 pub fn AnalysisDatabase.start_query(database: AnalysisDatabase, sql: str, parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
     needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
-    try { database.session.query(sql, parameters)? } catch { problem => fail database_error(problem.message) }
+    try { database.session.stream(sql, parameters)? } catch { problem => fail database_error(problem.message) }
 }
 
 /// Moves to the next row of the active query. The result is false after the last row.

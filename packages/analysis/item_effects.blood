@@ -268,34 +268,41 @@ pub struct LandmarkModels {
 
 /// Fits the global model and each hero model with sufficient rows.
 ///
-/// Each row has its hero at the same position of `owners`. Fails when a model cannot be fitted.
-pub fn fit_landmark_models(owners: [u64], rows: [FeatureRow], width: u64, penalties: EffectPenalties) -> LandmarkModels
-    fails { deadlock.data.Error } {
+/// Each row has its hero at the same position of `owners`. The rows do not change, but the global
+/// fit adds a hero feature to each row for a time, because a copy of all rows needs gigabytes.
+/// Fails when a model cannot be fitted.
+pub fn fit_landmark_models(owners: [u64], mut rows: Vec<FeatureRow>, width: u64, penalties: EffectPenalties) -> LandmarkModels
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     let hero_ids = ItemSet.from_ids(owners)
     // The first hero has no indicator column, because the intercept describes it.
     let hero_column: std.BTreeMap<u64, u64> = std.BTreeMap.new()
     for index in 1..hero_ids.len() { hero_column.insert(hero_ids.ids[index], width + index - 1) }
-    let global_rows: Vec<FeatureRow> = []
     for index in 0..rows.len() {
-        let row = rows[index].clone()
-        if hero_column.get_cloned(owners[index]) is .Some(column) { row.features.push((column, 1.0)) }
-        global_rows.push(move row)
+        if hero_column.get_cloned(owners[index]) is .Some(column) { rows[index].features.push((column, 1.0)) }
     }
     let penalty = build_penalty(width, GLOBAL_COVARIATE_PENALTY, penalties.global_item)
     for _ in 0..hero_column.len() { penalty.push(GLOBAL_COVARIATE_PENALTY) }
-    let coefficients = fit_ridge_logistic(global_rows, std.Vec.filled<f64>(penalty.len(), 0.0), penalty)?.coefficients
+    let coefficients = fit_shared_ridge(rows, std.Vec.filled<f64>(penalty.len(), 0.0), penalty)?.coefficients
+    for index in 0..rows.len() {
+        if hero_column.contains(owners[index]) { let _ = rows[index].features.pop() ?? (0, 0.0) }
+    }
     let global = coefficients.slice(0, width)
-    let heroes: std.BTreeMap<u64, Vec<f64>> = std.BTreeMap.new()
-    for hero in hero_ids.ids {
-        let selected: Vec<u64> = []
-        for index in 0..rows.len() {
-            if owners[index] == hero { selected.push(index) }
-        }
-        if selected.len() < MINIMUM_OBSERVATIONS { continue }
+    let groups: Vec<(u64, Vec<u64>)> = [(hero, []) for hero in hero_ids.ids]
+    for index in 0..rows.len() { groups[find_position(hero_ids.ids, owners[index])].1.push(index) }
+    let supported = groups.filter { group => group.1.len() >= MINIMUM_OBSERVATIONS }
+    let samples: [FeatureRow] = rows
+    // The heroes are independent, so each one uses its own task.
+    let fits = std.tasks.par_map_dynamic(supported, 1) { group =>
         let prior = global.clone()
-        if hero_column.get_cloned(hero) is .Some(column) { prior[0] += coefficients[column] }
-        let fit = fit_selected_rows(rows, selected, prior, build_penalty(width, HERO_COVARIATE_PENALTY, penalties.hero_item))?
-        heroes.insert(hero, fit.coefficients)
+        if hero_column.get_cloned(group.0) is .Some(column) { prior[0] += coefficients[column] }
+        try fit_selected_rows(samples, group.1, prior, build_penalty(width, HERO_COVARIATE_PENALTY, penalties.hero_item))
+    }
+    let heroes: std.BTreeMap<u64, Vec<f64>> = std.BTreeMap.new()
+    let index: u64 = 0
+    for fit in move fits {
+        let RidgeFit { coefficients: fitted, .. } = (move fit)?
+        heroes.insert(supported[index].0, move fitted)
+        index += 1
     }
     LandmarkModels { global: move global, heroes: move heroes }
 }
@@ -309,7 +316,7 @@ pub fn fit_landmark_models(owners: [u64], rows: [FeatureRow], width: u64, penalt
 /// Fails when a model cannot be fitted.
 pub fn estimate_item_effects(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, landmarks: [u64], penalties: EffectPenalties)
     -> std.BTreeMap<(u64, u64), HeroLandmarkEffects>
-    fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     // The rows of each landmark need several gigabytes, so only one landmark is in memory at a time.
     let table: std.BTreeMap<(u64, u64), HeroLandmarkEffects> = std.BTreeMap.new()
     for landmark in landmarks {
@@ -321,20 +328,18 @@ pub fn estimate_item_effects(states: [LandmarkState], selected: [u64], catalog: 
 
 priv fn estimate_landmark_effects(states: [LandmarkState], selected: [u64], catalog: ItemCatalog, landmark: u64, penalties: EffectPenalties)
     -> Vec<((u64, u64), HeroLandmarkEffects)>
-    fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     let item_end = COVARIATES + catalog.items.len()
     let positions = filter_states(states, selected) { state => state.landmark_s == landmark }
     if positions.is_empty() { return [] }
     let design = InventoryDesign.from_states(states, positions, catalog)
-    let owners: Vec<u64> = []
-    let rows: Vec<FeatureRow> = []
-    for position in positions {
+    let owners = [states[position].hero_id for position in positions]
+    let rows = std.tasks.par_map_dynamic(positions, 4_096) { position =>
         let row = build_feature_row(states[position], catalog)
         design.add_features(states[position], catalog, mut row.features, item_end)
-        owners.push(states[position].hero_id)
-        rows.push(move row)
+        row
     }
-    let models = fit_landmark_models(owners, rows, item_end + design.width(), penalties)?
+    let models = fit_landmark_models(owners, mut rows, item_end + design.width(), penalties)?
     let table: Vec<((u64, u64), HeroLandmarkEffects)> = []
     let fits: Vec<(u64, Vec<f64>)> = [(ALL_HEROES, models.global.clone())]
     models.heroes.for_each { hero, coefficients => fits.push((hero, coefficients.clone())) }

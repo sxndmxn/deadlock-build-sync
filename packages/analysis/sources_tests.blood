@@ -22,3 +22,11 @@ test "duplicate identifiers and invalid prices are errors" {
         assert !is_valid_shop("[{\"id\":1,\"cost\":$price}]")?
     }
 }
+
+test "event items are not shop items" {
+    let base = "\"id\":1,\"type\":\"upgrade\",\"shopable\":true,\"item_tier\":3"
+    assert is_shop_item(json("{$base}")?)
+    assert is_shop_item(json("{$base,\"image\":null}")?)
+    assert is_shop_item(json("{$base,\"image\":\"https://example.test/images/items/spirit/seasonal_name.png\"}")?)
+    assert !is_shop_item(json("{$base,\"image\":\"https://example.test/images/items/seasonal/christmas/gift.png\"}")?)
+}

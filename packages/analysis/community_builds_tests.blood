@@ -107,13 +107,14 @@ test "a winner replaces a similar additional build" {
         similar.core[0].item_id = 2
         let context = CommunityContext { states, catalog: catalog.clone(), effects: effects.clone(), medians: no_medians(), selection: default_rule() }
         for has_candidate in [false, true] {
-            let community = CommunityBuilds { index_available: true, heroes: std.BTreeMap.new() }
-            if has_candidate { community.heroes.insert(1, CommunityComparison { candidates: [CommunityCandidate { sample: community_sample() }] }) }
+            let comparison = CommunityComparison { candidates: if has_candidate { [CommunityCandidate { sample: community_sample() }] } else { [] } }
             let group: Vec<GeneratedBuild> = [
                 GeneratedBuild { build: create_hero_build(1, "Hero", main, evaluation, 100, .None), development: .Some(main.clone()) },
                 GeneratedBuild { build: similar.clone(), development: .None },
             ]
-            let paths = [build.path_id() for build in community.select(move group, all_positions(states), context)?]
+            let installed = comparison.select(group, all_positions(states), context)?
+            assert installed.community_path == if has_candidate { .Some("1-community-17") } else { .None }
+            let paths = [build.path_id() for build in installed.builds]
             assert paths == ["1-main", if has_candidate { "1-community-17" } else { "1-item-2" }]
         }
     }

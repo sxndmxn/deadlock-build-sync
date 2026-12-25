@@ -135,10 +135,12 @@ pub fn Session.unsigned_list(session: Session, column: u64) -> Vec<u64> needs { 
     let length = read_word(entry + 8)
     let mask = Native.vector_validity(child)
     let data = Native.vector_data(child)
-    let members: Vec<u64> = Vec.with_capacity(length)
-    for index in offset..offset + length {
-        if !is_valid(mask, index) { fail type_error(column) }
-        members.push(read_word(data + index * 8))
+    if mask != 0 {
+        for index in offset..offset + length {
+            if !is_valid(mask, index) { fail type_error(column) }
+        }
     }
+    let members = Vec.filled<u64>(length, 0)
+    if length > 0 { let _ = Native.copy_out(mut members, data + offset * 8, length * 8) }
     members
 }
