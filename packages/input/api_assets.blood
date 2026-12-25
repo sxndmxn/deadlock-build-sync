@@ -37,6 +37,9 @@ priv fn read_flag(row: deadlock.data.Json, name: str) -> Option<bool> {
 }
 
 /// Tests the selection fields of a validated hero.
+///
+/// The API can keep `in_development` for a hero that players already select. The release state
+/// has priority over that flag.
 pub fn is_active_hero(row: deadlock.data.Json) -> bool {
     let has_id = if row.get("id") is .Some(id) { id.as_u64().is_some() } else { false }
     let is_normal = true
@@ -44,5 +47,11 @@ pub fn is_active_hero(row: deadlock.data.Json) -> bool {
         is_normal = std.text.ascii_lower_str(mode.to_owned()) == "normal"
     }
     has_id && is_normal && read_flag(row, "player_selectable") == .Some(true)
-        && read_flag(row, "disabled") != .Some(true) && read_flag(row, "in_development") != .Some(true)
+        && read_flag(row, "disabled") != .Some(true)
+        && (read_flag(row, "in_development") != .Some(true) || is_released(row))
+}
+
+priv fn is_released(row: deadlock.data.Json) -> bool {
+    let .Some(value) = row.get("development_state") else { return false }
+    if value.as_text() is .Some(state) { state == "release" } else { false }
 }

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "path": "match_extraction",
-  "description": "Extract matches and preserve the selected build ID from processed replays. Verify the source and SQL before reuse.",
+  "description": "Extract matches of active heroes and preserve the selected build ID from processed replays. Verify the source and SQL before reuse.",
   "variables": {
     "mode": ["fresh", "resume"],
     "lock": ["free", "held"],

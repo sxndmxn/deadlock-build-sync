@@ -16,9 +16,13 @@ test "reject malformed heroes before selection" {
     let rows = deadlock.data.parse_json("""
         [$active,{"id":2,"player_selectable":false},{"id":3,"player_selectable":true,"in_development":true},
         {"id":4,"player_selectable":true,"disabled":true},{"id":5,"player_selectable":true,"game_mode":"brawl"},
-        {"id":6,"player_selectable":true,"game_mode":"Normal"}]
+        {"id":6,"player_selectable":true,"game_mode":"Normal"},
+        {"id":7,"player_selectable":true,"in_development":true,"development_state":"release"},
+        {"id":8,"player_selectable":true,"in_development":true,"development_state":"testing"},
+        {"id":9,"player_selectable":false,"in_development":true,"development_state":"release"},
+        {"id":10,"player_selectable":true,"disabled":true,"in_development":true,"development_state":"release"}]
         """)?
-    assert select_active_heroes(rows)?.keys_cloned() == [1, 6]
+    assert select_active_heroes(rows)?.keys_cloned() == [1, 6, 7]
     let empty = try select_active_heroes(deadlock.data.parse_json("[]")?)
     assert empty is .Err(problem) && problem.message == "Active hero list is empty"
 }

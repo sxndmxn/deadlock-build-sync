@@ -68,6 +68,9 @@ Capture and resume apply the same lower bound at the rank reset.
 The extractor retains revision keys for excluded players. A newer excluded revision supersedes an earlier eligible record.
 It combines identical snapshot values and rejects conflicting net worth values for the same player and time.
 A hero with purchases but no spirit items contributes zero to the team mean spirit share.
+A hero is active when players can select it in the normal game mode and it is not disabled.
+A hero that is in development is active only when its development state is `release`.
+A run records its heroes and shop items at capture, so `--resume` keeps them. Use a new `--run-id` to apply a changed rule.
 The shop must contain 1 to 1,024 items with unique positive IDs and positive integer prices.
 The total cost must fit in an unsigned 32-bit integer.
 A valid match contains two teams of six players each.
