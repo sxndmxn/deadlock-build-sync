@@ -1,6 +1,8 @@
 Package {
     name: "deadlock.curl"
     version: "0.2.0"
+    caps: []
+    test_caps: [.Net, .Scheduler]
     deps: [Dep { name: "deadlock.input" }]
     ffi: Ffi {
         symbols: ["curl_*", "pthread_*", "calloc", "realloc", "free", "strlen", "memcpy", "deadlock_receive_body"]

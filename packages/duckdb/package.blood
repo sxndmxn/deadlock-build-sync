@@ -1,6 +1,8 @@
 Package {
     name: "deadlock.duckdb"
     version: "0.2.0"
+    caps: []
+    test_caps: [.Scheduler]
     ffi: Ffi {
         symbols: ["duckdb_*", "calloc", "free", "memcpy", "strlen"]
         linux: Link {

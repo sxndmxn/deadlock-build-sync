@@ -1,4 +1,6 @@
 Package {
     name: "deadlock.data"
     version: "0.2.0"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random]
 }
