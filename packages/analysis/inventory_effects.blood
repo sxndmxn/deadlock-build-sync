@@ -25,12 +25,7 @@ pub struct InventoryDesign {
     priv pairs: Vec<(u64, u64)> = []
 }
 
-pub fn InventoryDesign.from_states(states: [LandmarkState], selected: [u64], catalog: ItemCatalog) -> InventoryDesign {
-    let known = ItemSet {}
-    for position in selected {
-        for id in states[position].item_ids { known.insert(id) }
-    }
-    // The line of the smaller position in `known` has the count of each pair.
+priv fn count_pairs(states: [LandmarkState], selected: [u64], known: ItemSet) -> Vec<u64> {
     let width = known.len()
     let counts = std.Vec.filled<u64>(width * width, 0)
     let columns: Vec<u64> = []
@@ -42,6 +37,31 @@ pub fn InventoryDesign.from_states(states: [LandmarkState], selected: [u64], cat
                 counts[std.num.min(columns[index], columns[other]) * width + std.num.max(columns[index], columns[other])] += 1
             }
         }
+    }
+    counts
+}
+
+/// Finds the most frequent item pairs of the selected states.
+///
+/// The tasks count separate blocks of states. The counts are integers, so the blocks do not change the result.
+pub fn InventoryDesign.from_states(states: [LandmarkState], selected: [u64], catalog: ItemCatalog) -> InventoryDesign needs { std.tasks.Tasks } {
+    let known = ItemSet {}
+    let parts = std.tasks.for_n_bounded(ROW_BLOCKS, shared_workers()) { block =>
+        let part = ItemSet {}
+        for position in block_rows(selected, block) {
+            for id in states[position].item_ids { part.insert(id) }
+        }
+        part
+    }
+    for part in parts {
+        for id in part.ids { known.insert(id) }
+    }
+    // The line of the smaller position in `known` has the count of each pair.
+    let width = known.len()
+    let counts = std.Vec.filled<u64>(width * width, 0)
+    let block_counts = std.tasks.for_n_bounded(ROW_BLOCKS, shared_workers()) { block => count_pairs(states, block_rows(selected, block), known) }
+    for part in block_counts {
+        for index in 0..counts.len() { counts[index] += part[index] }
     }
     let common: Vec<PairCount> = []
     for first in 0..width {

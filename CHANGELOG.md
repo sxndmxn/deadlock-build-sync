@@ -25,6 +25,8 @@ State that no installation backup exists when a restore has no backup directory.
 ### Changed
 
 Read each player one time for all landmark states, in eight ranges of matches at the same time.
+Count item pairs, fit the global models, and summarize the heroes with up to 16 tasks. The number of tasks does not change the result.
+Start each global model from a sample of the rows, and keep only one counter model in memory.
 Send up to eight ability order requests at the same time. The request rate is unchanged.
 Read up to 48 match files at the same time, and print the progress of the download.
 Read the match data from the Vortex files that `v2/manifest.json` lists. The data provider removed the DuckLake catalog on 2026-12-20.

@@ -338,25 +338,33 @@ priv fn estimate_landmark_effects(states: [LandmarkState], selected: [u64], cata
     let rows = std.tasks.par_map_dynamic(positions, 4_096) { position =>
         let row = build_feature_row(states[position], catalog)
         design.add_features(states[position], catalog, mut row.features, item_end)
-        row
+        // The global fit adds one hero feature.
+        compact_row(row, 1)
     }
     let models = fit_landmark_models(owners, mut rows, item_end + design.width(), penalties)?
+    let fits: Vec<(u64, Vec<f64>, Vec<u64>)> = [(ALL_HEROES, models.global.clone(), all_rows(rows))]
+    let heroes = ItemSet {}
+    models.heroes.for_each { hero, coefficients =>
+        let _ = heroes.insert(hero)
+        fits.push((hero, coefficients.clone(), []))
+    }
+    for index in 0..rows.len() {
+        // The fits after the first one have the ascending order of the hero identifiers.
+        if heroes.contains(owners[index]) { fits[1 + find_position(heroes.ids, owners[index])].2.push(index) }
+    }
+    let summaries = std.tasks.par_map_dynamic(fits, 1) { fit =>
+        let worths = [states[positions[index]].net_worth for index in fit.2]
+        worths.sort_u64()
+        let effects = try summarize_hero(rows, fit.2, fit.1.slice(COVARIATES, item_end), catalog)
+        (effects, worths[worths.len() / 2])
+    }
     let table: Vec<((u64, u64), HeroLandmarkEffects)> = []
-    let fits: Vec<(u64, Vec<f64>)> = [(ALL_HEROES, models.global.clone())]
-    models.heroes.for_each { hero, coefficients => fits.push((hero, coefficients.clone())) }
-    for (hero, coefficients) in fits {
-        let hero_rows: Vec<u64> = []
-        let worths: Vec<u64> = []
-        for index in 0..rows.len() {
-            if hero == ALL_HEROES || owners[index] == hero {
-                hero_rows.push(index)
-                worths.push(states[positions[index]].net_worth)
-            }
-        }
-        worths.sort()
-        let effects = summarize_hero(rows, hero_rows, coefficients.slice(COVARIATES, item_end), catalog)?
-        effects.inventory = design.effects(coefficients.slice(item_end, coefficients.len()), worths[worths.len() / 2])
-        table.push(((hero, landmark), move effects))
+    let index: u64 = 0
+    for (summary, worth) in move summaries {
+        let effects = (move summary)?
+        effects.inventory = design.effects(fits[index].1.slice(item_end, fits[index].1.len()), worth)
+        table.push(((fits[index].0, landmark), move effects))
+        index += 1
     }
     table
 }
@@ -387,7 +395,7 @@ pub fn summarize_hero(rows: [FeatureRow], selected: [u64], move effects: Vec<f64
         }
         spends.push(spend)
     }
-    spends.sort()
+    spends.sort_u64()
     if spends.is_empty() { fail deadlock.data.Error.new("Hero landmark has no observations") }
     let total = deadlock.data.count_as_f64(selected.len())?
     let adoption: Vec<f64> = []

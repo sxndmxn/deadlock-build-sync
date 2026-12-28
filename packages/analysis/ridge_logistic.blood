@@ -6,11 +6,13 @@ const CONVERGENCE_STEP: f64 = 1e-7
 /// The Hessian and its Cholesky factor of one fit must fit in this size.
 const MATRIX_BUDGET: u64 = 536_870_912
 
-/// Each task reads all rows, so more tasks than this number do not make a fit faster.
-const MAXIMUM_WORKERS: u64 = 8
+/// The number of row blocks in a shared fit. A change of this number changes the last bits of the result.
+const ROW_BLOCKS: u64 = 32
+const MAXIMUM_WORKERS: u64 = 16
+/// The start values of a shared fit come from each sixteenth row.
+const SAMPLE_INTERVAL: u64 = 16
 /// A smaller model does not need more than one task.
 const SHARED_MINIMUM_ROWS: u64 = 100_000
-const ROW_CHUNK: u64 = 8_192
 
 /// One observation with sparse feature values and a binary outcome.
 pub struct FeatureRow {
@@ -53,7 +55,7 @@ pub fn RidgeFit.clustered_standard_error(fit: RidgeFit, index: u64, rows: [Featu
 
 /// Returns the clustered standard error of each index, as `clustered_standard_error` does, with one pass over the rows.
 pub fn RidgeFit.clustered_standard_errors(fit: RidgeFit, indexes: [u64], rows: [FeatureRow], clusters: [u64]) -> Vec<f64>
-    fails { deadlock.data.Error } {
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     if rows.len() != clusters.len() { fail deadlock.data.Error.new("Each row requires one cluster") }
     let projections: Vec<Vec<f64>> = [fit.projection(index)? for index in indexes]
     let ids = clusters.to_vec()
@@ -61,11 +63,25 @@ pub fn RidgeFit.clustered_standard_errors(fit: RidgeFit, indexes: [u64], rows: [
     ids.dedup()
     let positions: Map<u64, u64> = Map.with_capacity(ids.len())
     for position in 0..ids.len() { positions.insert(ids[position], position) }
+    if projections.is_empty() { return [] }
+    let row_positions = all_rows(rows)
     let sums = [std.Vec.filled<f64>(ids.len(), 0.0) for _ in projections]
-    for row in 0..rows.len() {
-        let residual = rows[row].label - logistic(score_row(rows[row], fit.coefficients))
-        let cluster = positions.lookup(clusters[row]) ?? 0
-        for index in 0..projections.len() { sums[index][cluster] += residual * score_row(rows[row], projections[index]) }
+    let blocks = std.tasks.for_n_bounded(ROW_BLOCKS, shared_workers()) { block =>
+        let influences: Vec<f64> = []
+        for row in block_rows(row_positions, block) {
+            let residual = rows[row].label - logistic(score_row(rows[row], fit.coefficients))
+            for projection in projections { influences.push(residual * score_row(rows[row], projection)) }
+        }
+        influences
+    }
+    // One task adds the influences in the order of the rows, so the blocks do not change the result.
+    let row: u64 = 0
+    for influences in blocks {
+        for first in 0..influences.len() / projections.len() {
+            let cluster = positions.lookup(clusters[row]) ?? 0
+            for index in 0..projections.len() { sums[index][cluster] += influences[first * projections.len() + index] }
+            row += 1
+        }
     }
     let errors: Vec<f64> = []
     for values in sums {
@@ -132,7 +148,7 @@ pub fn fit_ridge_logistic(rows: [FeatureRow], prior: [f64], penalty: [f64]) -> R
 pub fn fit_selected_rows(rows: [FeatureRow], selected: [u64], prior: [f64], penalty: [f64]) -> RidgeFit
     fails { deadlock.data.Error } {
     solve_ridge(
-        rows, selected, prior, penalty,
+        rows, selected, prior, prior, penalty,
         { coefficients, mut derivatives => add_rows(rows, selected, coefficients, mut derivatives) },
         { coefficients, mut sum => for row in selected { sum.add(row_loss(rows[row], coefficients)) } },
     )?
@@ -140,57 +156,65 @@ pub fn fit_selected_rows(rows: [FeatureRow], selected: [u64], prior: [f64], pena
 
 /// Fits all rows as `fit_ridge_logistic` does, with several tasks for one large model.
 ///
-/// The tasks divide the Hessian, not the rows. Each value has the same order of additions as in
-/// one task, so the number of tasks does not change the result.
+/// The tasks divide the rows into a fixed number of blocks and add the block sums in order, so the
+/// number of tasks does not change the result. A fit of a row sample gives the start values, so the
+/// fit of all rows needs fewer iterations.
 pub fn fit_shared_ridge(rows: [FeatureRow], prior: [f64], penalty: [f64]) -> RidgeFit
     needs { std.tasks.Tasks } fails { deadlock.data.Error } {
-    let workers = std.num.clamp(std.tasks.Tasks.width(), 1, MAXIMUM_WORKERS)
-    if workers == 1 || rows.len() < SHARED_MINIMUM_ROWS { return fit_ridge_logistic(rows, prior, penalty)? }
-    let selected = all_rows(rows)
-    let bounds = divide_columns(rows, prior.len(), workers)
+    if rows.len() < SHARED_MINIMUM_ROWS { return fit_ridge_logistic(rows, prior, penalty)? }
+    let sample = [index * SAMPLE_INTERVAL for index in 0..rows.len() / SAMPLE_INTERVAL]
+    // The sample has a smaller penalty, so its balance of penalty and loss is the balance of all rows.
+    let sample_penalty = [value / SAMPLE_INTERVAL.to_f64() for value in penalty]
+    let start = if (try fit_row_blocks(rows, sample, prior, prior, sample_penalty)) is .Ok(fit) { fit.coefficients.clone() } else { prior.to_vec() }
+    fit_row_blocks(rows, all_rows(rows), start, prior, penalty)?
+}
+
+priv fn fit_row_blocks(rows: [FeatureRow], selected: [u64], start: [f64], prior: [f64], penalty: [f64]) -> RidgeFit
+    needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     solve_ridge(
-        rows, selected, prior, penalty,
-        { coefficients, mut derivatives => add_shared_rows(rows, bounds, coefficients, mut derivatives) },
+        rows, selected, start, prior, penalty,
+        { coefficients, mut derivatives => add_shared_rows(rows, selected, coefficients, mut derivatives) },
         { coefficients, mut sum =>
-            let losses = std.tasks.par_map_dynamic(rows, ROW_CHUNK) { row => row_loss(row, coefficients) }
-            for loss in losses { sum.add(loss) }
+            let parts = std.tasks.for_n_bounded(ROW_BLOCKS, shared_workers()) { block =>
+                let part = KahanSum {}
+                for row in block_rows(selected, block) { part.add(row_loss(rows[row], coefficients)) }
+                part.total
+            }
+            for part in parts { sum.add(part) }
         },
     )?
 }
 
-priv fn all_rows(rows: [FeatureRow]) -> Vec<u64> {
-    let selected: Vec<u64> = Vec.with_capacity(rows.len())
-    for index in 0..rows.len() { selected.push(index) }
+/// Uses at most 16 tasks, so that other programs keep some of a large processor.
+priv fn shared_workers() -> u64 needs { std.tasks.Tasks } { std.num.clamp(std.tasks.Tasks.width(), 1, MAXIMUM_WORKERS) }
+
+/// Returns the row positions of one block.
+priv fn block_rows(selected: [u64], block: u64) -> [u64] {
+    selected[selected.len() * block / ROW_BLOCKS..selected.len() * (block + 1) / ROW_BLOCKS]
+}
+
+/// Copies a row without unused capacity, except for a number of later features. A model has millions of rows.
+fn compact_row(row: FeatureRow, spare: u64) -> FeatureRow {
+    let features: Vec<(u64, f64)> = Vec.with_capacity(row.features.len() + spare)
+    for feature in row.features { features.push(feature) }
+    FeatureRow { features: move features, label: row.label }
+}
+
+priv fn all_rows(rows: [FeatureRow]) -> Vec<u64> { count_positions(rows.len()) }
+
+/// Returns the positions from zero to the count.
+fn count_positions(count: u64) -> Vec<u64> {
+    let selected: Vec<u64> = Vec.with_capacity(count)
+    for index in 0..count { selected.push(index) }
     selected
 }
 
-/// Divides the Hessian lines into ranges with almost equal work. The result has the first line of each range and the end.
-priv fn divide_columns(rows: [FeatureRow], width: u64, workers: u64) -> Vec<u64> {
-    let work = std.Vec.filled<u64>(width, 0)
-    let total: u64 = 0
-    for row in rows {
-        for position in 0..row.features.len() {
-            // The fit rejects a feature outside the width.
-            if row.features[position].0 < width { work[row.features[position].0] += position + 1 }
-            total += position + 1
-        }
-    }
-    let bounds: Vec<u64> = [0]
-    let done: u64 = 0
-    for line in 0..width {
-        if bounds.len() < workers && done * workers >= total * bounds.len() { bounds.push(line) }
-        done += work[line]
-    }
-    bounds.push(width)
-    bounds
-}
-
 priv fn solve_ridge(
-    rows: [FeatureRow], selected: [u64], prior: [f64], penalty: [f64],
+    rows: [FeatureRow], selected: [u64], start: [f64], prior: [f64], penalty: [f64],
     derive: |[f64], mut Derivatives| -> (), add_losses: |[f64], mut KahanSum| -> (),
 ) -> RidgeFit fails { deadlock.data.Error } {
     let width = prior.len()
-    let valid = penalty.len() == width && width != 0
+    let valid = start.len() == width && penalty.len() == width && width != 0
     for value in prior { valid = valid && value.is_finite() }
     for value in penalty { valid = valid && value.is_finite() && value > 0.0 }
     if !valid { fail deadlock.data.Error.new("Ridge penalty requires one positive value for each coefficient") }
@@ -208,7 +232,8 @@ priv fn solve_ridge(
     if !valid { fail deadlock.data.Error.new("Feature index exceeds the coefficient count") }
     if !ordered { fail deadlock.data.Error.new("Features require an ascending index order") }
     check_matrix_budget(width)?
-    let coefficients: Vec<f64> = prior.to_vec()
+    let coefficients: Vec<f64> = start.to_vec()
+    let loss = penalized_loss(coefficients, prior, penalty, add_losses)
     let derivatives = Derivatives { gradient: std.Vec.filled<f64>(width, 0.0), hessian: std.Vec.filled<f64>(width * width, 0.0) }
     for _ in 0..MAXIMUM_ITERATIONS {
         for value in mut derivatives.gradient { value = 0.0 }
@@ -222,7 +247,6 @@ priv fn solve_ridge(
         let largest = 0.0
         for value in step { largest = std.f64.max(largest, std.f64.abs(value)) }
         if largest < CONVERGENCE_STEP { return RidgeFit { coefficients: move coefficients, hessian: derivatives.hessian } }
-        let loss = penalized_loss(coefficients, prior, penalty, add_losses)
         let slope = -0.0
         for index in 0..width { slope += derivatives.gradient[index] * step[index] }
         let scale = 1.0
@@ -233,6 +257,7 @@ priv fn solve_ridge(
             let limit = std.f64.fma(8.0 * std.f64.EPSILON, loss, std.f64.fma(0.0001 * scale, -slope, loss))
             if next.is_finite() && next <= limit {
                 coefficients = move candidate
+                loss = next
                 break
             }
             scale *= 0.5
@@ -288,42 +313,35 @@ priv fn row_terms(row: FeatureRow, coefficients: [f64]) -> (f64, f64) {
     (probability - row.label, probability * (1.0 - probability))
 }
 
-/// Adds one row to the lines `lower..upper`. The first value of `derivatives` belongs to `lower`.
-priv fn add_row(row: FeatureRow, terms: (f64, f64), lower: u64, upper: u64, width: u64, mut derivatives: Derivatives) {
+/// Adds one row to the derivatives.
+priv fn add_row(row: FeatureRow, terms: (f64, f64), width: u64, mut derivatives: Derivatives) {
     let features: [(u64, f64)] = row.features
     let (residual, weight) = terms
     for position in 0..features.len() {
         let (first, first_value) = features[position]
-        if first < lower { continue }
-        if first >= upper { break }
-        derivatives.gradient[first - lower] += residual * first_value
+        derivatives.gradient[first] += residual * first_value
         let factor = weight * first_value
-        let line = (first - lower) * width
+        let line = first * width
         for (second, second_value) in features[..position + 1] { derivatives.hessian[line + second] += factor * second_value }
     }
 }
 
 priv fn add_rows(rows: [FeatureRow], selected: [u64], coefficients: [f64], mut derivatives: Derivatives) {
     let width = coefficients.len()
-    for row in selected { add_row(rows[row], row_terms(rows[row], coefficients), 0, width, width, mut derivatives) }
+    for row in selected { add_row(rows[row], row_terms(rows[row], coefficients), width, mut derivatives) }
 }
 
-/// Adds all rows. Each task adds the Hessian lines of one range.
-priv fn add_shared_rows(rows: [FeatureRow], bounds: [u64], coefficients: [f64], mut derivatives: Derivatives) needs { std.tasks.Tasks } {
+/// Adds the selected rows. Each task adds one block of rows.
+priv fn add_shared_rows(rows: [FeatureRow], selected: [u64], coefficients: [f64], mut derivatives: Derivatives) needs { std.tasks.Tasks } {
     let width = coefficients.len()
-    let terms = std.tasks.par_map_dynamic(rows, ROW_CHUNK) { row => row_terms(row, coefficients) }
-    let parts = std.tasks.run_workers(bounds.len() - 1) { index =>
-        let lower = bounds[index]
-        let upper = bounds[index + 1]
-        let part = Derivatives { gradient: std.Vec.filled<f64>(upper - lower, 0.0), hessian: std.Vec.filled<f64>((upper - lower) * width, 0.0) }
-        for row in 0..rows.len() { add_row(rows[row], terms[row], lower, upper, width, mut part) }
+    let parts = std.tasks.for_n_bounded(ROW_BLOCKS, shared_workers()) { block =>
+        let part = Derivatives { gradient: std.Vec.filled<f64>(width, 0.0), hessian: std.Vec.filled<f64>(width * width, 0.0) }
+        add_rows(rows, block_rows(selected, block), coefficients, mut part)
         part
     }
-    derivatives.gradient.clear()
-    derivatives.hessian.clear()
     for part in parts {
-        derivatives.gradient.append_copy(part.gradient)
-        derivatives.hessian.append_copy(part.hessian)
+        for index in 0..width { derivatives.gradient[index] += part.gradient[index] }
+        for index in 0..width * width { derivatives.hessian[index] += part.hessian[index] }
     }
 }
 
