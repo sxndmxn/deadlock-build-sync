@@ -30,29 +30,39 @@ priv fn sample_rows(count: u64) -> Vec<FeatureRow> {
     rows
 }
 
-test "several tasks give the derivatives of one task" {
+priv fn largest_difference(first: [f64], second: [f64]) -> f64 {
+    let largest = 0.0
+    for index in 0..first.len() { largest = std.f64.max(largest, std.f64.abs(first[index] - second[index])) }
+    largest
+}
+
+test "row blocks give the derivatives of one task and contain each row one time" {
     provide { std.tasks.PoolTasks } {
-        let rows = sample_rows(20_000)
-        let coefficients: [f64] = [0.1, 0.2, -0.3, 0.4, 0.05, -0.15, 0.25, 0.35, -0.45, 0.55]
-        let expected = Derivatives { gradient: std.Vec.filled<f64>(10, 0.0), hessian: std.Vec.filled<f64>(100, 0.0) }
-        add_rows(rows, all_rows(rows), coefficients, mut expected)
-        for workers in 1u64..=4 {
-            let bounds = divide_columns(rows, 10, workers)
-            assert bounds.len() <= workers + 1 && bounds[0] == 0 && bounds[bounds.len() - 1] == 10
+        for count in [20u64, 20_000] {
+            let rows = sample_rows(count)
+            let selected = all_rows(rows)
+            let joined: Vec<u64> = []
+            for block in 0..ROW_BLOCKS { joined.append_copy(block_rows(selected, block).to_vec()) }
+            assert joined == selected
+            let coefficients: [f64] = [0.1, 0.2, -0.3, 0.4, 0.05, -0.15, 0.25, 0.35, -0.45, 0.55]
+            let expected = Derivatives { gradient: std.Vec.filled<f64>(10, 0.0), hessian: std.Vec.filled<f64>(100, 0.0) }
+            add_rows(rows, selected, coefficients, mut expected)
             let actual = Derivatives { gradient: std.Vec.filled<f64>(10, 0.0), hessian: std.Vec.filled<f64>(100, 0.0) }
-            add_shared_rows(rows, bounds, coefficients, mut actual)
-            assert actual.gradient == expected.gradient && actual.hessian == expected.hessian
+            add_shared_rows(rows, selected, coefficients, mut actual)
+            assert largest_difference(actual.gradient, expected.gradient) < 1e-9 && largest_difference(actual.hessian, expected.hessian) < 1e-9
         }
     }
 }
 
-test "a large shared fit equals the fit of one task" {
-    provide { std.tasks.PoolTasks } {
-        let rows = sample_rows(SHARED_MINIMUM_ROWS)
-        let prior = std.Vec.filled<f64>(10, 0.0)
-        let penalty = std.Vec.filled<f64>(10, 2.0)
-        assert fit_shared_ridge(rows, prior, penalty)?.coefficients == fit_ridge_logistic(rows, prior, penalty)?.coefficients
-    }
+test "a large shared fit has the optimum of one task and an equal result in each run" {
+    let rows = sample_rows(SHARED_MINIMUM_ROWS)
+    let prior = std.Vec.filled<f64>(10, 0.0)
+    let penalty = std.Vec.filled<f64>(10, 2.0)
+    let single = fit_ridge_logistic(rows, prior, penalty)?.coefficients
+    let pooled = provide { std.tasks.PoolTasks } { fit_shared_ridge(rows, prior, penalty)?.coefficients }
+    assert largest_difference(pooled, single) < 1e-7
+    let serial = provide { std.tasks.Tasks.Deterministic } { fit_shared_ridge(rows, prior, penalty)?.coefficients }
+    assert serial == pooled
 }
 
 test "several standard errors equal the single standard errors" {
@@ -60,7 +70,7 @@ test "several standard errors equal the single standard errors" {
     // The clusters are not in ascending order, and each cluster has several rows.
     let clusters = [900 - index * 31 % 700 for index in 0..rows.len()]
     let fit = fit_ridge_logistic(rows, std.Vec.filled<f64>(10, 0.0), std.Vec.filled<f64>(10, 2.0))?
-    let errors = fit.clustered_standard_errors([3, 9, 0], rows, clusters)?
+    let errors = provide { std.tasks.PoolTasks } { fit.clustered_standard_errors([3, 9, 0], rows, clusters)? }
     let single: Vec<f64> = [fit.clustered_standard_error(3, rows, clusters)?, fit.clustered_standard_error(9, rows, clusters)?, fit.clustered_standard_error(0, rows, clusters)?]
     assert errors == single
 }

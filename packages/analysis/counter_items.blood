@@ -113,8 +113,8 @@ pub fn fit_group_interactions(states: [LandmarkState], selected: [u64], catalog:
     if hero_terms && heroes.len() > 1 { width += (heroes.len() - 1) * hero_block }
     let penalty = std.Vec.filled<f64>(width, 1.0)
     for index in COVARIATES..COVARIATES + items { penalty[index] = EffectPenalties {}.global_item }
-    let rows: Vec<FeatureRow> = []
-    for index in 0..selected.len() {
+    let order: Vec<u64> = count_positions(selected.len())
+    let rows = std.tasks.par_map_dynamic(order, 4_096) { index =>
         let state: LandmarkState = states[selected[index]]
         let row = build_feature_row(state, catalog)
         let owned: Vec<f64> = []
@@ -140,7 +140,7 @@ pub fn fit_group_interactions(states: [LandmarkState], selected: [u64], catalog:
             row.features.push((base, 1.0))
             for condition in 0..conditions.len() { row.features.push((base + 1 + condition, conditions[condition][index])) }
         }
-        rows.push(move row)
+        compact_row(row, 0)
     }
     let fit = fit_shared_ridge(rows, std.Vec.filled<f64>(width, 0.0), penalty)?
     let indexes: Vec<u64> = []
@@ -192,14 +192,11 @@ priv struct CounterPhaseFit {
 pub fn measure_counter_groups(table: StateTable, selected: [u64], catalog: ItemCatalog, groups: CounterGroups, hero_terms: bool)
     -> Vec<deadlock.guides.CounterEvidence> needs { std.tasks.Tasks } fails { deadlock.data.Error } {
     let spirit_mean = mean_enemy_spirit_share(table.rows, selected)
-    // The phases are independent, so each one uses its own task.
-    let fits = std.tasks.par_map_dynamic(LATE_PHASES, 1) { phase_s =>
-        try measure_counter_phase(table, selected, catalog, groups, phase_s, spirit_mean, hero_terms)
-    }
+    // The rows of a phase need gigabytes, so only one phase is in memory at a time.
     let phases: Vec<CounterPhaseFit> = []
-    for fit in move fits {
-        let .Some(phase) = (move fit)? else { return [] }
-        phases.push(phase)
+    for phase_s in LATE_PHASES {
+        let .Some(phase) = measure_counter_phase(table, selected, catalog, groups, phase_s, spirit_mean, hero_terms)? else { return [] }
+        phases.push(move phase)
     }
     let evidence: Vec<deadlock.guides.CounterEvidence> = []
     for group in 0..groups.targets.len() {
