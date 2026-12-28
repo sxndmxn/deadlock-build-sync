@@ -175,12 +175,10 @@ test "a chunk gives whole columns and refuses null, negative, and excessive type
             let rows = session.next_chunk()?
             if rows == 0 { break }
             let columns = [session.unsigned_column(column)? for column in [0u64, 1, 2, 3, 4, 7, 8, 9]]
-            let quarters = session.float_column(5)?
             let lists = session.list_column(6)?
             for row in 0..rows {
                 let index = first + row
                 assert [column[row] for column in columns] == [index, index % 200, index % 100, index * 3, if index % 2 == 0 { 1 } else { 0 }, index, index, index]
-                assert quarters[row] == index.to_f64() / 4.0
                 assert lists.row(row) == if index % 3 == 0 { [] } else { [index, 7] }
             }
             first += rows
@@ -192,7 +190,6 @@ test "a chunk gives whole columns and refuses null, negative, and excessive type
         assert session.next_chunk()? == 2
         assert session.unsigned_column(0)? == [1, 2]
         for column in [1u64, 2, 4, 5, 6, 7] { assert (try session.unsigned_column(column)).is_err() }
-        assert (try session.float_column(2)).is_err() && (try session.float_column(0)).is_err()
         for column in [0u64, 3, 6] { assert (try session.list_column(column)).is_err() }
         assert session.next_chunk()? == 0
     }

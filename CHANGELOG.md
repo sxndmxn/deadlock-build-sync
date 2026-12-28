@@ -24,7 +24,7 @@ State that no installation backup exists when a restore has no backup directory.
 
 ### Changed
 
-Load the landmark states at the same time and read whole result columns.
+Read each player one time for all landmark states, in eight ranges of matches at the same time.
 Read up to 48 match files at the same time, and print the progress of the download.
 Read the match data from the Vortex files that `v2/manifest.json` lists. The data provider removed the DuckLake catalog on 2026-12-20.
 Show the observed win rate of similar CORE purchases in each title. The description gives the wins and the matches.

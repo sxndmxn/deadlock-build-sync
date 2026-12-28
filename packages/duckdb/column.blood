@@ -72,13 +72,6 @@ pub fn Session.unsigned_column(session: Session, column: u64) -> Vec<u64> needs 
     values
 }
 
-/// Copies one DOUBLE column of the current chunk. A null value is an error.
-pub fn Session.float_column(session: Session, column: u64) -> Vec<f64> needs { Native } fails { Error } {
-    let cell = full_column(session, column)?
-    if cell.kind != TYPE_DOUBLE { fail type_error(column) }
-    [std.f64.from_bits(bits) for bits in copy_words(cell.data, session.word(CHUNK_ROWS) * 8)]
-}
-
 /// Copies one column of UBIGINT lists of the current chunk. A null list or member is an error.
 pub fn Session.list_column(session: Session, column: u64) -> ListColumn needs { Native } fails { Error } {
     let cell = full_column(session, column)?
