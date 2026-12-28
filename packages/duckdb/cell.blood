@@ -119,17 +119,22 @@ pub fn Session.text(session: Session, column: u64) -> std.bytes.Bytes needs { Na
     std.bytes.Bytes.from_vec(copy_bytes(start, length))
 }
 
-/// Reads a list of unsigned 64-bit integers without null members.
-pub fn Session.unsigned_list(session: Session, column: u64) -> Vec<u64> needs { Native } fails { Error } {
-    let cell = read_cell(session, column)?
-    if cell.kind != TYPE_LIST { fail type_error(column) }
-    let child = Native.list_child(cell.vector)
+/// Returns the type of the members in a list column.
+priv fn list_member_kind(child: u64) -> u32 needs { Native } {
     let words = allocate_words(1)
     defer Native.release(words)
     write_word(words, Native.vector_type(child))
     let kind = Native.type_id(read_word(words))
     Native.destroy_type(words)
-    if kind != TYPE_UBIGINT { fail type_error(column) }
+    kind
+}
+
+/// Reads a list of unsigned 64-bit integers without null members.
+pub fn Session.unsigned_list(session: Session, column: u64) -> Vec<u64> needs { Native } fails { Error } {
+    let cell = read_cell(session, column)?
+    if cell.kind != TYPE_LIST { fail type_error(column) }
+    let child = Native.list_child(cell.vector)
+    if list_member_kind(child) != TYPE_UBIGINT { fail type_error(column) }
     let entry = cell.data + cell.row * 16
     let offset = read_word(entry)
     let length = read_word(entry + 8)

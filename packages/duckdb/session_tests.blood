@@ -163,3 +163,37 @@ test "a stream gives all rows, later faults, and a free session" {
         assert read.contains("late fault")
     }
 }
+
+test "a chunk gives whole columns and refuses null, negative, and excessive types" {
+    provide { Native } {
+        let session = Session.open(":memory:", Options { threads: 2, memory_limit_mb: 256 })?
+        defer Session.close(move session)
+        let none: std.BTreeMap<str, Value> = std.BTreeMap.new()
+        session.stream("SELECT i::UBIGINT, (i % 200)::UTINYINT, (i % 100)::TINYINT, (i * 3)::INTEGER, i % 2 = 0, i / 4, CASE WHEN i % 3 = 0 THEN []::UBIGINT[] ELSE [i::UBIGINT, 7] END, (i % 60000)::USMALLINT, i::UINTEGER, i::BIGINT FROM range(5000) AS t(i) ORDER BY i", none)?
+        let first: u64 = 0
+        loop {
+            let rows = session.next_chunk()?
+            if rows == 0 { break }
+            let columns = [session.unsigned_column(column)? for column in [0u64, 1, 2, 3, 4, 7, 8, 9]]
+            let quarters = session.float_column(5)?
+            let lists = session.list_column(6)?
+            for row in 0..rows {
+                let index = first + row
+                assert [column[row] for column in columns] == [index, index % 200, index % 100, index * 3, if index % 2 == 0 { 1 } else { 0 }, index, index, index]
+                assert quarters[row] == index.to_f64() / 4.0
+                assert lists.row(row) == if index % 3 == 0 { [] } else { [index, 7] }
+            }
+            first += rows
+        }
+        assert first == 5000
+        assert (try session.unsigned_column(0)).is_err()
+
+        session.query("SELECT * FROM (VALUES (1::INTEGER, 1, 1.5::DOUBLE, [1::UBIGINT], 1::HUGEINT, -1::BIGINT, [1::UBIGINT]), (2, NULL, NULL, NULL, 1, 1, [NULL])) AS v", none)?
+        assert session.next_chunk()? == 2
+        assert session.unsigned_column(0)? == [1, 2]
+        for column in [1u64, 2, 4, 5, 6, 7] { assert (try session.unsigned_column(column)).is_err() }
+        assert (try session.float_column(2)).is_err() && (try session.float_column(0)).is_err()
+        for column in [0u64, 3, 6] { assert (try session.list_column(column)).is_err() }
+        assert session.next_chunk()? == 0
+    }
+}

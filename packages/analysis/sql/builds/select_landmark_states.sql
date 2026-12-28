@@ -33,7 +33,8 @@ team_profiles AS (
     SELECT
         p.match_id,
         p.team_id,
-        avg(h.spirit_share) AS team_spirit_share
+        -- The order keeps the last bits of the mean equal in each run.
+        list_avg(list(h.spirit_share ORDER BY h.hero_id)) AS team_spirit_share
     FROM player_matches AS p
     INNER JOIN hero_profiles AS h ON p.hero_id = h.hero_id
     GROUP BY p.match_id, p.team_id
@@ -115,7 +116,6 @@ SELECT
     st.player_slot,
     st.team_id,
     st.hero_id,
-    st.fold,
     st.landmark_s,
     st.won,
     st.average_badge,
@@ -123,7 +123,8 @@ SELECT
     st.team_lead::DOUBLE AS team_lead,
     coalesce(o.item_ids, [])::UBIGINT[] AS item_ids,
     coalesce(enemy.team_spirit_share, 0.0)::DOUBLE AS enemy_spirit_share,
-    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost
+    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost,
+    st.fold = 'test' AS is_test
 FROM states AS st
 LEFT JOIN owned_items AS o
     ON

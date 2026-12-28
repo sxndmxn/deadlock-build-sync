@@ -18,10 +18,14 @@ Do not create a run directory when a resume names a run that does not exist.
 Do not start a new trace for `trace-summary`, because a new trace can remove an old one.
 Refuse an artifact recovery journal with an unknown field, and an API address with a fragment.
 Accept a space between the date and the time of a timestamp.
+Start local build IDs at 2. Deadlock removed the build with local ID 1 after two installations.
+Make the team spirit share identical in each run. The last bits depended on the thread order.
 State that no installation backup exists when a restore has no backup directory.
 
 ### Changed
 
+Load the landmark states at the same time and read whole result columns.
+Read up to 48 match files at the same time, and print the progress of the download.
 Read the match data from the Vortex files that `v2/manifest.json` lists. The data provider removed the DuckLake catalog on 2026-12-20.
 Show the observed win rate of similar CORE purchases in each title. The description gives the wins and the matches.
 Mark the recommended build of each hero with a star `★` in place of `BEST`. The only build of a hero also has the star.

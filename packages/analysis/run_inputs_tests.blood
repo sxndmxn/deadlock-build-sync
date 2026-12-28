@@ -1,7 +1,7 @@
 namespace deadlock.analysis
 
 test "states include calibration inventories and share them within a team" {
-    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off } {
+    provide { std.sys.Host, deadlock.duckdb.Native, deadlock.data.Trace.Off, std.tasks.PoolTasks } {
         let db = AnalysisDatabase.open(":memory:", ExtractionResources { memory_limit_mb: 128, threads: 1 })?
         defer AnalysisDatabase.close(move db)
         let empty = bind_parameters([])

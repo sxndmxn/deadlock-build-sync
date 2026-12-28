@@ -20,6 +20,7 @@
         "packages/curl/transport.blood",
         "packages/duckdb/session.blood",
         "packages/duckdb/cell.blood",
+        "packages/duckdb/column.blood",
         "packages/duckdb/native.blood",
         "packages/analysis/database.blood",
         "packages/analysis/extraction.blood",

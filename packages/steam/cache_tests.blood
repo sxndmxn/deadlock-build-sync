@@ -61,7 +61,7 @@ test "an installation keeps other values and makes a private backup" {
         assert is_file(std.path.join(state, "locks/7.lock"))
         assert !std.sys.Fs.exists(std.path.join(root.path(), ".deadlock-build-sync.lock"))?
         assert update.build_ids().len() == 1
-        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(1)
+        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(2)
         // The directory keeps no temporary file.
         assert std.sys.Fs.list(root.path())?.len() == 2
         for section in ["Favorites", "LastUsedBuilds", "SavedLastUsed"] {
@@ -92,7 +92,7 @@ test "the manifest records the operation" {
         assert std.sys.Fs.read_text(std.path.join(backup, REMOTE_CACHE_FILENAME))? == "remote"
         assert recorded(backup, "replacement_sha256")? == read_cache(location.cache_path)?.fingerprint()
         let builds = deadlock.data.compact_json(deadlock.data.field(record, "builds")?).to_str()?
-        assert builds == "[{\"build_fingerprint\":\"${deadlock.data.sha256("reference build")}\",\"build_id\":1,\"hero_id\":1,\"path_id\":\"reference\"}]"
+        assert builds == "[{\"build_fingerprint\":\"${deadlock.data.sha256("reference build")}\",\"build_id\":2,\"hero_id\":1,\"path_id\":\"reference\"}]"
     } } }
 }
 
@@ -541,7 +541,7 @@ test "three variants of one hero have separate local IDs" {
         let update = prepare_cache_update(cache, request)?
         assert update.created() == 3
         let identifiers = [update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: path.clone() }) ?? 0 for path in variants]
-        assert identifiers == [1, 2, 3]
+        assert identifiers == [2, 3, 4]
         let installed = SteamCache.from_bytes(update.replacement().bytes().to_vec())?
         let expected = create_expected(request)
         assert compare_managed_builds(installed, 7, expected)? == ManagedBuildComparison { is_current: true, retained_heroes: 1 }
@@ -557,13 +557,29 @@ test "three variants of one hero have separate local IDs" {
         let update = prepare_cache_update(installed, renamed)?
         assert update.created() == 0 && update.updated() == 1 && update.removed() == 0
         for index in 0..3 {
-            assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: variants[index].clone() }) == .Some(index + 1)
+            assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: variants[index].clone() }) == .Some(index + 2)
         }
         let remaining = create_variant_request(["1-main", "1-ability-103"], "Reference build")?
         let update = prepare_cache_update(installed, remaining)?
         assert update.removed() == 1 && update.created() == 0 && update.updated() == 0
-        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "1-ability-103" }) == .Some(3)
+        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "1-ability-103" }) == .Some(4)
         assert compare_managed_builds(update.replacement(), 7, create_expected(remaining))?.is_current
+    }
+}
+
+test "a build with local ID 1 gets a new local ID" {
+    provide { std.sys.Host } {
+        let snapshot = create_snapshot()
+        let request = create_request(snapshot)?
+        let document = create_cache_document(snapshot)?
+        let values = document.root.field(UNPUBLISHED)?.array()?.to_vec()
+        let count = values.len()
+        values.push(Kv3Value.new(.Blob(wrap_hero_build(encode_hero_build(request.builds[0].presentation, 1, 7, 1)?)?)))
+        replace_unpublished(mut document, move values)?
+        let update = prepare_cache_update(SteamCache.from_bytes(encode_kv3(document)?)?, request)?
+        assert update.created() == 1 && update.removed() == 1
+        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(2)
+        assert update.replacement().document().root.field(UNPUBLISHED)?.array()?.len() == count + 1
     }
 }
 
@@ -622,7 +638,7 @@ test "a legacy build of the hero is removed and an unreadable build stays" {
         let update = prepare_cache_update(cache, create_request(snapshot)?)?
         assert update.removed() == 1 && update.created() == 1
         // The build with ID 6 keeps its ID. The removed build does not keep ID 5.
-        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(1)
+        assert update.build_ids().get_cloned(BuildKey { hero_id: 1, path_id: "reference" }) == .Some(2)
         let current = update.replacement().document().root.field(UNPUBLISHED)?.array()?
         assert current.len() == 4 && current[2] == Kv3Value.new(.Blob([8, 6, 24, 7, 90, 1, 255]))
     }

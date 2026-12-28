@@ -1,0 +1,104 @@
+// The columns in the current chunk of a session. One copy of a column replaces several calls for each cell.
+namespace deadlock.duckdb
+
+/// The lists of one column in the current chunk.
+pub struct ListColumn {
+    /// The position of the first member and the member count, in turn for each row.
+    priv entries: Vec<u64>
+    priv members: Vec<u64>
+}
+
+/// Returns the members of the list in one row.
+pub fn ListColumn.row(column: ListColumn, row: u64) -> Vec<u64> {
+    let start = column.entries[row * 2]
+    column.members[start..start + column.entries[row * 2 + 1]].to_vec()
+}
+
+/// Moves to the next chunk of the active query and returns its row count. The result is zero after the last row.
+///
+/// Rows of the current chunk that the caller did not read are lost.
+pub fn Session.next_chunk(session: Session) -> u64 needs { Native } fails { Error } {
+    session.set_word(ROW, session.word(CHUNK_ROWS))
+    if session.next()? { session.word(CHUNK_ROWS) } else { 0 }
+}
+
+/// Finds a column of the current chunk. A null value in the column is an error.
+priv fn full_column(session: Session, column: u64) -> Cell needs { Native } fails { Error } {
+    let chunk = session.word(CHUNK)
+    if chunk == 0 || column >= Native.chunk_columns(chunk) { fail type_error(column) }
+    let vector = Native.chunk_vector(chunk, column)
+    require_valid(Native.vector_validity(vector), 0, session.word(CHUNK_ROWS), column)?
+    Cell { kind: Native.column_type(session.cursor, column), vector, data: Native.vector_data(vector), row: 0 }
+}
+
+priv fn require_valid(mask: u64, start: u64, end: u64, column: u64) needs { Native } fails { Error } {
+    if mask == 0 { return }
+    for index in start..end {
+        if !is_valid(mask, index) { fail Error { message: "Column $column has a null value" } }
+    }
+}
+
+priv fn copy_words(address: u64, bytes: u64) -> Vec<u64> needs { Native } {
+    let words = Vec.filled<u64>((bytes + 7) / 8, 0)
+    if bytes > 0 { let _ = Native.copy_out(mut words, address, bytes) }
+    words
+}
+
+/// Copies one integer or boolean column of the current chunk. A null or negative value is an error.
+pub fn Session.unsigned_column(session: Session, column: u64) -> Vec<u64> needs { Native } fails { Error } {
+    let cell = full_column(session, column)?
+    let (size, signed): (u64, bool) = match cell.kind {
+        TYPE_BOOLEAN | TYPE_UTINYINT => (1, false),
+        TYPE_USMALLINT => (2, false),
+        TYPE_UINTEGER => (4, false),
+        TYPE_UBIGINT => (8, false),
+        TYPE_TINYINT => (1, true),
+        TYPE_SMALLINT => (2, true),
+        TYPE_INTEGER => (4, true),
+        TYPE_BIGINT => (8, true),
+        _ => fail type_error(column),
+    }
+    let rows = session.word(CHUNK_ROWS)
+    let words = copy_words(cell.data, rows * size)
+    let sign: u64 = if signed { 1 << (size * 8 - 1) } else { 0 }
+    let mask = if size == 8 { std.u64.MAX } else { (1 << (size * 8)) - 1 }
+    let values: Vec<u64> = Vec.with_capacity(rows)
+    for row in 0..rows {
+        let position = row * size
+        let value = (words[position / 8] >> (position % 8 * 8)) & mask
+        if value & sign != 0 { fail type_error(column) }
+        values.push(value)
+    }
+    values
+}
+
+/// Copies one DOUBLE column of the current chunk. A null value is an error.
+pub fn Session.float_column(session: Session, column: u64) -> Vec<f64> needs { Native } fails { Error } {
+    let cell = full_column(session, column)?
+    if cell.kind != TYPE_DOUBLE { fail type_error(column) }
+    [std.f64.from_bits(bits) for bits in copy_words(cell.data, session.word(CHUNK_ROWS) * 8)]
+}
+
+/// Copies one column of UBIGINT lists of the current chunk. A null list or member is an error.
+pub fn Session.list_column(session: Session, column: u64) -> ListColumn needs { Native } fails { Error } {
+    let cell = full_column(session, column)?
+    if cell.kind != TYPE_LIST { fail type_error(column) }
+    let child = Native.list_child(cell.vector)
+    if list_member_kind(child) != TYPE_UBIGINT { fail type_error(column) }
+    let rows = session.word(CHUNK_ROWS)
+    let entries = copy_words(cell.data, rows * 16)
+    let mask = Native.vector_validity(child)
+    let end: u64 = 0
+    for row in 0..rows {
+        let start = entries[row * 2]
+        let length = entries[row * 2 + 1]
+        // An empty list can have any position.
+        if length == 0 {
+            entries[row * 2] = 0
+            continue
+        }
+        require_valid(mask, start, start + length, column)?
+        end = std.num.max(end, start + length)
+    }
+    ListColumn { entries: move entries, members: copy_words(Native.vector_data(child), end * 8) }
+}

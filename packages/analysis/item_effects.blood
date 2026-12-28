@@ -41,6 +41,7 @@ pub struct StateTable {
 
 /// The fold of the held-out test matches.
 pub const TEST_FOLD: str = "test"
+const DEVELOPMENT_FOLD: str = "development"
 
 /// Returns true when the state belongs to the held-out test fold.
 pub fn LandmarkState.is_test(state: LandmarkState) -> bool { state.fold == TEST_FOLD }

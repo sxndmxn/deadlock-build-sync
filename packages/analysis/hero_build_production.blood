@@ -105,7 +105,7 @@ priv fn assemble_from_database(paths: RunPaths, resources: ExtractionResources, 
 /// Reads all database inputs. The database closes before the models use the memory.
 priv fn read_local_inputs(paths: RunPaths, resources: ExtractionResources, ranks: deadlock.data.RankRange)
     -> (AssemblyInputs, std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>, HeroItemStatistics, CommunityBuilds)
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let database = open_run_database(paths, resources)?
     defer AnalysisDatabase.close(move database)
     let parameters = rank_parameters(ranks)
