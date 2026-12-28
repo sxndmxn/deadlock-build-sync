@@ -2,7 +2,7 @@ namespace deadlock.analysis
 
 /// The API requires this number of matches for each ability order.
 const ABILITY_MINIMUM_MATCHES: u32 = 10
-const ABILITY_REQUEST_TASKS: u64 = 4
+const ABILITY_REQUEST_TASKS: u64 = 8
 
 /// Produces a main build and distinct supported variants for each active hero.
 ///
@@ -105,7 +105,7 @@ priv fn assemble_from_database(paths: RunPaths, resources: ExtractionResources, 
 /// Reads all database inputs. The database closes before the models use the memory.
 priv fn read_local_inputs(paths: RunPaths, resources: ExtractionResources, ranks: deadlock.data.RankRange)
     -> (AssemblyInputs, std.BTreeMap<(u64, u64), deadlock.guides.ImbueTarget>, HeroItemStatistics, CommunityBuilds)
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let database = open_run_database(paths, resources)?
     defer AnalysisDatabase.close(move database)
     let parameters = rank_parameters(ranks)
@@ -136,7 +136,7 @@ priv fn record_orders(paths: RunPaths, mut manifest: RunManifest, mut api: deadl
 
 /// Requests the ability orders from several tasks.
 ///
-/// An uncached request takes about 1 s. The client still starts at most one request
+/// An uncached request takes about 2.4 s. The client still starts at most one request
 /// in each request interval, so the tasks do not increase the request rate.
 ///
 /// A failed request leaves the ability order of its build unset and prints a warning.

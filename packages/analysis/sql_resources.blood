@@ -64,6 +64,18 @@ const SELECT_DEVELOPMENT_END: str = r##"SELECT floor(development_end)::BIGINT AS
 FROM split_boundaries;
 "##
 
+const SELECT_HERO_SPIRIT_SHARES: str = r##"SELECT
+    u.hero_id,
+    coalesce(sum(a."cost") FILTER (WHERE a.slot = 'spirit'), 0)::DOUBLE
+    / sum(a."cost") AS spirit_share
+FROM purchases AS u
+INNER JOIN item_assets AS a ON u.item_id = a.item_id
+INNER JOIN match_folds AS f ON u.match_id = f.match_id
+WHERE u.item_purchase_ordinal = 1 AND NOT u.calibration AND f.fold <> 'test'
+GROUP BY u.hero_id
+ORDER BY u.hero_id;
+"##
+
 const SELECT_ITEM_ASSETS: str = r##"SELECT
     item_id,
     item_name,
@@ -72,6 +84,13 @@ const SELECT_ITEM_ASSETS: str = r##"SELECT
     "cost",
     slot,
     component_items_json
+FROM item_assets
+ORDER BY item_id;
+"##
+
+const SELECT_ITEM_COSTS: str = r##"SELECT
+    item_id,
+    "cost"
 FROM item_assets
 ORDER BY item_id;
 "##
@@ -199,146 +218,94 @@ LEFT JOIN item_buyers AS b ON h.hero_id = b.hero_id
 ORDER BY h.hero_id, b.item_id;
 "##
 
-const SELECT_LANDMARK_STATES: str = r##"WITH landmarks AS (
-    SELECT cast($landmark_s AS INTEGER) AS landmark_s
+const SELECT_LANDMARK_PLAYERS: str = r##"-- One row holds all purchases and net worth samples of a player, so the
+-- purchases need only one join for all landmarks.
+-- A sample is TIME * 2^32 + NET_WORTH.
+-- A purchase is ITEM_ID * 2^32 + BUY_TIME * 2^16 + SOLD_TIME. The highest time
+-- of 65535 seconds is after every landmark.
+WITH players AS (
+    SELECT
+        match_id,
+        player_slot,
+        team_id,
+        hero_id,
+        won,
+        average_badge,
+        duration_s,
+        calibration
+    FROM player_matches
+    WHERE match_id BETWEEN $first_match_id AND $last_match_id
 ),
 
-players AS (
-    SELECT
-        p.match_id,
-        p.player_slot,
-        p.team_id,
-        p.hero_id,
-        p.calibration,
-        p.won,
-        p.average_badge,
-        p.duration_s,
-        f.fold
-    FROM player_matches AS p
-    INNER JOIN match_folds AS f ON p.match_id = f.match_id
+landmarks AS (
+    SELECT unnest(string_split($landmarks, ','))::UINTEGER AS landmark_s
 ),
 
-hero_profiles AS (
+samples AS (
     SELECT
-        u.hero_id,
-        coalesce(sum(a."cost") FILTER (WHERE a.slot = 'spirit'), 0)::DOUBLE
-        / sum(a."cost") AS spirit_share
+        s.match_id,
+        s.player_slot,
+        list(
+            s.stat_time::UBIGINT * 4294967296 + s.net_worth::UBIGINT
+        ) AS net_worths
+    FROM player_snapshots AS s
+    WHERE
+        s.match_id BETWEEN $first_match_id AND $last_match_id
+        AND s.net_worth IS NOT NULL
+        AND s.stat_time IN (SELECT l.landmark_s FROM landmarks AS l)
+    GROUP BY s.match_id, s.player_slot
+),
+
+player_items AS (
+    SELECT
+        u.match_id,
+        u.player_slot,
+        list(
+            u.item_id::UBIGINT * 4294967296
+            + least(u.buy_time, 65535)::UBIGINT * 65536
+            + least(u.sold_time, 65535)::UBIGINT
+        ) AS items
     FROM purchases AS u
-    INNER JOIN item_assets AS a ON u.item_id = a.item_id
-    INNER JOIN match_folds AS f ON u.match_id = f.match_id
-    WHERE u.item_purchase_ordinal = 1 AND NOT u.calibration AND f.fold <> 'test'
-    GROUP BY u.hero_id
-),
-
-team_profiles AS (
-    SELECT
-        p.match_id,
-        p.team_id,
-        avg(h.spirit_share) AS team_spirit_share
-    FROM player_matches AS p
-    INNER JOIN hero_profiles AS h ON p.hero_id = h.hero_id
-    GROUP BY p.match_id, p.team_id
-),
-
-states AS (
-    SELECT
-        pl.match_id,
-        pl.player_slot,
-        pl.team_id,
-        pl.hero_id,
-        pl.calibration,
-        pl.won,
-        pl.average_badge,
-        pl.fold,
-        l.landmark_s,
-        s.net_worth,
-        (own_team.team_net_worth - enemy_team.team_net_worth)
-        / (own_team.team_net_worth + enemy_team.team_net_worth) AS team_lead
-    FROM players AS pl
-    INNER JOIN landmarks AS l ON pl.duration_s > l.landmark_s
-    INNER JOIN player_snapshots AS s
-        ON
-            pl.match_id = s.match_id
-            AND pl.player_slot = s.player_slot
-            AND l.landmark_s = s.stat_time
-    INNER JOIN team_snapshots AS own_team
-        ON
-            pl.match_id = own_team.match_id
-            AND pl.team_id = own_team.team_id
-            AND l.landmark_s = own_team.stat_time
-    INNER JOIN team_snapshots AS enemy_team
-        ON
-            pl.match_id = enemy_team.match_id
-            AND pl.team_id <> enemy_team.team_id
-            AND l.landmark_s = enemy_team.stat_time
-    WHERE
-        s.net_worth IS NOT NULL
-        AND own_team.team_net_worth + enemy_team.team_net_worth > 0
-),
-
-distinct_items AS (
-    SELECT DISTINCT
-        st.match_id,
-        st.player_slot,
-        st.landmark_s,
-        pu.item_id
-    FROM (
-        SELECT
-            p.match_id,
-            p.player_slot,
-            l.landmark_s
-        FROM players AS p
-        INNER JOIN landmarks AS l ON p.duration_s > l.landmark_s
-    ) AS st
-    INNER JOIN purchases AS pu
-        ON
-            st.match_id = pu.match_id
-            AND st.player_slot = pu.player_slot
-    WHERE
-        pu.buy_time <= st.landmark_s
-        AND (pu.sold_time = 0 OR pu.sold_time > st.landmark_s)
-),
-
-owned_items AS (
-    SELECT
-        d.match_id,
-        d.player_slot,
-        d.landmark_s,
-        list_sort(list(d.item_id)) AS item_ids,
-        sum(a."cost") AS owned_cost
-    FROM distinct_items AS d
-    INNER JOIN item_assets AS a ON d.item_id = a.item_id
-    GROUP BY d.match_id, d.player_slot, d.landmark_s
+    WHERE u.match_id BETWEEN $first_match_id AND $last_match_id
+    GROUP BY u.match_id, u.player_slot
 )
 
 SELECT
-    st.match_id,
-    st.player_slot,
-    st.team_id,
-    st.hero_id,
-    st.fold,
-    st.landmark_s,
-    st.won,
-    st.average_badge,
-    st.net_worth,
-    st.team_lead::DOUBLE AS team_lead,
-    coalesce(o.item_ids, [])::UBIGINT[] AS item_ids,
-    coalesce(enemy.team_spirit_share, 0.0)::DOUBLE AS enemy_spirit_share,
-    coalesce(o.owned_cost, 0)::UINTEGER AS owned_cost
-FROM states AS st
-LEFT JOIN owned_items AS o
-    ON
-        st.match_id = o.match_id
-        AND st.player_slot = o.player_slot
-        AND st.landmark_s = o.landmark_s
-LEFT JOIN team_profiles AS enemy
-    ON
-        st.match_id = enemy.match_id
-        AND st.team_id <> enemy.team_id
-WHERE
-    st.average_badge BETWEEN $minimum_badge AND $maximum_badge
-    AND NOT st.calibration
-ORDER BY st.hero_id, st.match_id, st.player_slot;
+    p.match_id,
+    p.player_slot,
+    p.team_id,
+    p.hero_id,
+    p.won,
+    p.average_badge,
+    p.duration_s,
+    coalesce(s.net_worths, [])::UBIGINT[] AS net_worths,
+    coalesce(i.items, [])::UBIGINT[] AS items,
+    f.fold = 'test' AS is_test,
+    p.average_badge BETWEEN $minimum_badge AND $maximum_badge
+    AND NOT p.calibration AS is_subject
+FROM players AS p
+INNER JOIN match_folds AS f ON p.match_id = f.match_id
+LEFT JOIN samples AS s
+    ON p.match_id = s.match_id AND p.player_slot = s.player_slot
+LEFT JOIN player_items AS i
+    ON p.match_id = i.match_id AND p.player_slot = i.player_slot
+ORDER BY p.match_id, p.player_slot;
+"##
+
+const SELECT_MATCH_RANGES: str = r##"-- The ranges have almost equal match counts. No match is in two ranges.
+WITH ranked_matches AS (
+    SELECT
+        match_id,
+        ntile($ranges::BIGINT) OVER (ORDER BY match_id) AS range_id
+    FROM match_folds
+)
+
+SELECT
+    min(match_id)::UBIGINT AS first_match_id,
+    max(match_id)::UBIGINT AS last_match_id
+FROM ranked_matches
+GROUP BY range_id
+ORDER BY range_id;
 "##
 
 const SELECT_TEAM_HEROES: str = r##"SELECT
@@ -348,38 +315,6 @@ const SELECT_TEAM_HEROES: str = r##"SELECT
 FROM player_matches AS p
 GROUP BY p.match_id, p.team_id
 ORDER BY p.match_id, p.team_id;
-"##
-
-const SELECT_TEAM_INVENTORIES: str = r##"-- The team inventories include calibration players.
--- Every enemy player affects a match.
-WITH landmarks AS (
-    SELECT cast($landmark_s AS INTEGER) AS landmark_s
-),
-
-distinct_items AS (
-    SELECT DISTINCT
-        p.match_id,
-        p.team_id,
-        p.player_slot,
-        u.item_id
-    FROM player_matches AS p
-    INNER JOIN match_folds AS f ON p.match_id = f.match_id
-    INNER JOIN landmarks AS l ON p.duration_s > l.landmark_s
-    INNER JOIN purchases AS u
-        ON
-            p.match_id = u.match_id
-            AND p.player_slot = u.player_slot
-    WHERE
-        u.buy_time <= l.landmark_s
-        AND (u.sold_time = 0 OR u.sold_time > l.landmark_s)
-)
-
-SELECT
-    match_id,
-    team_id,
-    list(item_id ORDER BY player_slot, item_id)::UBIGINT[] AS item_ids
-FROM distinct_items
-GROUP BY match_id, team_id;
 "##
 
 const ATTACH_CACHE: str = r##"-- SQLFluff 4.3 does not parse DuckDB ATTACH.

@@ -1,0 +1,279 @@
+/// Loads the landmark states of a run from the match tables.
+///
+/// The database gives each player one time, with all purchases and net worth samples. This code
+/// then makes the states of all landmarks, so the purchases need only one join.
+namespace deadlock.analysis
+
+/// The matches load in this many ranges at the same time. The queries share the memory limit of the database.
+const MATCH_RANGES: u64 = 8
+/// The hero identifier column has 8 bits.
+const HERO_ID_LIMIT: u64 = 256
+const TEAM_PLAYERS: u64 = 6
+/// A team without items has the empty inventory at this position.
+const EMPTY_INVENTORY: u64 = 0
+
+/// The matches from the first identifier to the last one.
+@derive(Copy)
+priv struct MatchRange {
+    first: u64
+    last: u64
+}
+
+/// The heroes and items of all ranges.
+priv struct StateCatalog {
+    landmarks: Vec<u64>
+    costs: Map<u64, u64>
+    spirit_shares: Map<u64, f64>
+}
+
+/// One player of a match with the packed values of `select_landmark_players.sql`.
+priv struct MatchPlayer {
+    match_id: u64
+    player_slot: u64
+    team_id: u64
+    hero_id: u64
+    won: bool
+    average_badge: u64
+    duration_s: u64
+    /// `TIME * 2^32 + NET_WORTH`.
+    net_worths: Vec<u64>
+    /// `ITEM_ID * 2^32 + BUY_TIME * 2^16 + SOLD_TIME`, in ascending order.
+    purchases: Vec<u64>
+    is_test: bool
+    /// False for a calibration player and for a player outside the rank range.
+    is_subject: bool
+}
+
+/// The states of one match range by landmark and hero, in the order of the matches and players.
+priv struct RangeStates {
+    groups: Vec<Vec<LandmarkState>>
+    inventories: Vec<Vec<u64>>
+}
+
+/// Loads the states by landmark, hero, match, and player. States of one team share the inventory
+/// of the opposing team.
+pub fn load_landmark_states(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, landmarks: [u64]) -> StateTable
+    needs { deadlock.duckdb.Native, std.tasks.Tasks } fails { deadlock.data.Error } {
+    let catalog = StateCatalog { landmarks: landmarks.to_vec(), costs: load_item_costs(database)?, spirit_shares: load_spirit_shares(database)? }
+    let ranges = select_match_ranges(database)?
+    let results = std.tasks.for_n_bounded(ranges.len(), MATCH_RANGES) { index => try load_match_range(database, parameters, catalog, ranges[index]) }
+    let parts: Vec<RangeStates> = []
+    for result in move results { parts.push(result?) }
+    merge_ranges(move parts, landmarks.len())
+}
+
+/// Joins the groups of the ranges. The ranges are in the order of the match identifiers.
+priv fn merge_ranges(move parts: Vec<RangeStates>, landmarks: u64) -> StateTable {
+    let rows: u64 = 0
+    for part in parts { for group in part.groups { rows += group.len() } }
+    let table = StateTable { rows: Vec.with_capacity(rows), inventories: [[]] }
+    for part in mut parts {
+        let offset = table.inventories.len()
+        for group in mut part.groups {
+            for state in mut group { if state.enemy_inventory != EMPTY_INVENTORY { state.enemy_inventory += offset } }
+        }
+        table.inventories.append_move(std.mem.take(mut part.inventories))
+    }
+    for group in 0..landmarks * HERO_ID_LIMIT {
+        for part in mut parts { table.rows.append_move(std.mem.take(mut part.groups[group])) }
+    }
+    table
+}
+
+priv fn select_match_ranges(database: AnalysisDatabase) -> Vec<MatchRange> needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let ranges: Vec<MatchRange> = []
+    database.start_query(SELECT_MATCH_RANGES, bind_parameters([("ranges", .Unsigned(MATCH_RANGES))]))?
+    while database.next()? {
+        try { ranges.push(MatchRange { first: database.session.unsigned(0)?, last: database.session.unsigned(1)? }) } catch {
+            problem => fail database_error(problem.message)
+        }
+    }
+    ranges
+}
+
+priv fn load_item_costs(database: AnalysisDatabase) -> Map<u64, u64> needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let costs: Map<u64, u64> = Map.new()
+    database.start_query(SELECT_ITEM_COSTS, bind_parameters([]))?
+    while database.next()? {
+        try { costs.insert(database.session.unsigned(0)?, database.session.unsigned(1)?) } catch { problem => fail database_error(problem.message) }
+    }
+    costs
+}
+
+/// Loads the share of item spend on spirit items for each hero in development matches.
+priv fn load_spirit_shares(database: AnalysisDatabase) -> Map<u64, f64> needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let shares: Map<u64, f64> = Map.new()
+    database.start_query(SELECT_HERO_SPIRIT_SHARES, bind_parameters([]))?
+    while database.next()? {
+        try { shares.insert(database.session.unsigned(0)?, database.session.float(1)?) } catch { problem => fail database_error(problem.message) }
+    }
+    shares
+}
+
+priv fn load_match_range(database: AnalysisDatabase, parameters: std.BTreeMap<str, deadlock.duckdb.Value>, catalog: StateCatalog, range: MatchRange) -> RangeStates
+    needs { deadlock.duckdb.Native } fails { deadlock.data.Error } {
+    let connection = database.try_clone()?
+    defer AnalysisDatabase.close(move connection)
+    let selected = parameters.clone()
+    selected.insert("first_match_id", .Unsigned(range.first))
+    selected.insert("last_match_id", .Unsigned(range.last))
+    selected.insert("landmarks", .Text(std.text.join(["$landmark" for landmark in catalog.landmarks], ",")))
+    connection.start_query(SELECT_LANDMARK_PLAYERS, selected)?
+    let states = RangeStates { groups: [[] for _ in 0..catalog.landmarks.len() * HERO_ID_LIMIT], inventories: [[]] }
+    let team: Vec<MatchPlayer> = []
+    loop {
+        let players = try { read_players(connection.session)? } catch { problem => fail database_error(problem.message) }
+        if players.is_empty() { break }
+        for player in move players {
+            if player.hero_id >= HERO_ID_LIMIT || player.team_id > 1 { fail database_error("A player has an invalid hero or team") }
+            if !team.is_empty() && team[0].match_id != player.match_id {
+                append_match(catalog, team, mut states)
+                team.clear()
+            }
+            team.push(move player)
+        }
+    }
+    append_match(catalog, team, mut states)
+    states
+}
+
+/// Reads the players of one result chunk. The result is empty after the last chunk.
+priv fn read_players(session: deadlock.duckdb.Session) -> Vec<MatchPlayer> needs { deadlock.duckdb.Native } fails { deadlock.duckdb.Error } {
+    let rows = session.next_chunk()?
+    if rows == 0 { return [] }
+    let matches = session.unsigned_column(0)?
+    let slots = session.unsigned_column(1)?
+    let teams = session.unsigned_column(2)?
+    let heroes = session.unsigned_column(3)?
+    let wins = session.unsigned_column(4)?
+    let badges = session.unsigned_column(5)?
+    let durations = session.unsigned_column(6)?
+    let net_worths = session.list_column(7)?
+    let purchases = session.list_column(8)?
+    let tests = session.unsigned_column(9)?
+    let subjects = session.unsigned_column(10)?
+    let players: Vec<MatchPlayer> = Vec.with_capacity(rows)
+    for row in 0..rows {
+        let bought = purchases.row(row)
+        bought.sort_u64()
+        players.push(MatchPlayer {
+            match_id: matches[row],
+            player_slot: slots[row],
+            team_id: teams[row],
+            hero_id: heroes[row],
+            won: wins[row] != 0,
+            average_badge: badges[row],
+            duration_s: durations[row],
+            net_worths: net_worths.row(row),
+            purchases: move bought,
+            is_test: tests[row] != 0,
+            is_subject: subjects[row] != 0,
+        })
+    }
+    players
+}
+
+/// Appends the states of one match at each landmark.
+priv fn append_match(catalog: StateCatalog, players: [MatchPlayer], mut states: RangeStates) {
+    if players.is_empty() { return }
+    let shares = [team_spirit_share(catalog, players, 0), team_spirit_share(catalog, players, 1)]
+    for index in 0..catalog.landmarks.len() {
+        let landmark = catalog.landmarks[index]
+        // Both teams need a complete net worth.
+        let .Some(first) = team_net_worth(players, 0, landmark) else { continue }
+        let .Some(second) = team_net_worth(players, 1, landmark) else { continue }
+        if first + second == 0 { continue }
+        let net_worths = [first, second]
+        let positions = [append_inventory(players, 0, landmark, mut states), append_inventory(players, 1, landmark, mut states)]
+        for player in players {
+            if !player.is_subject || player.duration_s <= landmark { continue }
+            let .Some(net_worth) = net_worth_at(player, landmark) else { continue }
+            let enemy = 1 - player.team_id
+            let own_worth = net_worths[player.team_id].to_f64()
+            let enemy_worth = net_worths[enemy].to_f64()
+            let items: Vec<u64> = []
+            let owned_cost: u64 = 0
+            for item in owned_items(player, landmark) {
+                if catalog.costs.lookup(item) is .Some(cost) {
+                    items.push(item)
+                    owned_cost += cost
+                }
+            }
+            states.groups[index * HERO_ID_LIMIT + player.hero_id].push(LandmarkState {
+                match_id: player.match_id,
+                player_slot: player.player_slot,
+                team_id: player.team_id.to_i64(),
+                hero_id: player.hero_id,
+                fold: if player.is_test { TEST_FOLD } else { DEVELOPMENT_FOLD },
+                landmark_s: landmark,
+                won: player.won,
+                average_badge: player.average_badge,
+                net_worth,
+                owned_cost,
+                team_lead: (own_worth - enemy_worth) / (own_worth + enemy_worth),
+                // The copy has no spare capacity. The table has millions of these lists.
+                item_ids: items[..].to_vec(),
+                enemy_inventory: positions[enemy],
+                enemy_spirit_share: shares[enemy],
+            })
+        }
+    }
+}
+
+priv fn net_worth_at(player: MatchPlayer, landmark: u64) -> Option<u64> {
+    for sample in player.net_worths { if sample >> 32 == landmark { return .Some(sample & 0xffff_ffff) } }
+    .None
+}
+
+/// Returns the net worth of a team, or none when a player has no sample at the landmark.
+priv fn team_net_worth(players: [MatchPlayer], team: u64, landmark: u64) -> Option<u64> {
+    let total: u64 = 0
+    let count: u64 = 0
+    for player in players {
+        if player.team_id != team { continue }
+        total += net_worth_at(player, landmark)?
+        count += 1
+    }
+    if count == TEAM_PLAYERS { .Some(total) } else { .None }
+}
+
+/// Returns the different items that the player owns at the landmark, in ascending order.
+priv fn owned_items(player: MatchPlayer, landmark: u64) -> Vec<u64> {
+    let items: Vec<u64> = []
+    for purchase in player.purchases {
+        let item = purchase >> 32
+        let sold = purchase & 0xffff
+        if (purchase >> 16) & 0xffff > landmark || (sold != 0 && sold <= landmark) { continue }
+        if items.is_empty() || items[items.len() - 1] != item { items.push(item) }
+    }
+    items
+}
+
+/// Appends the items of a team by player and item, and returns the position of the inventory.
+///
+/// The inventory includes calibration players, because every enemy player affects a match.
+priv fn append_inventory(players: [MatchPlayer], team: u64, landmark: u64, mut states: RangeStates) -> u64 {
+    let items: Vec<u64> = []
+    for player in players {
+        if player.team_id == team && player.duration_s > landmark { items.append_move(owned_items(player, landmark)) }
+    }
+    if items.is_empty() { return EMPTY_INVENTORY }
+    states.inventories.push(items[..].to_vec())
+    states.inventories.len() - 1
+}
+
+/// Returns the mean spirit share of the heroes in a team, or zero when no hero has purchases.
+///
+/// The players have a fixed order, so the last bits of the mean are equal in each run.
+priv fn team_spirit_share(catalog: StateCatalog, players: [MatchPlayer], team: u64) -> f64 {
+    let total: f64 = 0.0
+    let count: u64 = 0
+    for player in players {
+        if player.team_id != team { continue }
+        if catalog.spirit_shares.lookup(player.hero_id) is .Some(share) {
+            total += share
+            count += 1
+        }
+    }
+    if count == 0 { 0.0 } else { total / count.to_f64() }
+}

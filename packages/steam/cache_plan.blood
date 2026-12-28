@@ -1,5 +1,8 @@
 namespace deadlock.steam
 
+/// Deadlock removed the private build with local ID 1 after two installations, when it started.
+const FIRST_LOCAL_ID: u64 = 2
+
 pub struct CacheUpdate {
     priv original_fingerprint: str
     priv manifest: deadlock.data.Json
@@ -45,7 +48,7 @@ pub fn prepare_cache_update(original: SteamCache, request: CacheUpdateRequest) -
     let heroes = hero_ids(desired)
     let targets = select_target_builds(original.document.root.field(UNPUBLISHED)?.array()?, scan, desired, heroes)?
     let used = used_local_ids(original, targets, account_id)?
-    let next_id: u64 = 1
+    let next_id = FIRST_LOCAL_ID
     let build_ids: std.BTreeMap<BuildKey, u64> = std.BTreeMap.new()
     let values = std.mem.take(mut targets.retained)
     let created: u64 = 0
@@ -57,7 +60,7 @@ pub fn prepare_cache_update(original: SteamCache, request: CacheUpdateRequest) -
             identifier = existing.build_id
         } else {
             while next_id <= LOCAL_ID_LIMIT && used.contains(next_id) { next_id += 1 }
-            if next_id > LOCAL_ID_LIMIT { fail deadlock.data.Error.new("All 1000 local build IDs are in use") }
+            if next_id > LOCAL_ID_LIMIT { fail deadlock.data.Error.new("All local build IDs from 2 to 1000 are in use") }
             identifier = next_id
             next_id += 1
             created += 1
@@ -167,6 +170,8 @@ priv fn select_target_builds(values: [Kv3Value], scan: ManagedScan, desired: std
         if !desired.contains(key) { continue }
         let build_id = entry.build_id ?? 0
         if build_id == 0 || build_id > LOCAL_ID_LIMIT { fail deadlock.data.Error.new("Managed build has an invalid local build ID") }
+        // The update gives this build a new local ID, so that Deadlock keeps it.
+        if build_id < FIRST_LOCAL_ID { continue }
         if used.contains(build_id) { fail deadlock.data.Error.new("Managed build paths share one local build ID") }
         let _ = used.insert(build_id)
         targets.existing.insert(key, ExistingBuild { build_id, value: values[index].clone() })

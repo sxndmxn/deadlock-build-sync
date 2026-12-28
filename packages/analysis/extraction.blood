@@ -2,8 +2,10 @@ namespace deadlock.analysis
 
 /// 64 threads read one day of remote rows 3.8 times faster than 8 threads, at equal bytes.
 const REMOTE_READ_THREADS: u64 = 64
-/// The server sends one file at about 10 to 15 MB/s, so the download reads 16 files at a time.
-const REMOTE_DOWNLOAD_CONNECTIONS: u64 = 16
+/// The server needs 5 to 12 s to start a file that nobody read recently, so many files wait at the same time.
+const REMOTE_DOWNLOAD_CONNECTIONS: u64 = 48
+/// The download prints its progress after each group of this many files.
+const DOWNLOAD_REPORT_FILES: u64 = 25
 
 /// One remote file that the cache does not have.
 pub struct RemoteFile {
@@ -173,6 +175,15 @@ priv enum DownloadOutcome {
     Failed(deadlock.data.Error)
 }
 
+/// One download and its duration.
+priv struct Download {
+    outcome: DownloadOutcome
+    milliseconds: u64
+}
+
+/// Returns the time since a clock reading.
+priv fn elapsed_milliseconds(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
+
 /// Downloads the cohort rows of the files into the cache, on several connections at a time.
 ///
 /// The largest files start first. Several large files at the same time can exceed the memory
@@ -182,16 +193,23 @@ priv enum DownloadOutcome {
 priv fn download_files(database: AnalysisDatabase, files: [RemoteFile], parameters: std.BTreeMap<str, deadlock.duckdb.Value>)
     needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let stopped = std.sync.Atomic.new<u64>(0)
-    let outcomes = std.tasks.for_n_bounded(files.len(), REMOTE_DOWNLOAD_CONNECTIONS) { index =>
-        if stopped.load(.SeqCst) != 0 { return DownloadOutcome.Complete }
+    let finished = std.sync.Atomic.new<u64>(0)
+    let start = std.sys.Clock.now()
+    let downloads = std.tasks.for_n_bounded(files.len(), REMOTE_DOWNLOAD_CONNECTIONS) { index =>
+        if stopped.load(.SeqCst) != 0 { return Download { outcome: DownloadOutcome.Complete, milliseconds: 0 } }
+        let file_start = std.sys.Clock.now()
         // The tasks run at the same time, so they do not write to the trace.
         let outcome = provide { deadlock.data.Trace.Off } { download_on_connection(database, files[index], parameters) }
         if outcome is .Failed(_) { stopped.store(1, .SeqCst) }
-        outcome
+        let count = finished.fetch_add(1, .SeqCst) + 1
+        if count % DOWNLOAD_REPORT_FILES == 0 { std.sys.Stdio.eprintln("Read $count of ${files.len()} remote files") }
+        Download { outcome, milliseconds: elapsed_milliseconds(file_start) }
     }
     let deferred: Vec<u64> = []
-    for index in 0..outcomes.len() {
-        match outcomes[index] {
+    let slowest: u64 = 0
+    for index in 0..downloads.len() {
+        slowest = std.num.max(slowest, downloads[index].milliseconds)
+        match downloads[index].outcome {
             .Complete => {},
             .Deferred => deferred.push(index),
             .Failed(problem) => fail problem.clone(),
@@ -201,6 +219,9 @@ priv fn download_files(database: AnalysisDatabase, files: [RemoteFile], paramete
         std.sys.Stdio.eprintln("Retrying ${deferred.len()} remote files one at a time after the memory limit stopped them")
     }
     for index in deferred { download_file(database, files[index], parameters)? }
+    if !files.is_empty() {
+        std.sys.Stdio.eprintln("Read ${files.len()} remote files in ${elapsed_milliseconds(start) / 1000} s. The slowest file took ${slowest / 1000} s")
+    }
 }
 
 priv fn download_on_connection(database: AnalysisDatabase, file: RemoteFile, parameters: std.BTreeMap<str, deadlock.duckdb.Value>) -> DownloadOutcome

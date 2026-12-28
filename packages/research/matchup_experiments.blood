@@ -37,7 +37,7 @@ pub struct EnemyHeroStudy {
 ///
 /// Fails when the run or the analysis database fails.
 pub fn EnemyHeroStudy.load(paths: deadlock.analysis.RunPaths, resources: deadlock.analysis.ExtractionResources) -> EnemyHeroStudy
-    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { deadlock.data.Error } {
+    needs { deadlock.duckdb.Native, deadlock.data.Trace, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { deadlock.data.Error } {
     let inputs = deadlock.analysis.load_run_inputs(paths, resources)?
     let teams = deadlock.analysis.load_team_heroes(paths, resources)?
     EnemyHeroStudy { inputs: move inputs, teams: move teams }

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "path": "steam_install",
-  "description": "Formal state machine for guarded Steam hero build cache installation with process checks, freshness checks, backup-before-write, user data preservation, and automatic recovery of the original cache.",
+  "description": "Formal state machine for guarded Steam hero build cache installation with local build IDs from 2, process checks, freshness checks, backup-before-write, user data preservation, and automatic recovery of the original cache.",
   "variables": {
     "phase": [
       "init",
