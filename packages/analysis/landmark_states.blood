@@ -211,7 +211,8 @@ priv fn append_match(catalog: StateCatalog, players: [MatchPlayer], mut states: 
                 net_worth,
                 owned_cost,
                 team_lead: (own_worth - enemy_worth) / (own_worth + enemy_worth),
-                item_ids: move items,
+                // The copy has no spare capacity. The table has millions of these lists.
+                item_ids: items[..].to_vec(),
                 enemy_inventory: positions[enemy],
                 enemy_spirit_share: shares[enemy],
             })
@@ -257,7 +258,7 @@ priv fn append_inventory(players: [MatchPlayer], team: u64, landmark: u64, mut s
         if player.team_id == team && player.duration_s > landmark { items.append_move(owned_items(player, landmark)) }
     }
     if items.is_empty() { return EMPTY_INVENTORY }
-    states.inventories.push(move items)
+    states.inventories.push(items[..].to_vec())
     states.inventories.len() - 1
 }
 
